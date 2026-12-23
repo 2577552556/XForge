@@ -5,12 +5,14 @@ import { escapeHtml } from './components/primitives.js';
 import { api } from './data/api.js';
 import { renderAgent } from './pages/agent.js';
 import { renderAiModels } from './pages/aiModels.js';
+import { renderComponents } from './pages/components.js';
 import { renderDashboard } from './pages/dashboard.js';
 import { renderDesignSystem } from './pages/designSystem.js';
 import { renderMachines } from './pages/machines.js';
 import { renderReleases } from './pages/releases.js';
 import { renderReports } from './pages/reports.js';
 import { renderReview } from './pages/review.js';
+import { renderTasks } from './pages/tasks.js';
 import { renderWeights } from './pages/weights.js';
 
 const NAV_GROUPS = [
@@ -25,15 +27,17 @@ const NAV_GROUPS = [
     items: [
       { id: 'machines', label: '算力机器', icon: 'compute', groupTitle: '资产筹备', badgeKey: 'machinesCount', badgeInfo: true },
       { id: 'weights', label: '模型权重', icon: 'server', groupTitle: '资产筹备', badgeKey: 'weightsCount', badgeInfo: true },
+      { id: 'components', label: '组件与环境', icon: 'gitCommit', groupTitle: '资产筹备', badgeKey: 'compCount', badgeInfo: true },
       { id: 'ai-models', label: 'AI 模型配置', icon: 'sparkles', groupTitle: '资产筹备', badgeKey: 'aiModelsCount', badgeInfo: true },
     ],
   },
   {
-    label: '验证与验收',
+    label: '任务与验收',
     items: [
-      { id: 'review', label: '人工验收台', icon: 'review', groupTitle: '验证与验收', badgeKey: 'pendingReview' },
-      { id: 'reports', label: '验证报告库', icon: 'reports', groupTitle: '验证与验收' },
-      { id: 'agent', label: '问题库与 Agent', icon: 'agent', groupTitle: '验证与验收', badgeKey: 'openIssues' },
+      { id: 'tasks', label: '任务流水线', icon: 'pipelines', groupTitle: '任务与验收', badgeKey: 'runningTasks', badgeInfo: true },
+      { id: 'review', label: '人工验收台', icon: 'review', groupTitle: '任务与验收', badgeKey: 'pendingReview' },
+      { id: 'reports', label: '验证报告库', icon: 'reports', groupTitle: '任务与验收' },
+      { id: 'agent', label: '问题库与 Agent', icon: 'agent', groupTitle: '任务与验收', badgeKey: 'openIssues' },
     ],
   },
   {
@@ -55,6 +59,9 @@ const ctx = {
     providers: [],
     aiModels: [],
     roleBindings: [],
+    componentVersions: [],
+    baseImages: [],
+    tasks: [],
     receipts: [],
     issues: [],
     supportMatrix: [],
@@ -78,6 +85,10 @@ const ctx = {
     weightFilters: { status: 'all', machineId: 'all', q: '' },
     aiTab: 'models',
     aiQuery: '',
+    compTab: 'xengine',
+    imgCheckMachineId: '',
+    imgCheckResults: {},
+    taskFilter: 'all',
     reportFilters: { tab: 'all', schema: 'all', q: '' },
     selectedReportIds: [],
     reviewSelectedId: null,
@@ -134,7 +145,9 @@ function renderSidebar() {
   const badges = {
     machinesCount: ctx.data.machines.length,
     weightsCount: ctx.data.weights.length,
+    compCount: (ctx.data.componentVersions || []).length,
     aiModelsCount: ctx.data.aiModels.length,
+    runningTasks: (ctx.data.tasks || []).filter((t) => ['queued', 'running'].includes(t.status)).length,
     pendingReview: pendingReview > 99 ? '99+' : pendingReview,
     openIssues,
   };
@@ -185,7 +198,9 @@ function renderPage() {
     case 'dashboard': root.innerHTML = renderDashboard(ctx); break;
     case 'machines': root.innerHTML = renderMachines(ctx); break;
     case 'weights': root.innerHTML = renderWeights(ctx); break;
+    case 'components': root.innerHTML = renderComponents(ctx); break;
     case 'ai-models': root.innerHTML = renderAiModels(ctx); break;
+    case 'tasks': root.innerHTML = renderTasks(ctx); break;
     case 'review': root.innerHTML = renderReview(ctx); break;
     case 'reports': root.innerHTML = renderReports(ctx); break;
     case 'agent': root.innerHTML = renderAgent(ctx); break;
@@ -218,6 +233,9 @@ function openDeleteModal(kind, id, name) {
     provider: `确定删除 AI 服务商「${name}」？其下挂载的全部可用 AI 模型配置也将一并删除。`,
     aimodel: `确定删除可用 AI 模型「${name}」？已绑定的 Agent 角色将自动置空。`,
     issue: `确定删除问题单「${name}」？删除后无法恢复。`,
+    component: `确定删除组件版本「${name}」？`,
+    image: `确定删除基础镜像配置「${name}」？（不会删除节点磁盘上的 Docker 镜像）`,
+    task: `确定删除任务记录「${name}」？`,
   };
   ctx.ui.modal = {
     title: '确认删除操作',
@@ -241,7 +259,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-submit-provider],[data-test-provider],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-submit-provider],[data-test-provider],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-comp-tab],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-tf-tab],[data-open-task-form],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -449,6 +467,101 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
+    // Component Versions & Base Images
+    if (el.dataset.compTab) { ctx.ui.compTab = el.dataset.compTab; renderPage(); return; }
+    if (el.dataset.openCompForm) { ctx.ui.drawer = { type: 'comp-form', id: el.dataset.openCompForm, kind: el.dataset.compKind }; renderOverlays(ctx); return; }
+    if (el.dataset.submitComp) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.name?.trim() || !f?.repo_url?.trim() || !f?.git_ref?.trim()) { showToast('请完整填写版本别名、仓库地址与 Git Ref', 'warning'); return; }
+      const isNew = el.dataset.submitComp === 'new';
+      const payload = { component: f.component, name: f.name.trim(), repo_url: f.repo_url.trim(), git_ref: f.git_ref.trim(), is_default: Boolean(f.is_default), notes: (f.notes || '').trim() };
+      if (isNew) { payload.auto_resolve = Boolean(f.auto_resolve); await api.createComponent(payload); }
+      else await api.updateComponent(el.dataset.submitComp, payload);
+      ctx.ui.drawer = null;
+      await reloadBootstrap(true);
+      showToast('组件版本配置已保存', 'success');
+      return;
+    }
+    if (el.dataset.resolveComp) {
+      const id = el.dataset.resolveComp;
+      ctx.ui.busyKey = `resolve:${id}`;
+      renderAll();
+      const res = await api.resolveComponent(id);
+      ctx.ui.busyKey = null;
+      await reloadBootstrap(true);
+      showToast(res.ok ? `已解析最新 Commit SHA：${res.sha.slice(0, 12)}` : `解析失败：${res.error}`, res.ok ? 'success' : 'error');
+      return;
+    }
+    if (el.dataset.setDefaultComp) {
+      await api.updateComponent(el.dataset.setDefaultComp, { is_default: true });
+      await reloadBootstrap(true);
+      showToast('已设为该组件默认版本', 'success');
+      return;
+    }
+    if (el.dataset.openImageForm) { ctx.ui.drawer = { type: 'image-form', id: el.dataset.openImageForm }; renderOverlays(ctx); return; }
+    if (el.dataset.submitImage) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.name?.trim() || !f?.image_uri?.trim()) { showToast('请填写镜像别名与完整镜像坐标', 'warning'); return; }
+      const payload = { name: f.name.trim(), image_uri: f.image_uri.trim(), backend: f.backend, image_role: f.image_role, is_default: Boolean(f.is_default), notes: (f.notes || '').trim() };
+      if (el.dataset.submitImage === 'new') await api.createImage(payload);
+      else await api.updateImage(el.dataset.submitImage, payload);
+      ctx.ui.drawer = null;
+      await reloadBootstrap(true);
+      showToast('基础镜像配置已保存', 'success');
+      return;
+    }
+    if (el.dataset.setDefaultImg) {
+      await api.updateImage(el.dataset.setDefaultImg, { is_default: true });
+      await reloadBootstrap(true);
+      showToast('已设为默认基础镜像', 'success');
+      return;
+    }
+    if (el.dataset.execCheckImages) {
+      const mid = ctx.ui.imgCheckMachineId || ctx.data.machines.find((m) => m.auth_status !== 'forbidden')?.id;
+      if (!mid) return;
+      ctx.ui.busyKey = 'check-imgs';
+      renderPage();
+      const res = await api.checkImagesOnMachine(mid);
+      ctx.ui.busyKey = null;
+      ctx.ui.imgCheckResults = res.results || {};
+      renderPage();
+      showToast(`检测完成（节点本地共 ${res.totalLocalImages} 个 Docker 镜像）`, 'success');
+      return;
+    }
+
+    // Pipeline Tasks
+    if (el.dataset.tfTab) { ctx.ui.taskFilter = el.dataset.tfTab; renderPage(); return; }
+    if (el.dataset.openTaskForm) { ctx.ui.drawer = { type: 'task-form' }; renderOverlays(ctx); return; }
+    if (el.dataset.openTaskDetail) { ctx.ui.drawer = { type: 'task-detail', id: el.dataset.openTaskDetail }; renderOverlays(ctx); return; }
+    if (el.dataset.submitTask) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.name?.trim() || !f?.machine_id || !f?.weight_id) { showToast('请完整填写任务名、算力机与模型权重', 'warning'); return; }
+      const created = await api.createTask({
+        name: f.name.trim(),
+        task_mode: f.task_mode,
+        machine_id: f.machine_id,
+        gpu_indices: (f.gpu_indices || '0').trim(),
+        weight_id: f.weight_id,
+        base_image_id: f.base_image_id || null,
+        xengine_version_id: f.xengine_version_id || null,
+        evolith_version_id: f.evolith_version_id || null,
+        evalith_version_id: f.evalith_version_id || null,
+        baseline_receipt_id: f.baseline_receipt_id || null,
+        sandbox_endpoint: (f.sandbox_endpoint || '').trim(),
+      });
+      await reloadBootstrap(true);
+      ctx.ui.drawer = { type: 'task-detail', id: created.id };
+      navigate('tasks');
+      showToast(`任务 ${created.id} 已启动，正在实时回传 SSH 日志`, 'success');
+      return;
+    }
+    if (el.dataset.cancelTask) {
+      await api.cancelTask(el.dataset.cancelTask);
+      await reloadBootstrap(true);
+      showToast('已发送任务终止指令', 'warning');
+      return;
+    }
+
     // 7 & 8. Receipts, Sign-off, Sandbox Proxy
     if (el.dataset.rfTab) { ctx.ui.reportFilters.tab = el.dataset.rfTab; renderPage(); return; }
     if (el.dataset.rfClear) { ctx.ui.reportFilters = { tab: 'all', schema: 'all', q: '' }; renderPage(); return; }
@@ -596,6 +709,9 @@ document.addEventListener('click', async (e) => {
       else if (kind === 'provider') await api.deleteProvider(id);
       else if (kind === 'aimodel') await api.deleteAiModel(id);
       else if (kind === 'issue') await api.deleteIssue(id);
+      else if (kind === 'component') await api.deleteComponent(id);
+      else if (kind === 'image') await api.deleteImage(id);
+      else if (kind === 'task') await api.deleteTask(id);
       ctx.ui.modal = null;
       ctx.ui.drawer = null;
       await reloadBootstrap(true);
@@ -654,9 +770,10 @@ document.addEventListener('change', async (e) => {
       renderPage();
       return;
     }
+    if (t.dataset.imgCheckMachine) { ctx.ui.imgCheckMachineId = t.value; ctx.ui.imgCheckResults = {}; renderPage(); return; }
     if (t.dataset.formField && ctx.ui.drawer?.form) {
       ctx.ui.drawer.form[t.dataset.formField] = t.value;
-      if (t.dataset.formField === 'connection_mode' || t.dataset.formField === 'ssh_auth_type') renderOverlays(ctx);
+      if (['connection_mode', 'ssh_auth_type', 'task_mode', 'machine_id'].includes(t.dataset.formField)) renderOverlays(ctx);
       return;
     }
     if (t.dataset.formCheck && ctx.ui.drawer?.form) {
@@ -723,3 +840,17 @@ window.addEventListener('hashchange', () => {
 
 renderAll();
 reloadBootstrap();
+
+// Live 2s polling while any pipeline task is active (pauses when tab hidden, §1 frontend-architecture)
+setInterval(async () => {
+  if (document.hidden) return;
+  const hasRunning = (ctx.data.tasks || []).some((t) => ['queued', 'running'].includes(t.status));
+  if (!hasRunning) return;
+  try {
+    const fresh = await api.bootstrap();
+    ctx.data = fresh;
+    if (ctx.ui.route === 'tasks' || ctx.ui.route === 'dashboard') renderPage();
+    if (ctx.ui.drawer?.type === 'task-detail') renderOverlays(ctx);
+    renderSidebar();
+  } catch (_) {}
+}, 2000);

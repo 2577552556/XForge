@@ -182,6 +182,60 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS component_versions (
+                id TEXT PRIMARY KEY,
+                component TEXT NOT NULL,
+                name TEXT NOT NULL,
+                repo_url TEXT NOT NULL,
+                git_ref TEXT NOT NULL DEFAULT 'main',
+                resolved_sha TEXT NOT NULL DEFAULT '',
+                resolved_at TEXT,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(component, name)
+            );
+
+            CREATE TABLE IF NOT EXISTS base_images (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                image_uri TEXT NOT NULL,
+                backend TEXT NOT NULL DEFAULT 'sm120',
+                image_role TEXT NOT NULL DEFAULT 'xengine_runtime',
+                is_default INTEGER NOT NULL DEFAULT 0,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pipeline_tasks (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                task_mode TEXT NOT NULL DEFAULT 'preflight_only',
+                machine_id TEXT NOT NULL,
+                gpu_indices TEXT NOT NULL DEFAULT '0',
+                weight_id TEXT NOT NULL,
+                base_image_id TEXT,
+                xengine_version_id TEXT,
+                evolith_version_id TEXT,
+                evalith_version_id TEXT,
+                baseline_receipt_id TEXT,
+                sandbox_endpoint TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
+                current_step TEXT NOT NULL DEFAULT '待启动',
+                locked_versions_json TEXT,
+                result_receipt_id TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                log_text TEXT NOT NULL DEFAULT '',
+                started_at TEXT,
+                finished_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (machine_id) REFERENCES machines(id) ON DELETE RESTRICT,
+                FOREIGN KEY (weight_id) REFERENCES model_weights(id) ON DELETE RESTRICT
+            );
             """
         )
 
@@ -290,6 +344,40 @@ def init_db() -> None:
                         now,
                         now,
                     ),
+                )
+
+        # Seed real upstream repo defaults for XEngine / Evolith / Evalith (from PROJECTS.md)
+        if conn.execute("SELECT COUNT(*) FROM component_versions").fetchone()[0] == 0:
+            default_comps = [
+                ("ver-xengine-main", "xengine", "XEngine main", "https://github.com/EeroEternal/XEngine.git", "main", "官方主干分支（启动任务时自动锁定精确 Commit SHA）"),
+                ("ver-evolith-main", "evolith", "Evolith main", "https://github.com/EeroEternal/evolith.git", "main", "官方演化优化框架主干"),
+                ("ver-evalith-main", "evalith", "Evalith main", "https://github.com/EeroEternal/evalith.git", "main", "独立 HTTP 门控与 ReceiptV1 裁判主干"),
+            ]
+            for cid, comp, cname, repo, ref, note in default_comps:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO component_versions
+                    (id, component, name, repo_url, git_ref, resolved_sha, is_default, notes, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, '', 1, ?, ?, ?)
+                    """,
+                    (cid, comp, cname, repo, ref, note, now, now),
+                )
+
+        # Seed real verified base images observed on bodesi-102 (only if empty)
+        if conn.execute("SELECT COUNT(*) FROM base_images").fetchone()[0] == 0:
+            default_imgs = [
+                ("img-xengine-v174-sm120", "XEngine v1.7.4 Agentic (SM120)", "crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/xengine:v1.7.4-agentic-sm120", "sm120", "xengine_runtime", 1, "bodesi-102 本地已就绪 (36.5GB)"),
+                ("img-xengine-slim-sm120", "XEngine Latest Slim (SM120)", "crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine/xengine:latest-sm120-slim", "sm120", "xengine_runtime", 0, "bodesi-102 本地已就绪 (22.5GB)"),
+                ("img-vllm-033", "vLLM OpenAI v0.33.0 (基础环境)", "vllm/vllm-openai:v0.33.0", "sm120", "vllm_base", 0, "bodesi-102 本地已就绪 (35.4GB)，可作 Day-0 基础 CUDA/PyTorch 环境"),
+            ]
+            for iid, iname, uri, bk, role, is_def, note in default_imgs:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO base_images
+                    (id, name, image_uri, backend, image_role, is_default, notes, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (iid, iname, uri, bk, role, is_def, note, now, now),
                 )
 
         conn.commit()

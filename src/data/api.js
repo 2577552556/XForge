@@ -62,4 +62,22 @@ export const api = {
 
   // Sandbox Proxy
   sandboxChat: (payload) => request('POST', '/api/sandbox/chat', payload),
+
+  // Component Versions (XEngine / Evolith / Evalith) & Base Images
+  createComponent: (payload) => request('POST', '/api/components', payload),
+  updateComponent: (id, payload) => request('PUT', `/api/components/${encodeURIComponent(id)}`, payload),
+  deleteComponent: (id) => request('DELETE', `/api/components/${encodeURIComponent(id)}`),
+  resolveComponent: (id) => request('POST', `/api/components/${encodeURIComponent(id)}/resolve`),
+
+  createImage: (payload) => request('POST', '/api/images', payload),
+  updateImage: (id, payload) => request('PUT', `/api/images/${encodeURIComponent(id)}`, payload),
+  deleteImage: (id) => request('DELETE', `/api/images/${encodeURIComponent(id)}`),
+  checkImagesOnMachine: (machineId) => request('POST', '/api/images/check-on-machine', { machine_id: machineId }),
+  scanImagesOnMachine: (machineId) => request('POST', `/api/machines/${encodeURIComponent(machineId)}/scan-images`),
+
+  // Pipeline Tasks
+  getTask: (id) => request('GET', `/api/tasks/${encodeURIComponent(id)}`),
+  createTask: (payload) => request('POST', '/api/tasks', payload),
+  cancelTask: (id) => request('POST', `/api/tasks/${encodeURIComponent(id)}/cancel`),
+  deleteTask: (id) => request('DELETE', `/api/tasks/${encodeURIComponent(id)}`),
 };

@@ -39,8 +39,8 @@ export function renderDashboard(ctx) {
         ${neutralTag(`服务端时间：${fmtDate(serverTimeUtc)}`)}
       </div>
       <div class="flex-row">
-        <button type="button" class="btn" data-nav="weights">${icon('plus', 14)} 登记模型权重</button>
-        <button type="button" class="btn btn-primary" data-open-machine-form="new">${icon('plus', 14)} 新增算力机器</button>
+        <button type="button" class="btn" data-nav="components">${icon('gitCommit', 14)} 组件与环境</button>
+        <button type="button" class="btn btn-primary" data-nav="tasks">${icon('play', 14)} 发起验证任务</button>
       </div>
     </div>
 
@@ -62,15 +62,15 @@ export function renderDashboard(ctx) {
             <div class="pipeline-node-count">${weights.length}</div>
             <div class="text-xs text-subtle">已解析关键信息 ${inspectedWeights}</div>
           </button>
-          <button type="button" class="pipeline-node" data-nav="ai-models">
-            <div class="pipeline-node-top"><span>③ AI 模型配置</span>${icon('sparkles', 14)}</div>
-            <div class="pipeline-node-count">${aiModels.length}</div>
-            <div class="text-xs text-subtle">${providers.length} 个服务商</div>
+          <button type="button" class="pipeline-node" data-nav="components">
+            <div class="pipeline-node-top"><span>③ 三组件与镜像</span>${icon('gitCommit', 14)}</div>
+            <div class="pipeline-node-count">${(ctx.data.componentVersions || []).length}</div>
+            <div class="text-xs text-subtle">镜像 ${(ctx.data.baseImages || []).length} · AI 模型 ${aiModels.length}</div>
           </button>
-          <button type="button" class="pipeline-node" data-nav="review">
-            <div class="pipeline-node-top"><span>④ 待人工确认</span>${icon('review', 14)}</div>
-            <div class="pipeline-node-count" style="color:var(--c-warning-ink);">${pendingReviewCount}</div>
-            <div class="text-xs text-subtle">已签核 ${signedCount} 份</div>
+          <button type="button" class="pipeline-node" data-nav="tasks">
+            <div class="pipeline-node-top"><span>④ 验证任务</span>${icon('pipelines', 14)}</div>
+            <div class="pipeline-node-count">${(ctx.data.tasks || []).length}</div>
+            <div class="text-xs text-subtle">待人工确认 ${pendingReviewCount}</div>
           </button>
           <button type="button" class="pipeline-node" data-nav="reports">
             <div class="pipeline-node-top"><span>⑤ 验证报告库</span>${icon('reports', 14)}</div>

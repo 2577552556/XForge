@@ -56,6 +56,10 @@ export function renderOverlays(ctx) {
     else if (d.type === 'import-receipt') c = buildImportReceiptDrawer(ctx, d);
     else if (d.type === 'issue') c = buildIssueDetail(ctx, d);
     else if (d.type === 'issue-form') c = buildIssueForm(ctx, d);
+    else if (d.type === 'comp-form') c = buildComponentForm(ctx, d);
+    else if (d.type === 'image-form') c = buildImageForm(ctx, d);
+    else if (d.type === 'task-form') c = buildTaskForm(ctx, d);
+    else if (d.type === 'task-detail') c = buildTaskDetail(ctx, d);
 
     drawerRoot.innerHTML = `
       <div class="overlay-backdrop open" data-backdrop-close="drawer" role="dialog" aria-modal="true">
@@ -853,6 +857,278 @@ function buildIssueForm(ctx, d) {
     footerHtml: `
       <button type="button" class="btn btn-primary" data-submit-issue="${existing ? escapeHtml(existing.id) : 'new'}">${icon('check', 14)} ${existing ? '保存修改' : '确认创建'}</button>
       <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+// ── Component Version Form, Base Image Form, Pipeline Task Launcher & Live Log Drawer ──
+
+function buildComponentForm(ctx, d) {
+  const existing = d.id && d.id !== 'new' ? (ctx.data.componentVersions || []).find((x) => x.id === d.id) : null;
+  const f = d.form || (existing ? { ...existing, auto_resolve: false } : {
+    component: d.kind || 'xengine',
+    name: '',
+    repo_url: d.kind === 'evolith' ? 'https://github.com/EeroEternal/evolith.git' : d.kind === 'evalith' ? 'https://github.com/EeroEternal/evalith.git' : 'https://github.com/EeroEternal/XEngine.git',
+    git_ref: 'main',
+    is_default: false,
+    notes: '',
+    auto_resolve: true,
+  });
+  d.form = f;
+
+  return {
+    size: 'md',
+    titleHtml: `<span>${existing ? '编辑组件版本' : `新增 ${f.component.toUpperCase()} 版本`}</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">所属组件</label>
+          <select class="select-ctrl" style="height:40px;" ${existing ? 'disabled' : ''} data-form-field="component">
+            <option value="xengine" ${f.component === 'xengine' ? 'selected' : ''}>XEngine</option>
+            <option value="evolith" ${f.component === 'evolith' ? 'selected' : ''}>Evolith</option>
+            <option value="evalith" ${f.component === 'evalith' ? 'selected' : ''}>Evalith</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">版本别名 *</label>
+          <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" placeholder="例如：XEngine v1.7.4 / main / feat-mimo" />
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">Git 仓库地址 *</label>
+        <input class="input-field font-mono" value="${escapeHtml(f.repo_url)}" data-form-field="repo_url" />
+      </div>
+      <div class="field-group">
+        <label class="field-label">Branch / Tag / Commit SHA *</label>
+        <input class="input-field font-mono" value="${escapeHtml(f.git_ref)}" data-form-field="git_ref" placeholder="main 或 v1.7.4 或 40 位 Commit SHA" />
+      </div>
+      <div class="field-group">
+        <label class="field-label">备注</label>
+        <textarea class="textarea-field" data-form-field="notes">${escapeHtml(f.notes)}</textarea>
+      </div>
+      <label class="flex-row" style="cursor:pointer;">
+        <input type="checkbox" class="checkbox-ctrl" ${f.is_default ? 'checked' : ''} data-form-check="is_default" />
+        <span class="text-sm">设为该组件的默认版本（新建任务时自动带出）</span>
+      </label>
+      ${!existing ? `
+        <label class="flex-row" style="cursor:pointer;">
+          <input type="checkbox" class="checkbox-ctrl" ${f.auto_resolve ? 'checked' : ''} data-form-check="auto_resolve" />
+          <span class="text-sm">保存时立即执行 git ls-remote 解析当前最新 Commit SHA</span>
+        </label>
+      ` : ''}
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-submit-comp="${existing ? escapeHtml(existing.id) : 'new'}">${icon('check', 14)} ${existing ? '保存修改' : '确认新增'}</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildImageForm(ctx, d) {
+  const existing = d.id && d.id !== 'new' ? (ctx.data.baseImages || []).find((x) => x.id === d.id) : null;
+  const f = d.form || (existing ? { ...existing } : {
+    name: '',
+    image_uri: '',
+    backend: 'sm120',
+    image_role: 'xengine_runtime',
+    is_default: false,
+    notes: '',
+  });
+  d.form = f;
+
+  return {
+    size: 'md',
+    titleHtml: `<span>${existing ? '编辑基础镜像' : '新增基础运行镜像'}</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="field-group">
+        <label class="field-label">镜像别名 *</label>
+        <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" placeholder="例如：XEngine v1.7.4 SM120 / vLLM 0.33" />
+      </div>
+      <div class="field-group">
+        <label class="field-label">完整镜像坐标 (Repository:Tag) *</label>
+        <input class="input-field font-mono" value="${escapeHtml(f.image_uri)}" data-form-field="image_uri" placeholder="vllm/vllm-openai:v0.33.0" />
+      </div>
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">适用后端</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="backend">
+            <option value="sm120" ${f.backend === 'sm120' ? 'selected' : ''}>sm120</option>
+            <option value="sail" ${f.backend === 'sail' ? 'selected' : ''}>sail</option>
+            <option value="ascend" ${f.backend === 'ascend' ? 'selected' : ''}>ascend</option>
+            <option value="dcu" ${f.backend === 'dcu' ? 'selected' : ''}>dcu</option>
+            <option value="all" ${f.backend === 'all' ? 'selected' : ''}>通用</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">镜像用途</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="image_role">
+            <option value="xengine_runtime" ${f.image_role === 'xengine_runtime' ? 'selected' : ''}>XEngine 运行镜像</option>
+            <option value="vllm_base" ${f.image_role === 'vllm_base' ? 'selected' : ''}>vLLM 基础环境</option>
+            <option value="vendor_base" ${f.image_role === 'vendor_base' ? 'selected' : ''}>厂商基础镜像</option>
+          </select>
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">备注</label>
+        <textarea class="textarea-field" data-form-field="notes">${escapeHtml(f.notes)}</textarea>
+      </div>
+      <label class="flex-row" style="cursor:pointer;">
+        <input type="checkbox" class="checkbox-ctrl" ${f.is_default ? 'checked' : ''} data-form-check="is_default" />
+        <span class="text-sm">设为该后端的默认基础镜像</span>
+      </label>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-submit-image="${existing ? escapeHtml(existing.id) : 'new'}">${icon('check', 14)} ${existing ? '保存修改' : '确认新增'}</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildTaskForm(ctx, d) {
+  const allowedMachines = ctx.data.machines.filter((m) => m.auth_status !== 'forbidden');
+  const weights = ctx.data.weights;
+  const images = ctx.data.baseImages || [];
+  const cvs = ctx.data.componentVersions || [];
+  const defComp = (c) => (cvs.find((v) => v.component === c && v.is_default) || cvs.find((v) => v.component === c))?.id || '';
+  const defWeight = weights[0];
+  const defMachineId = defWeight?.machine_id || allowedMachines[0]?.id || '';
+
+  const f = d.form || {
+    name: defWeight ? `${defWeight.name} · 预检与验证` : '新建验证任务',
+    task_mode: 'preflight_only',
+    machine_id: defMachineId,
+    gpu_indices: '1',
+    weight_id: defWeight?.id || '',
+    base_image_id: (images.find((i) => i.is_default) || images[0])?.id || '',
+    xengine_version_id: defComp('xengine'),
+    evolith_version_id: defComp('evolith'),
+    evalith_version_id: defComp('evalith'),
+    baseline_receipt_id: (ctx.data.receipts.find((r) => r.isAgentBaseline))?.id || '',
+    sandbox_endpoint: '',
+  };
+  d.form = f;
+
+  const selMachine = allowedMachines.find((m) => m.id === f.machine_id);
+  const gpus = selMachine?.last_probe?.gpus || [];
+  const machineWeights = weights.filter((w) => w.machine_id === f.machine_id);
+
+  return {
+    size: 'lg',
+    titleHtml: `<span>新建并启动验证任务</span> ${neutralTag('真实 SSH 执行')}`,
+    tabs: [],
+    bodyHtml: `
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">任务名称 *</label>
+          <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">执行模式 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="task_mode">
+            <option value="preflight_only" ${f.task_mode === 'preflight_only' ? 'selected' : ''}>① 仅预检与环境核验（锁 SHA + 卡槽/镜像 + capabilities）</option>
+            <option value="evalith_verify" ${f.task_mode === 'evalith_verify' ? 'selected' : ''}>② Evalith 真实门控验证（需填沙箱端点，自动入库报告）</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">1. 选择算力机器 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="machine_id">
+            ${allowedMachines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>${escapeHtml(m.name)} · ${escapeHtml(m.hardware_summary || m.backend)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">指定卡号（逗号分隔，例如 1 或 1,2）</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.gpu_indices)}" data-form-field="gpu_indices" placeholder="1" />
+          ${gpus.length ? `<span class="field-help font-mono">最近探测空闲卡：${gpus.filter((g) => g.memUsedMiB < 1024).map((g) => `GPU ${g.index}`).join(', ') || '无'}</span>` : ''}
+        </div>
+      </div>
+
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">2. 选择模型权重 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="weight_id">
+            ${(machineWeights.length ? machineWeights : weights).map((w) => `<option value="${escapeHtml(w.id)}" ${f.weight_id === w.id ? 'selected' : ''}>${escapeHtml(w.name)} (${escapeHtml(w.metadata?.modelType || '未解析')})</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">3. 基础运行镜像</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="base_image_id">
+            <option value="">不指定镜像</option>
+            ${images.map((i) => `<option value="${escapeHtml(i.id)}" ${f.base_image_id === i.id ? 'selected' : ''}>${escapeHtml(i.name)}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+
+      <div class="card-l3 flex-col" style="gap:10px;">
+        <div class="text-sm fw-600">4. 锁定三组件版本（已自动带出默认版本，启动瞬间解析精确 Commit SHA）</div>
+        <div class="kv-grid">
+          <div class="field-group">
+            <label class="field-label">XEngine 版本</label>
+            <select class="select-ctrl" style="height:36px;" data-form-field="xengine_version_id">
+              ${cvs.filter((v) => v.component === 'xengine').map((v) => `<option value="${escapeHtml(v.id)}" ${f.xengine_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label">Evolith 版本</label>
+            <select class="select-ctrl" style="height:36px;" data-form-field="evolith_version_id">
+              ${cvs.filter((v) => v.component === 'evolith').map((v) => `<option value="${escapeHtml(v.id)}" ${f.evolith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label">Evalith 版本</label>
+            <select class="select-ctrl" style="height:36px;" data-form-field="evalith_version_id">
+              ${cvs.filter((v) => v.component === 'evalith').map((v) => `<option value="${escapeHtml(v.id)}" ${f.evalith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      ${f.task_mode === 'evalith_verify' ? `
+        <div class="field-group">
+          <label class="field-label">5. 目标机上已运行的沙箱 OpenAI 端点（目标机视角）*</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.sandbox_endpoint)}" data-form-field="sandbox_endpoint" placeholder="例如：http://127.0.0.1:8236/v1" />
+          <span class="field-help">将在目标机上运行真实 evalith gate 并自动把生成的 ReceiptV1 写入报告库与人工验收台。</span>
+        </div>
+      ` : ''}
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildTaskDetail(ctx, d) {
+  const t = (ctx.data.tasks || []).find((x) => x.id === d.id);
+  if (!t) return { titleHtml: '任务详情', size: 'xl', tabs: [], bodyHtml: '', footerHtml: '' };
+
+  const lv = t.locked_versions || {};
+  const isActive = ['queued', 'running'].includes(t.status);
+
+  return {
+    size: 'xl',
+    titleHtml: `<span>${escapeHtml(t.name)}</span> ${statusTag(t.status === 'running' ? '执行中' : t.status === 'awaiting_review' ? '待人工确认' : t.status === 'completed' ? '已完成' : t.status === 'failed' ? '失败' : t.status, t.status === 'completed' ? 'success' : t.status === 'failed' ? 'error' : t.status === 'awaiting_review' ? 'warning' : 'navy')}`,
+    tabs: [],
+    bodyHtml: `
+      ${t.error_message ? alertBanner({ tone: 'error', title: '任务阻断 / 报错信息', fact: t.error_message }) : ''}
+      ${kvGrid([
+        { key: '任务 ID', val: t.id, mono: true, copy: t.id },
+        { key: '当前步骤', val: t.current_step },
+        { key: '目标机 / 卡号', val: `${t.machine_name || t.machine_id} · GPU ${t.gpu_indices}`, mono: true },
+        { key: 'XEngine 锁定 SHA', val: lv.xengine?.sha ? `${lv.xengine.name} @ ${lv.xengine.sha.slice(0, 12)}` : '待锁定', mono: true },
+        { key: 'Evolith 锁定 SHA', val: lv.evolith?.sha ? `${lv.evolith.name} @ ${lv.evolith.sha.slice(0, 12)}` : '待锁定', mono: true },
+        { key: 'Evalith 锁定 SHA', val: lv.evalith?.sha ? `${lv.evalith.name} @ ${lv.evalith.sha.slice(0, 12)}` : '待锁定', mono: true },
+      ], 3)}
+      ${codeBlock({ title: `真实执行日志（${isActive ? '每 2 秒自动刷新中' : '已结束'}）`, lang: 'log', content: t.log_text || '等待日志输出…' })}
+    `,
+    footerHtml: `
+      ${t.result_receipt_id ? `<button type="button" class="btn btn-primary" data-goto-review="${escapeHtml(t.result_receipt_id)}">${icon('review', 14)} 去人工验收台确认报告</button>` : ''}
+      ${isActive ? `<button type="button" class="btn btn-danger-soft" data-cancel-task="${escapeHtml(t.id)}">终止任务</button>` : ''}
+      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
     `,
   };
 }

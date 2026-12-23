@@ -17,6 +17,8 @@ from pydantic import BaseModel, Field
 from .ai_tester import test_ai_model, test_ai_provider
 from .db import REPO_ROOT, get_conn, get_db_path, init_db, load_static_real_data, mask_secret, utc_now
 from .prober import inspect_weight, probe_machine, scan_weights_on_machine
+from .runner import cancel_pipeline_task, start_pipeline_task
+from .versions import check_docker_images_on_machine, list_docker_images_on_machine, resolve_git_ref
 
 app = FastAPI(title="XForge API", version="0.2.0")
 
@@ -106,6 +108,24 @@ def _row_to_receipt(row: sqlite3.Row) -> dict[str, Any]:
 def _row_to_issue(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["tags"] = json.loads(d.pop("tags_json", "[]") or "[]")
+    return d
+
+
+def _row_to_component_version(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["is_default"] = bool(d["is_default"])
+    return d
+
+
+def _row_to_base_image(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["is_default"] = bool(d["is_default"])
+    return d
+
+
+def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["locked_versions"] = json.loads(d.pop("locked_versions_json", None) or "{}")
     return d
 
 
@@ -254,6 +274,60 @@ class SandboxChatRequest(BaseModel):
     max_tokens: int = Field(512, ge=1, le=4096)
 
 
+class ComponentVersionCreate(BaseModel):
+    component: str = Field(..., pattern="^(xengine|evolith|evalith)$")
+    name: str = Field(..., min_length=1, max_length=120)
+    repo_url: str = Field(..., min_length=1)
+    git_ref: str = Field("main", min_length=1, max_length=120)
+    is_default: bool = False
+    notes: str = ""
+    auto_resolve: bool = True
+
+
+class ComponentVersionUpdate(BaseModel):
+    name: str | None = None
+    repo_url: str | None = None
+    git_ref: str | None = None
+    is_default: bool | None = None
+    notes: str | None = None
+
+
+class BaseImageCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=140)
+    image_uri: str = Field(..., min_length=1)
+    backend: str = Field("sm120", pattern="^(sm120|sail|ascend|dcu|all)$")
+    image_role: str = Field("xengine_runtime", pattern="^(xengine_runtime|vllm_base|vendor_base)$")
+    is_default: bool = False
+    notes: str = ""
+
+
+class BaseImageUpdate(BaseModel):
+    name: str | None = None
+    image_uri: str | None = None
+    backend: str | None = Field(None, pattern="^(sm120|sail|ascend|dcu|all)$")
+    image_role: str | None = Field(None, pattern="^(xengine_runtime|vllm_base|vendor_base)$")
+    is_default: bool | None = None
+    notes: str | None = None
+
+
+class CheckImagesRequest(BaseModel):
+    machine_id: str = Field(..., min_length=1)
+
+
+class PipelineTaskCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=180)
+    task_mode: str = Field("preflight_only", pattern="^(preflight_only|evalith_verify|evolve_and_verify|day0_bringup)$")
+    machine_id: str = Field(..., min_length=1)
+    gpu_indices: str = "0"
+    weight_id: str = Field(..., min_length=1)
+    base_image_id: str | None = None
+    xengine_version_id: str | None = None
+    evolith_version_id: str | None = None
+    evalith_version_id: str | None = None
+    baseline_receipt_id: str | None = None
+    sandbox_endpoint: str = ""
+
+
 # ── Bootstrap / Health ──
 
 @app.get("/api/health")
@@ -293,6 +367,29 @@ def api_bootstrap() -> dict[str, Any]:
         role_bindings = [dict(r) for r in conn.execute("SELECT * FROM agent_role_bindings ORDER BY role_key").fetchall()]
         receipts = [_row_to_receipt(r) for r in conn.execute("SELECT * FROM receipts ORDER BY created_at_utc DESC, id DESC").fetchall()]
         issues = [_row_to_issue(r) for r in conn.execute("SELECT * FROM issues ORDER BY date DESC, created_at DESC").fetchall()]
+        component_versions = [
+            _row_to_component_version(r)
+            for r in conn.execute("SELECT * FROM component_versions ORDER BY component, is_default DESC, updated_at DESC").fetchall()
+        ]
+        base_images = [
+            _row_to_base_image(r)
+            for r in conn.execute("SELECT * FROM base_images ORDER BY is_default DESC, updated_at DESC").fetchall()
+        ]
+        tasks = [
+            _row_to_task(r)
+            for r in conn.execute(
+                """
+                SELECT t.*, m.name AS machine_name, m.backend AS machine_backend,
+                       w.name AS weight_name, w.path AS weight_path,
+                       bi.name AS base_image_name, bi.image_uri AS base_image_uri
+                FROM pipeline_tasks t
+                LEFT JOIN machines m ON m.id = t.machine_id
+                LEFT JOIN model_weights w ON w.id = t.weight_id
+                LEFT JOIN base_images bi ON bi.id = t.base_image_id
+                ORDER BY t.created_at DESC
+                """
+            ).fetchall()
+        ]
     finally:
         conn.close()
 
@@ -303,6 +400,9 @@ def api_bootstrap() -> dict[str, Any]:
         "providers": providers,
         "aiModels": ai_models,
         "roleBindings": role_bindings,
+        "componentVersions": component_versions,
+        "baseImages": base_images,
+        "tasks": tasks,
         "receipts": receipts,
         "issues": issues,
         "supportMatrix": static_data.get("supportMatrix", []),
@@ -1066,6 +1166,272 @@ async def proxy_sandbox_chat(body: SandboxChatRequest) -> dict[str, Any]:
         raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"无法连接沙箱端点 {url}: {exc}") from exc
+
+
+# ── Component Versions (XEngine / Evolith / Evalith) & Base Images CRUD ──
+
+@app.post("/api/components")
+def create_component_version(body: ComponentVersionCreate) -> dict[str, Any]:
+    now = utc_now()
+    cid = _new_id("ver")
+    sha = ""
+    resolved_at = None
+    if body.auto_resolve:
+        ok, found_sha, _ = resolve_git_ref(body.repo_url, body.git_ref, timeout_s=10)
+        if ok and found_sha:
+            sha = found_sha
+            resolved_at = now
+    conn = get_conn()
+    try:
+        if body.is_default:
+            conn.execute("UPDATE component_versions SET is_default = 0 WHERE component = ?", (body.component,))
+        conn.execute(
+            """
+            INSERT INTO component_versions
+            (id, component, name, repo_url, git_ref, resolved_sha, resolved_at, is_default, notes, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (cid, body.component, body.name.strip(), body.repo_url.strip(), body.git_ref.strip(), sha, resolved_at, 1 if body.is_default else 0, body.notes.strip(), now, now),
+        )
+        conn.commit()
+        return _row_to_component_version(conn.execute("SELECT * FROM component_versions WHERE id = ?", (cid,)).fetchone())
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=f"同组件下已存在相同版本别名：{body.name}") from exc
+    finally:
+        conn.close()
+
+
+@app.put("/api/components/{ver_id}")
+def update_component_version(ver_id: str, body: ComponentVersionUpdate) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        existing = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="未找到组件版本")
+        updates = body.model_dump(exclude_none=True)
+        if updates.get("is_default"):
+            conn.execute("UPDATE component_versions SET is_default = 0 WHERE component = ?", (existing["component"],))
+        if "is_default" in updates:
+            updates["is_default"] = 1 if updates["is_default"] else 0
+        if not updates:
+            return _row_to_component_version(existing)
+        updates["updated_at"] = utc_now()
+        cols = ", ".join(f"{k} = ?" for k in updates.keys())
+        conn.execute(f"UPDATE component_versions SET {cols} WHERE id = ?", (*updates.values(), ver_id))
+        conn.commit()
+        return _row_to_component_version(conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone())
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="同组件下版本别名冲突") from exc
+    finally:
+        conn.close()
+
+
+@app.delete("/api/components/{ver_id}")
+def delete_component_version(ver_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM component_versions WHERE id = ?", (ver_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="未找到组件版本")
+        return {"deleted": True, "id": ver_id}
+    finally:
+        conn.close()
+
+
+@app.post("/api/components/{ver_id}/resolve")
+def api_resolve_component(ver_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到组件版本")
+        ok, sha, err = resolve_git_ref(row["repo_url"], row["git_ref"], timeout_s=15)
+        if not ok or not sha:
+            return {"ok": False, "error": err, "version": _row_to_component_version(row)}
+        now = utc_now()
+        conn.execute(
+            "UPDATE component_versions SET resolved_sha = ?, resolved_at = ?, updated_at = ? WHERE id = ?",
+            (sha, now, now, ver_id),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
+        return {"ok": True, "sha": sha, "version": _row_to_component_version(updated)}
+    finally:
+        conn.close()
+
+
+@app.post("/api/images")
+def create_base_image(body: BaseImageCreate) -> dict[str, Any]:
+    now = utc_now()
+    iid = _new_id("img")
+    conn = get_conn()
+    try:
+        if body.is_default:
+            conn.execute("UPDATE base_images SET is_default = 0 WHERE backend = ?", (body.backend,))
+        conn.execute(
+            """
+            INSERT INTO base_images
+            (id, name, image_uri, backend, image_role, is_default, notes, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (iid, body.name.strip(), body.image_uri.strip(), body.backend, body.image_role, 1 if body.is_default else 0, body.notes.strip(), now, now),
+        )
+        conn.commit()
+        return _row_to_base_image(conn.execute("SELECT * FROM base_images WHERE id = ?", (iid,)).fetchone())
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=f"基础镜像名称已存在：{body.name}") from exc
+    finally:
+        conn.close()
+
+
+@app.put("/api/images/{img_id}")
+def update_base_image(img_id: str, body: BaseImageUpdate) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        existing = conn.execute("SELECT * FROM base_images WHERE id = ?", (img_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="未找到基础镜像")
+        updates = body.model_dump(exclude_none=True)
+        if updates.get("is_default"):
+            conn.execute("UPDATE base_images SET is_default = 0 WHERE backend = ?", (updates.get("backend") or existing["backend"],))
+        if "is_default" in updates:
+            updates["is_default"] = 1 if updates["is_default"] else 0
+        if not updates:
+            return _row_to_base_image(existing)
+        updates["updated_at"] = utc_now()
+        cols = ", ".join(f"{k} = ?" for k in updates.keys())
+        conn.execute(f"UPDATE base_images SET {cols} WHERE id = ?", (*updates.values(), img_id))
+        conn.commit()
+        return _row_to_base_image(conn.execute("SELECT * FROM base_images WHERE id = ?", (img_id,)).fetchone())
+    finally:
+        conn.close()
+
+
+@app.delete("/api/images/{img_id}")
+def delete_base_image(img_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM base_images WHERE id = ?", (img_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="未找到基础镜像")
+        return {"deleted": True, "id": img_id}
+    finally:
+        conn.close()
+
+
+@app.post("/api/images/check-on-machine")
+def api_check_images_on_machine(body: CheckImagesRequest) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
+        if not m:
+            raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        imgs = [r["image_uri"] for r in conn.execute("SELECT image_uri FROM base_images").fetchall()]
+        ok, res, err = check_docker_images_on_machine(dict(m), imgs)
+        if not ok:
+            raise HTTPException(status_code=400, detail=err)
+        return res
+    finally:
+        conn.close()
+
+
+@app.post("/api/machines/{machine_id}/scan-images")
+def api_scan_images_on_machine(machine_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (machine_id,)).fetchone()
+        if not m:
+            raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        ok, items, err = list_docker_images_on_machine(dict(m))
+        if not ok:
+            raise HTTPException(status_code=400, detail=err)
+        return {"machineId": machine_id, "items": items}
+    finally:
+        conn.close()
+
+
+# ── Pipeline Tasks Execution & Live Logs ──
+
+@app.get("/api/tasks/{task_id}")
+def get_pipeline_task(task_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            """
+            SELECT t.*, m.name AS machine_name, m.backend AS machine_backend,
+                   w.name AS weight_name, w.path AS weight_path,
+                   bi.name AS base_image_name, bi.image_uri AS base_image_uri
+            FROM pipeline_tasks t
+            LEFT JOIN machines m ON m.id = t.machine_id
+            LEFT JOIN model_weights w ON w.id = t.weight_id
+            LEFT JOIN base_images bi ON bi.id = t.base_image_id
+            WHERE t.id = ?
+            """,
+            (task_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到流水线任务")
+        return _row_to_task(row)
+    finally:
+        conn.close()
+
+
+@app.post("/api/tasks")
+def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
+    now = utc_now()
+    tid = _new_id("task")
+    conn = get_conn()
+    try:
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
+        if not m:
+            raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        if m["auth_status"] == "forbidden":
+            raise HTTPException(status_code=400, detail="目标算力机器授权状态为「禁止使用」，拒绝创建任务")
+        w = conn.execute("SELECT * FROM model_weights WHERE id = ?", (body.weight_id,)).fetchone()
+        if not w:
+            raise HTTPException(status_code=404, detail="目标模型权重不存在")
+        conn.execute(
+            """
+            INSERT INTO pipeline_tasks
+            (id, name, task_mode, machine_id, gpu_indices, weight_id, base_image_id,
+             xengine_version_id, evolith_version_id, evalith_version_id, baseline_receipt_id,
+             sandbox_endpoint, status, current_step, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '已入队，准备启动', ?, ?)
+            """,
+            (
+                tid, body.name.strip(), body.task_mode, body.machine_id, body.gpu_indices.strip() or "0",
+                body.weight_id, body.base_image_id or None,
+                body.xengine_version_id or None, body.evolith_version_id or None, body.evalith_version_id or None,
+                body.baseline_receipt_id or None, body.sandbox_endpoint.strip(), now, now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    start_pipeline_task(tid)
+    return get_pipeline_task(tid)
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+def api_cancel_task(task_id: str) -> dict[str, Any]:
+    cancel_pipeline_task(task_id)
+    return get_pipeline_task(task_id)
+
+
+@app.delete("/api/tasks/{task_id}")
+def delete_pipeline_task(task_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM pipeline_tasks WHERE id = ?", (task_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="未找到流水线任务")
+        return {"deleted": True, "id": task_id}
+    finally:
+        conn.close()
 
 
 # ── Static Frontend Hosting ──

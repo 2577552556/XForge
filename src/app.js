@@ -233,6 +233,14 @@ function openDeleteModal(kind, id, name) {
 // ── Global Event Delegation ──
 
 document.addEventListener('click', async (e) => {
+  // Backdrop direct click closes overlay without blocking child button clicks
+  if (e.target && e.target.dataset && e.target.dataset.backdropClose) {
+    if (e.target.dataset.backdropClose === 'modal') ctx.ui.modal = null;
+    else ctx.ui.drawer = null;
+    renderOverlays(ctx);
+    return;
+  }
+
   const el = e.target.closest('[data-nav],[data-reload-all],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-submit-provider],[data-test-provider],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 

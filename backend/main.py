@@ -21,6 +21,14 @@ from .prober import inspect_weight, probe_machine, scan_weights_on_machine
 app = FastAPI(title="XForge API", version="0.2.0")
 
 
+@app.middleware("http")
+async def _no_cache_frontend(request, call_next):
+    resp = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/src/"):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
 @app.on_event("startup")
 def _on_startup() -> None:
     init_db()

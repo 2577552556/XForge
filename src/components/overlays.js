@@ -58,8 +58,8 @@ export function renderOverlays(ctx) {
     else if (d.type === 'issue-form') c = buildIssueForm(ctx, d);
 
     drawerRoot.innerHTML = `
-      <div class="overlay-backdrop open" data-close-overlay="drawer" role="dialog" aria-modal="true">
-        <div class="drawer-panel drawer-${c.size}" onclick="event.stopPropagation()">
+      <div class="overlay-backdrop open" data-backdrop-close="drawer" role="dialog" aria-modal="true">
+        <div class="drawer-panel drawer-${c.size}">
           <div class="drawer-header">
             <h2 class="drawer-title">${c.titleHtml}</h2>
             <button type="button" class="icon-btn" data-close-overlay="drawer" aria-label="关闭抽屉">${icon('x', 16)}</button>
@@ -85,8 +85,8 @@ export function renderOverlays(ctx) {
   } else {
     const m = ctx.ui.modal;
     modalRoot.innerHTML = `
-      <div class="modal-backdrop open" data-close-overlay="modal" role="dialog" aria-modal="true">
-        <div class="modal-dialog modal-sm" onclick="event.stopPropagation()">
+      <div class="modal-backdrop open" data-backdrop-close="modal" role="dialog" aria-modal="true">
+        <div class="modal-dialog modal-sm">
           <div class="modal-header">
             <h3 class="modal-title">${escapeHtml(m.title)}</h3>
             <button type="button" class="icon-btn" data-close-overlay="modal" aria-label="关闭弹窗">${icon('x', 16)}</button>

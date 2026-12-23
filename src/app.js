@@ -11,7 +11,7 @@ import { renderDesignSystem } from './pages/designSystem.js';
 import { renderMachines } from './pages/machines.js';
 import { renderReleases } from './pages/releases.js';
 import { renderReports } from './pages/reports.js';
-import { renderReview } from './pages/review.js';
+import { PRESET_PROMPTS, renderReview } from './pages/review.js';
 import { renderTasks } from './pages/tasks.js';
 import { renderWeights } from './pages/weights.js';
 
@@ -62,6 +62,9 @@ const ctx = {
     componentVersions: [],
     baseImages: [],
     tasks: [],
+    sandboxes: [],
+    releases: [],
+    evalithSuites: [],
     receipts: [],
     issues: [],
     supportMatrix: [],
@@ -88,10 +91,12 @@ const ctx = {
     compTab: 'xengine',
     imgCheckMachineId: '',
     imgCheckResults: {},
+    taskViewTab: 'tasks',
     taskFilter: 'all',
     reportFilters: { tab: 'all', schema: 'all', q: '' },
     selectedReportIds: [],
     reviewSelectedId: null,
+    reviewSandboxId: undefined,
     reviewQuery: '',
     sandboxEndpoint: localStorage.getItem('xforge_sandbox_endpoint') || '',
     sandboxModel: localStorage.getItem('xforge_sandbox_model') || '',
@@ -236,6 +241,8 @@ function openDeleteModal(kind, id, name) {
     component: `确定删除组件版本「${name}」？`,
     image: `确定删除基础镜像配置「${name}」？（不会删除节点磁盘上的 Docker 镜像）`,
     task: `确定删除任务记录「${name}」？`,
+    sandbox: `确定删除受管沙箱记录「${name}」？（若容器仍在运行，将一并停止并释放 GPU）`,
+    release: `确定删除镜像交付记录「${name}」？（不会删除远端 OCI 仓库中已推送的镜像）`,
   };
   ctx.ui.modal = {
     title: '确认删除操作',
@@ -259,7 +266,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-submit-provider],[data-test-provider],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-comp-tab],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-tf-tab],[data-open-task-form],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-submit-provider],[data-test-provider],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-comp-tab],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-task-view],[data-tf-tab],[data-open-task-form],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -529,13 +536,15 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
-    // Pipeline Tasks
+    // Pipeline Tasks & Managed Sandboxes
+    if (el.dataset.taskView) { ctx.ui.taskViewTab = el.dataset.taskView; renderPage(); return; }
     if (el.dataset.tfTab) { ctx.ui.taskFilter = el.dataset.tfTab; renderPage(); return; }
     if (el.dataset.openTaskForm) { ctx.ui.drawer = { type: 'task-form' }; renderOverlays(ctx); return; }
     if (el.dataset.openTaskDetail) { ctx.ui.drawer = { type: 'task-detail', id: el.dataset.openTaskDetail }; renderOverlays(ctx); return; }
     if (el.dataset.submitTask) {
       const f = ctx.ui.drawer?.form;
       if (!f?.name?.trim() || !f?.machine_id || !f?.weight_id) { showToast('请完整填写任务名、算力机与模型权重', 'warning'); return; }
+      const sbxSrc = f.sandbox_source || 'auto';
       const created = await api.createTask({
         name: f.name.trim(),
         task_mode: f.task_mode,
@@ -547,10 +556,23 @@ document.addEventListener('click', async (e) => {
         evolith_version_id: f.evolith_version_id || null,
         evalith_version_id: f.evalith_version_id || null,
         baseline_receipt_id: f.baseline_receipt_id || null,
-        sandbox_endpoint: (f.sandbox_endpoint || '').trim(),
+        suite_id: f.suite_id || 'quick_smoke',
+        auto_create_sandbox: sbxSrc === 'auto',
+        sandbox_id: sbxSrc === 'existing' ? (f.sandbox_id || null) : null,
+        sandbox_endpoint: sbxSrc === 'external' ? (f.sandbox_endpoint || '').trim() : '',
+        keep_sandbox_for_review: Boolean(f.keep_sandbox_for_review),
+        enable_logprob_probe: Boolean(f.enable_logprob_probe),
+        enable_greedy_probe: Boolean(f.enable_greedy_probe),
+        launch_config: {
+          max_model_len: Number(f.max_model_len) || 32768,
+          kv_cache_dtype: f.kv_cache_dtype || 'auto',
+          auto_stop_hours: Number(f.auto_stop_hours) || 4,
+          extra_args: (f.extra_args || '').trim(),
+        },
       });
       await reloadBootstrap(true);
       ctx.ui.drawer = { type: 'task-detail', id: created.id };
+      ctx.ui.taskViewTab = 'tasks';
       navigate('tasks');
       showToast(`任务 ${created.id} 已启动，正在实时回传 SSH 日志`, 'success');
       return;
@@ -562,6 +584,134 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
+    // Managed Sandboxes
+    if (el.dataset.openSandboxForm) { ctx.ui.drawer = { type: 'sandbox-form' }; renderOverlays(ctx); return; }
+    if (el.dataset.submitSandbox) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.name?.trim() || !f?.machine_id || !f?.weight_id || !f?.base_image_id) {
+        showToast('请完整填写沙箱名、算力机、权重与基础镜像', 'warning');
+        return;
+      }
+      ctx.ui.busyKey = 'sandbox-start';
+      renderOverlays(ctx);
+      showToast('正在目标机空闲卡拉起受管沙箱并等待 /ready 就绪（约 30–120 秒）…', 'info');
+      const created = await api.createSandbox({
+        name: f.name.trim(),
+        machine_id: f.machine_id,
+        weight_id: f.weight_id,
+        base_image_id: f.base_image_id,
+        xengine_version_id: f.xengine_version_id || null,
+        gpu_indices: (f.gpu_indices || '0').trim(),
+        served_model_name: (f.served_model_name || '').trim(),
+        max_model_len: Number(f.max_model_len) || 32768,
+        max_seqs: Number(f.max_seqs) || 16,
+        kv_cache_dtype: f.kv_cache_dtype || 'auto',
+        enable_prefix_caching: f.enable_prefix_caching !== false,
+        auto_stop_hours: Number(f.auto_stop_hours) || 4,
+        extra_args: (f.extra_args || '').trim(),
+      });
+      ctx.ui.busyKey = null;
+      ctx.ui.drawer = null;
+      await reloadBootstrap(true);
+      showToast(`受管沙箱 ${created.container_name} 已就绪 (${created.endpoint_url})`, 'success');
+      return;
+    }
+    if (el.dataset.checkSandbox) {
+      const res = await api.checkSandboxHealth(el.dataset.checkSandbox);
+      await reloadBootstrap(true);
+      showToast(res.ok ? `沙箱健康正常 (/ready=200)` : `沙箱状态异常：${res.error}`, res.ok ? 'success' : 'warning');
+      return;
+    }
+    if (el.dataset.openSandboxLogs) {
+      const sid = el.dataset.openSandboxLogs;
+      ctx.ui.drawer = { type: 'sandbox-logs', id: sid, logs: '正在拉取目标机容器日志…' };
+      renderOverlays(ctx);
+      const res = await api.getSandboxLogs(sid, 160);
+      if (ctx.ui.drawer?.type === 'sandbox-logs' && ctx.ui.drawer.id === sid) {
+        ctx.ui.drawer.logs = res.ok ? (res.logs || '(空日志)') : `拉取日志失败：${res.error}`;
+        renderOverlays(ctx);
+      }
+      return;
+    }
+    if (el.dataset.confirmStopSandbox) {
+      const sid = el.dataset.confirmStopSandbox;
+      const cname = el.dataset.targetName || sid;
+      ctx.ui.modal = {
+        title: '确认停止受管沙箱并释放 GPU',
+        bodyHtml: `<div class="text-sm text-muted">将执行 <code>docker rm -f ${escapeHtml(cname)}</code> 停止并清理该受管容器，立即释放其占用的 GPU 显存。宿主机上其他非受管容器不受影响。</div>`,
+        footerHtml: `
+          <button type="button" class="btn btn-danger" data-exec-stop-sandbox="${escapeHtml(sid)}">确认停止释卡</button>
+          <button type="button" class="btn" data-close-overlay="modal">取消</button>
+        `,
+      };
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.execStopSandbox) {
+      const sid = el.dataset.execStopSandbox;
+      await api.stopSandbox(sid);
+      ctx.ui.modal = null;
+      ctx.ui.reviewSandboxId = undefined;
+      await reloadBootstrap(true);
+      showToast('受管沙箱已停止，GPU 显存已释放', 'success');
+      return;
+    }
+
+    // Releases (Fail-Closed Publish & Compose Export)
+    if (el.dataset.openReleaseForm) { ctx.ui.drawer = { type: 'release-form' }; renderOverlays(ctx); return; }
+    if (el.dataset.openReleaseDetail) { ctx.ui.drawer = { type: 'release-detail', id: el.dataset.openReleaseDetail }; renderOverlays(ctx); return; }
+    if (el.dataset.submitRelease) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.receipt_id || !f?.machine_id || !f?.tag?.trim()) {
+        showToast('请完整填写签核报告、版本 Tag 与构建机', 'warning');
+        return;
+      }
+      const created = await api.createRelease({
+        tag: f.tag.trim(),
+        name: (f.name || '').trim(),
+        receipt_id: f.receipt_id,
+        machine_id: f.machine_id,
+        registry: (f.registry || '').trim(),
+        base_image_uri: (f.base_image_uri || '').trim(),
+        published_by: (f.published_by || '杨家玮').trim(),
+        push_now: false,
+      });
+      await reloadBootstrap(true);
+      ctx.ui.drawer = { type: 'release-detail', id: created.id };
+      navigate('releases');
+      showToast(`已启动 Dry-Run 隐私扫描与发布清单校验 (${created.tag})`, 'success');
+      return;
+    }
+    if (el.dataset.confirmPublishRelease) {
+      const relId = el.dataset.confirmPublishRelease;
+      const tag = el.dataset.targetName || relId;
+      ctx.ui.modal = {
+        title: '确认正式构建并推送镜像',
+        bodyHtml: `<div class="text-sm text-muted">将在构建机上运行 <code>publish_release_image.py --push --confirm-publish</code> 为版本 <strong>${escapeHtml(tag)}</strong> 执行真实镜像构建与推送。请确保构建机已完成目标仓库 <code>docker login</code>。</div>`,
+        footerHtml: `
+          <button type="button" class="btn btn-primary" data-exec-publish-release="${escapeHtml(relId)}">确认构建并推送</button>
+          <button type="button" class="btn" data-close-overlay="modal">取消</button>
+        `,
+      };
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.execPublishRelease) {
+      const relId = el.dataset.execPublishRelease;
+      await api.publishReleaseNow(relId);
+      ctx.ui.modal = null;
+      await reloadBootstrap(true);
+      ctx.ui.drawer = { type: 'release-detail', id: relId };
+      renderOverlays(ctx);
+      showToast('已触发正式镜像构建与推送，日志实时刷新中', 'success');
+      return;
+    }
+    if (el.dataset.downloadCompose) {
+      const rel = (ctx.data.releases || []).find((x) => x.id === el.dataset.downloadCompose);
+      if (rel?.compose_yaml) triggerFileDownload(`docker-compose.${rel.tag}.yaml`, rel.compose_yaml, 'text/yaml');
+      return;
+    }
+
     // 7 & 8. Receipts, Sign-off, Sandbox Proxy
     if (el.dataset.rfTab) { ctx.ui.reportFilters.tab = el.dataset.rfTab; renderPage(); return; }
     if (el.dataset.rfClear) { ctx.ui.reportFilters = { tab: 'all', schema: 'all', q: '' }; renderPage(); return; }
@@ -570,6 +720,14 @@ document.addEventListener('click', async (e) => {
     if (el.dataset.openCompare && ctx.ui.selectedReportIds.length === 2) {
       ctx.ui.drawer = { type: 'compare', ids: [...ctx.ui.selectedReportIds] };
       renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.comparePair) {
+      const pair = el.dataset.comparePair.split('|').filter(Boolean);
+      if (pair.length === 2) {
+        ctx.ui.drawer = { type: 'compare', ids: pair };
+        renderOverlays(ctx);
+      }
       return;
     }
     if (el.dataset.openImportReceipt) { ctx.ui.drawer = { type: 'import-receipt' }; renderOverlays(ctx); return; }
@@ -602,21 +760,30 @@ document.addEventListener('click', async (e) => {
     }
 
     if (el.dataset.downloadReport) {
-      const r = ctx.data.receipts.find((x) => x.id === el.dataset.downloadReport);
-      if (r) triggerFileDownload(`${r.id}.json`, JSON.stringify(r, null, 2), 'application/json');
+      const rid = el.dataset.downloadReport;
+      const resp = await fetch(`/api/receipts/${encodeURIComponent(rid)}/raw`);
+      if (resp.ok) {
+        const text = await resp.text();
+        triggerFileDownload(`${rid}.receipt.v1.json`, text, 'application/json');
+      } else {
+        const r = ctx.data.receipts.find((x) => x.id === rid);
+        if (r) triggerFileDownload(`${r.id}.json`, JSON.stringify(r, null, 2), 'application/json');
+      }
       return;
     }
 
-    if (el.dataset.gotoReview) { ctx.ui.drawer = null; ctx.ui.reviewSelectedId = el.dataset.gotoReview; navigate('review'); return; }
-    if (el.dataset.selectReview) { ctx.ui.reviewSelectedId = el.dataset.selectReview; renderPage(); return; }
+    if (el.dataset.gotoReview) { ctx.ui.drawer = null; ctx.ui.reviewSelectedId = el.dataset.gotoReview; ctx.ui.reviewSandboxId = undefined; navigate('review'); return; }
+    if (el.dataset.selectReview) { ctx.ui.reviewSelectedId = el.dataset.selectReview; ctx.ui.reviewSandboxId = undefined; renderPage(); return; }
 
     if (el.dataset.signoffApprove) {
       const id = el.dataset.signoffApprove;
       const reviewer = (document.getElementById('review-signer-input')?.value || '杨家玮').trim();
       const note = (document.getElementById('review-feedback-box')?.value || '').trim();
-      await api.signoffReceipt(id, { status: 'approved', reviewer, note, bind_baseline: true });
+      const res = await api.signoffReceipt(id, { status: 'approved', reviewer, note, bind_baseline: true, stop_sandbox: true });
+      ctx.ui.reviewSandboxId = undefined;
       await reloadBootstrap(true);
-      showToast(`已签核通过 ${id} 并绑定为下轮基线（已写入 SQLite）`, 'success');
+      const extra = res.stoppedSandbox ? `，并已自动释放沙箱 ${res.stoppedSandbox}` : '';
+      showToast(`已签核通过 ${id} 并晋升为下轮基线${extra}`, 'success');
       return;
     }
 
@@ -626,8 +793,15 @@ document.addEventListener('click', async (e) => {
       const reviewer = (document.getElementById('review-signer-input')?.value || '杨家玮').trim();
       const note = (document.getElementById('review-feedback-box')?.value || '').trim();
       const server = document.getElementById('review-server-select')?.value || '';
+      const attachChat = document.getElementById('review-attach-chat')?.checked;
       if (!note) { showToast('请先填写问题现象再退回建档', 'warning'); return; }
-      await api.signoffReceipt(id, { status: 'rejected', reviewer, note, bind_baseline: false });
+      let fullSummary = note;
+      const hist = ctx.ui.chatHistory[id] || [];
+      if (attachChat && hist.length) {
+        const snippet = hist.slice(-4).map((m) => `[${m.role === 'user' ? '人工提问' : '沙箱回复'}] ${m.text.slice(0, 320)}${m.meta ? ` (${m.meta})` : ''}`).join('\n');
+        fullSummary += `\n\n---\n### 附带人工试测上下文\n${snippet}`;
+      }
+      await api.signoffReceipt(id, { status: 'rejected', reviewer, note, bind_baseline: false, stop_sandbox: false });
       const created = await api.createIssue({
         title: `[验收反馈] ${r ? `${r.model} (${r.id})` : id}: ${note.slice(0, 52)}`,
         status: 'open',
@@ -635,7 +809,7 @@ document.addEventListener('click', async (e) => {
         server: server || r?.hardware || '',
         receipt_id: id,
         tags: [r?.engine || 'xengine', 'human-review', 'evalith'].filter(Boolean),
-        summary: note,
+        summary: fullSummary,
       });
       await reloadBootstrap(true);
       navigate('agent');
@@ -643,24 +817,37 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
-    if (el.dataset.sendRealChat) {
-      const rid = el.dataset.sendRealChat;
+    if (el.dataset.sendRealChat || el.dataset.sendPreset) {
+      const isPreset = Boolean(el.dataset.sendPreset);
+      const rid = isPreset ? el.dataset.reviewId : el.dataset.sendRealChat;
+      const preset = isPreset ? PRESET_PROMPTS.find((p) => p.key === el.dataset.sendPreset) : null;
+      const sbxSelect = document.getElementById('review-sandbox-select');
+      const sbxId = sbxSelect?.value || '';
       const endpoint = (document.getElementById('sandbox-endpoint-input')?.value || '').trim();
       const model = (document.getElementById('sandbox-model-input')?.value || '').trim();
-      const prompt = (document.getElementById('review-chat-input')?.value || '').trim();
-      ctx.ui.sandboxEndpoint = endpoint;
+      const prompt = isPreset ? (preset?.prompt || '') : (document.getElementById('review-chat-input')?.value || '').trim();
+      if (!sbxId) {
+        ctx.ui.sandboxEndpoint = endpoint;
+        localStorage.setItem('xforge_sandbox_endpoint', endpoint);
+      }
       ctx.ui.sandboxModel = model;
-      localStorage.setItem('xforge_sandbox_endpoint', endpoint);
       localStorage.setItem('xforge_sandbox_model', model);
-      if (!endpoint || !prompt) { showToast('请填写沙箱 Base URL 和测试提示词', 'warning'); return; }
+      if ((!sbxId && !endpoint) || !prompt) { showToast('请选择运行中的受管沙箱（或填写 Base URL）并输入提示词', 'warning'); return; }
       if (!ctx.ui.chatHistory[rid]) ctx.ui.chatHistory[rid] = [];
-      ctx.ui.chatHistory[rid].push({ role: 'user', text: prompt });
+      ctx.ui.chatHistory[rid].push({ role: 'user', text: isPreset ? `[预设 · ${preset.label}]\n${prompt}` : prompt });
       ctx.ui.busyKey = 'sandbox';
       renderPage();
       try {
-        const res = await api.sandboxChat({ endpoint, model, prompt });
-        const meta = `真实响应 ${res.elapsedMs}ms${res.usage ? ` · prompt=${res.usage.prompt_tokens} · completion=${res.usage.completion_tokens}` : ''}`;
-        ctx.ui.chatHistory[rid].push({ role: 'assistant', text: res.content || '(空响应)', meta });
+        const res = await api.sandboxChat({
+          sandbox_id: sbxId || null,
+          endpoint: sbxId ? '' : endpoint,
+          model,
+          prompt,
+        });
+        const via = res.viaMachine ? `经 SSH(${res.viaMachine}) · ` : '';
+        const meta = `${via}真实响应 ${res.elapsedMs}ms${res.usage ? ` · prompt=${res.usage.prompt_tokens} · completion=${res.usage.completion_tokens}` : ''}`;
+        const replyBody = res.reasoning ? `[思考过程]\n${res.reasoning}\n\n[正式回答]\n${res.content || '(空)'}` : (res.content || '(空响应)');
+        ctx.ui.chatHistory[rid].push({ role: 'assistant', text: replyBody, meta });
       } catch (err) {
         ctx.ui.chatHistory[rid].push({ role: 'assistant', text: `调用失败：${err.message}`, meta: `后端代理报错` });
       } finally {
@@ -712,6 +899,8 @@ document.addEventListener('click', async (e) => {
       else if (kind === 'component') await api.deleteComponent(id);
       else if (kind === 'image') await api.deleteImage(id);
       else if (kind === 'task') await api.deleteTask(id);
+      else if (kind === 'sandbox') await api.deleteSandbox(id);
+      else if (kind === 'release') await api.deleteRelease(id);
       ctx.ui.modal = null;
       ctx.ui.drawer = null;
       await reloadBootstrap(true);
@@ -771,9 +960,10 @@ document.addEventListener('change', async (e) => {
       return;
     }
     if (t.dataset.imgCheckMachine) { ctx.ui.imgCheckMachineId = t.value; ctx.ui.imgCheckResults = {}; renderPage(); return; }
+    if (t.dataset.reviewSandboxSelect) { ctx.ui.reviewSandboxId = t.value; renderPage(); return; }
     if (t.dataset.formField && ctx.ui.drawer?.form) {
       ctx.ui.drawer.form[t.dataset.formField] = t.value;
-      if (['connection_mode', 'ssh_auth_type', 'task_mode', 'machine_id'].includes(t.dataset.formField)) renderOverlays(ctx);
+      if (['connection_mode', 'ssh_auth_type', 'task_mode', 'machine_id', 'sandbox_source'].includes(t.dataset.formField)) renderOverlays(ctx);
       return;
     }
     if (t.dataset.formCheck && ctx.ui.drawer?.form) {
@@ -841,16 +1031,17 @@ window.addEventListener('hashchange', () => {
 renderAll();
 reloadBootstrap();
 
-// Live 2s polling while any pipeline task is active (pauses when tab hidden, §1 frontend-architecture)
+// Live 2s polling while any pipeline task or release build is active (pauses when tab hidden, §1 frontend-architecture)
 setInterval(async () => {
   if (document.hidden) return;
-  const hasRunning = (ctx.data.tasks || []).some((t) => ['queued', 'running'].includes(t.status));
+  const hasRunning = (ctx.data.tasks || []).some((t) => ['queued', 'running'].includes(t.status))
+    || (ctx.data.releases || []).some((r) => ['queued', 'building'].includes(r.status));
   if (!hasRunning) return;
   try {
     const fresh = await api.bootstrap();
     ctx.data = fresh;
-    if (ctx.ui.route === 'tasks' || ctx.ui.route === 'dashboard') renderPage();
-    if (ctx.ui.drawer?.type === 'task-detail') renderOverlays(ctx);
+    if (['tasks', 'dashboard', 'releases', 'review', 'reports'].includes(ctx.ui.route)) renderPage();
+    if (['task-detail', 'release-detail'].includes(ctx.ui.drawer?.type)) renderOverlays(ctx);
     renderSidebar();
   } catch (_) {}
 }, 2000);

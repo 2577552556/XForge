@@ -10,63 +10,81 @@ import json
 import os
 import shlex
 import subprocess
+import time
 from typing import Any
 
 
-def _run_remote_or_local(machine: dict[str, Any], remote_cmd: str, timeout_s: int = 20) -> tuple[bool, str, str]:
+def build_ssh_command(machine: dict[str, Any], remote_cmd: str) -> tuple[list[str], dict[str, str], str]:
+    """Build SSH/local subprocess argv + env with ControlMaster multiplexing to avoid MaxStartups drops."""
     mode = machine.get("connection_mode", "ssh")
     env = os.environ.copy()
     if mode == "local":
-        cmd = ["bash", "-lc", remote_cmd]
-    else:
-        host = (machine.get("ssh_host") or "").strip()
-        if not host:
-            return False, "", "SSH 主机地址为空，请先编辑算力机器填写可被 XForge 后端解析的真实 IP 或域名"
-        port = int(machine.get("ssh_port") or 22)
-        user = (machine.get("ssh_user") or "").strip()
-        auth_type = (machine.get("ssh_auth_type") or "key_path").strip()
-        key_path = (machine.get("ssh_key_path") or "").strip()
-        password = machine.get("ssh_password") or ""
+        return ["bash", "-lc", remote_cmd], env, ""
 
-        target = f"{user}@{host}" if user else host
-        ssh_cmd = [
-            "ssh",
-            "-o", "ConnectTimeout=6",
-            "-o", "StrictHostKeyChecking=accept-new",
-        ]
-        if port != 22:
-            ssh_cmd += ["-p", str(port)]
+    host = (machine.get("ssh_host") or "").strip()
+    if not host:
+        return [], env, "SSH 主机地址为空，请先编辑算力机器填写可被 XForge 后端解析的真实 IP 或域名"
+    port = int(machine.get("ssh_port") or 22)
+    user = (machine.get("ssh_user") or "").strip()
+    auth_type = (machine.get("ssh_auth_type") or "key_path").strip()
+    key_path = (machine.get("ssh_key_path") or "").strip()
+    password = machine.get("ssh_password") or ""
 
-        if auth_type == "password":
-            if not password:
-                return False, "", "认证方式为密码，但尚未配置 SSH 密码，请点击「编辑」填写"
-            env["SSHPASS"] = password
-            ssh_cmd += ["-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "PubkeyAuthentication=no"]
-            cmd = ["sshpass", "-e", *ssh_cmd, target, remote_cmd]
-        else:
-            ssh_cmd += ["-o", "BatchMode=yes"]
-            if key_path:
-                ssh_cmd += ["-o", "IdentitiesOnly=yes", "-i", key_path]
-            cmd = [*ssh_cmd, target, remote_cmd]
+    target = f"{user}@{host}" if user else host
+    ssh_cmd = [
+        "ssh",
+        "-o", "ConnectTimeout=8",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPath=/tmp/xf-ssh-%C",
+        "-o", "ControlPersist=120",
+        "-o", "ServerAliveInterval=30",
+    ]
+    if port != 22:
+        ssh_cmd += ["-p", str(port)]
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            env=env,
-        )
-        if proc.returncode == 0:
-            return True, proc.stdout.strip(), proc.stderr.strip()
-        err = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-        return False, proc.stdout.strip(), err
-    except subprocess.TimeoutExpired:
-        return False, "", f"执行超时（>{timeout_s}s）"
-    except FileNotFoundError as exc:
-        return False, "", f"缺少命令依赖：{exc}"
-    except Exception as exc:
-        return False, "", str(exc)
+    if auth_type == "password":
+        if not password:
+            return [], env, "认证方式为密码，但尚未配置 SSH 密码，请点击「编辑」填写"
+        env["SSHPASS"] = password
+        ssh_cmd += ["-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "PubkeyAuthentication=no"]
+        return ["sshpass", "-e", *ssh_cmd, target, remote_cmd], env, ""
+
+    ssh_cmd += ["-o", "BatchMode=yes"]
+    if key_path:
+        ssh_cmd += ["-o", "IdentitiesOnly=yes", "-i", key_path]
+    return [*ssh_cmd, target, remote_cmd], env, ""
+
+
+def _run_remote_or_local(machine: dict[str, Any], remote_cmd: str, timeout_s: int = 20) -> tuple[bool, str, str]:
+    cmd, env, build_err = build_ssh_command(machine, remote_cmd)
+    if build_err:
+        return False, "", build_err
+
+    transient_markers = ("kex_exchange_identification", "Connection reset by peer", "Connection closed by")
+    for attempt in range(3):
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                env=env,
+            )
+            if proc.returncode == 0:
+                return True, proc.stdout.strip(), proc.stderr.strip()
+            err = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+            if attempt < 2 and any(m in err for m in transient_markers):
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            return False, proc.stdout.strip(), err
+        except subprocess.TimeoutExpired:
+            return False, "", f"执行超时（>{timeout_s}s）"
+        except FileNotFoundError as exc:
+            return False, "", f"缺少命令依赖：{exc}"
+        except Exception as exc:
+            return False, "", str(exc)
+    return False, "", "SSH 连接多次重试后失败"
 
 
 MACHINE_PROBE_PY = r'''

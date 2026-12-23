@@ -216,6 +216,66 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS sandboxes (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                machine_id TEXT NOT NULL,
+                weight_id TEXT NOT NULL,
+                base_image_id TEXT,
+                xengine_version_id TEXT,
+                xengine_sha TEXT NOT NULL DEFAULT '',
+                gpu_indices TEXT NOT NULL DEFAULT '0',
+                serve_port INTEGER NOT NULL,
+                served_model_name TEXT NOT NULL,
+                container_name TEXT NOT NULL,
+                container_id TEXT NOT NULL DEFAULT '',
+                endpoint_url TEXT NOT NULL DEFAULT '',
+                work_dir TEXT NOT NULL DEFAULT '',
+                launch_config_json TEXT NOT NULL DEFAULT '{}',
+                status TEXT NOT NULL DEFAULT 'starting',
+                health_ok INTEGER,
+                last_health_at TEXT,
+                auto_stop_hours INTEGER NOT NULL DEFAULT 4,
+                expires_at TEXT,
+                error_message TEXT NOT NULL DEFAULT '',
+                started_at TEXT,
+                stopped_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (machine_id) REFERENCES machines(id) ON DELETE RESTRICT,
+                FOREIGN KEY (weight_id) REFERENCES model_weights(id) ON DELETE RESTRICT
+            );
+
+            CREATE TABLE IF NOT EXISTS releases (
+                id TEXT PRIMARY KEY,
+                tag TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                backend TEXT NOT NULL DEFAULT 'sm120',
+                machine_id TEXT NOT NULL,
+                receipt_id TEXT NOT NULL,
+                task_id TEXT NOT NULL DEFAULT '',
+                base_image_uri TEXT NOT NULL DEFAULT '',
+                registry TEXT NOT NULL DEFAULT '',
+                image_ref TEXT NOT NULL DEFAULT '',
+                image_digest TEXT NOT NULL DEFAULT '',
+                dockerfile_path TEXT NOT NULL DEFAULT '',
+                locked_versions_json TEXT NOT NULL DEFAULT '{}',
+                manifest_json TEXT NOT NULL DEFAULT '{}',
+                dry_run_only INTEGER NOT NULL DEFAULT 1,
+                privacy_ok INTEGER,
+                privacy_report TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
+                build_log TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                compose_yaml TEXT NOT NULL DEFAULT '',
+                published_by TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                finished_at TEXT,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (machine_id) REFERENCES machines(id) ON DELETE RESTRICT,
+                FOREIGN KEY (receipt_id) REFERENCES receipts(id) ON DELETE RESTRICT
+            );
+
             CREATE TABLE IF NOT EXISTS pipeline_tasks (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -251,6 +311,39 @@ def init_db() -> None:
             conn.execute("ALTER TABLE machines ADD COLUMN ssh_auth_type TEXT NOT NULL DEFAULT 'key_path'")
         if "ssh_password" not in m_cols:
             conn.execute("ALTER TABLE machines ADD COLUMN ssh_password TEXT NOT NULL DEFAULT ''")
+        if "work_root" not in m_cols:
+            conn.execute("ALTER TABLE machines ADD COLUMN work_root TEXT NOT NULL DEFAULT '/data/xforge-work'")
+
+        t_cols = {r[1] for r in conn.execute("PRAGMA table_info(pipeline_tasks)").fetchall()}
+        for col_name, col_def in (
+            ("suite_id", "TEXT NOT NULL DEFAULT 'quick_smoke'"),
+            ("sandbox_id", "TEXT NOT NULL DEFAULT ''"),
+            ("auto_create_sandbox", "INTEGER NOT NULL DEFAULT 1"),
+            ("keep_sandbox_for_review", "INTEGER NOT NULL DEFAULT 1"),
+            ("launch_config_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("enable_greedy_probe", "INTEGER NOT NULL DEFAULT 0"),
+            ("enable_logprob_probe", "INTEGER NOT NULL DEFAULT 0"),
+            ("verdict_status", "TEXT NOT NULL DEFAULT ''"),
+            ("markdown_report", "TEXT NOT NULL DEFAULT ''"),
+            ("work_dir", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in t_cols:
+                conn.execute(f"ALTER TABLE pipeline_tasks ADD COLUMN {col_name} {col_def}")
+
+        r_cols = {r[1] for r in conn.execute("PRAGMA table_info(receipts)").fetchall()}
+        for col_name, col_def in (
+            ("raw_receipt_json", "TEXT NOT NULL DEFAULT ''"),
+            ("task_id", "TEXT NOT NULL DEFAULT ''"),
+            ("phase_tag", "TEXT NOT NULL DEFAULT ''"),
+            ("incumbent_receipt_id", "TEXT NOT NULL DEFAULT ''"),
+            ("verdict_status", "TEXT NOT NULL DEFAULT ''"),
+            ("weighted_tps_gain_pct", "REAL"),
+            ("markdown_report", "TEXT NOT NULL DEFAULT ''"),
+            ("sandbox_id", "TEXT NOT NULL DEFAULT ''"),
+            ("logprob_ref_json", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in r_cols:
+                conn.execute(f"ALTER TABLE receipts ADD COLUMN {col_name} {col_def}")
 
         now = utc_now()
         # Seed fixed Agent role slots (with NULL models until user configures real AI models)

@@ -1,19 +1,39 @@
-"""Real asynchronous SSH/local pipeline executor for XForge Phase 2.
+"""Real asynchronous SSH/local pipeline executor for XForge (Pre-Optimization + Post-Optimization).
 
-Executes real commands (git ls-remote SHA locking, target GPU & Docker check,
-xengine_worker.capabilities offline preflight, and real Evalith gate verification),
-streaming timestamped logs into SQLite with zero fabricated outputs.
+Supported task modes:
+  - deploy_preflight (alias: preflight_only, day0_bringup):
+      Lock SHAs -> sync XEngine checkout -> run `xengine_worker.capabilities --json` with mounted worker override.
+  - baseline_capture:
+      Pre-optimization baseline: preflight -> managed sandbox -> `evalith run` (+ optional logprob/greedy probes)
+      -> save raw ReceiptV1 + mark as baseline -> optionally stop baseline sandbox to free GPU.
+  - candidate_verify (alias: evalith_verify, evolve_and_verify):
+      Post-optimization verification: preflight -> cold managed sandbox -> push baseline raw ReceiptV1 as `--incumbent`
+      -> `evalith run --incumbent ...` (+ optional probes) -> save receipt & markdown report
+      -> keep sandbox alive and push to Human Review Desk (`awaiting_review`).
 """
 from __future__ import annotations
 
+import base64
 import json
+import re
 import shlex
 import threading
+import uuid
 from datetime import datetime, timezone
 from typing import Any
 
 from .db import get_conn, load_static_real_data, utc_now
-from .prober import _run_remote_or_local, probe_machine
+from .prober import _run_remote_or_local
+from .sandbox import (
+    compute_expiry_utc,
+    ensure_evalith_python,
+    get_work_root,
+    normalize_openai_origin,
+    sanitize_slug,
+    start_managed_sandbox,
+    stop_managed_sandbox,
+    sync_component_worktree,
+)
 from .versions import resolve_git_ref
 
 _CANCEL_FLAGS: dict[str, threading.Event] = {}
@@ -63,6 +83,8 @@ def _finish_task(
     step: str,
     error_message: str = "",
     result_receipt_id: str = "",
+    verdict_status: str = "",
+    markdown_report: str = "",
 ) -> None:
     conn = get_conn()
     try:
@@ -72,10 +94,25 @@ def _finish_task(
             UPDATE pipeline_tasks
             SET status = ?, current_step = ?, error_message = ?,
                 result_receipt_id = CASE WHEN ? != '' THEN ? ELSE result_receipt_id END,
+                verdict_status = CASE WHEN ? != '' THEN ? ELSE verdict_status END,
+                markdown_report = CASE WHEN ? != '' THEN ? ELSE markdown_report END,
                 finished_at = ?, updated_at = ?
             WHERE id = ?
             """,
-            (status, step, error_message, result_receipt_id, result_receipt_id, now, now, task_id),
+            (
+                status,
+                step,
+                error_message,
+                result_receipt_id,
+                result_receipt_id,
+                verdict_status,
+                verdict_status,
+                markdown_report,
+                markdown_report,
+                now,
+                now,
+                task_id,
+            ),
         )
         conn.commit()
     finally:
@@ -105,7 +142,133 @@ def _check_cancelled(task_id: str, ev: threading.Event) -> bool:
     return False
 
 
+def _canonical_mode(raw_mode: str) -> str:
+    if raw_mode in ("deploy_preflight", "preflight_only", "day0_bringup"):
+        return "deploy_preflight"
+    if raw_mode == "baseline_capture":
+        return "baseline_capture"
+    return "candidate_verify"
+
+
+def _write_remote_file(machine: dict[str, Any], remote_path: str, content: str) -> tuple[bool, str]:
+    b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
+    cmd = (
+        f"mkdir -p $(dirname {shlex.quote(remote_path)}) && "
+        f"python3 -c \"import base64, pathlib; pathlib.Path({remote_path!r}).write_bytes(base64.b64decode('{b64}'))\" "
+        f"&& echo OK"
+    )
+    ok, out, err = _run_remote_or_local(machine, cmd, timeout_s=20)
+    if not ok or "OK" not in out:
+        return False, err or out
+    return True, ""
+
+
+def _parse_verdict_from_markdown(md_text: str) -> tuple[str, float | None]:
+    verdict = ""
+    gain_pct: float | None = None
+    m_v = re.search(r"\b(ACCEPTED|REJECTED|INCONCLUSIVE)\b", md_text or "")
+    if m_v:
+        verdict = m_v.group(1)
+    m_g = re.search(r"weighted[^0-9+-]*([+-]?\d+(?:\.\d+)?)\s*%", md_text or "", re.I)
+    if m_g:
+        try:
+            gain_pct = float(m_g.group(1))
+        except Exception:
+            gain_pct = None
+    return verdict, gain_pct
+
+
+def _normalize_evalith_receipt(
+    raw: dict[str, Any],
+    *,
+    fallback_id: str,
+    locked: dict[str, Any],
+    machine: dict[str, Any],
+    served_model: str,
+    world_size: int,
+    endpoint_origin: str,
+    task_id: str,
+    sandbox_id: str,
+    phase_tag: str,
+    incumbent_receipt_id: str,
+    verdict_status: str,
+    weighted_tps_gain_pct: float | None,
+    markdown_report: str,
+    extra_probes: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    fp = raw.get("fingerprint") or {}
+    gates = raw.get("gates") or {}
+    scenarios = raw.get("scenarios") or []
+    primary = next((s for s in scenarios if s.get("scenario_id") == "b1_128_256"), scenarios[0] if scenarios else None)
+    c32 = next((s for s in scenarios if "c32" in (s.get("scenario_id") or "") or "c16" in (s.get("scenario_id") or "")), None)
+    rid = str(raw.get("run_id") or fallback_id)
+    xe_sha = (locked.get("xengine", {}).get("sha") or "")[:7]
+    xe_ver = fp.get("version") or f"{locked.get('xengine', {}).get('name', 'xengine')}@{xe_sha or 'unknown'}"
+    return {
+        "id": rid,
+        "schema": raw.get("schema_version") or "evalith.receipt.v1",
+        "suiteId": raw.get("suite_id") or "quick_smoke",
+        "receiptKind": raw.get("receipt_kind") or "measurement",
+        "createdAt": raw.get("created_at_utc") or utc_now(),
+        "engine": fp.get("engine") or "xengine",
+        "version": xe_ver,
+        "model": fp.get("model") or served_model,
+        "hardware": fp.get("hardware") or f"{machine['name']} ({machine['backend']})",
+        "tpSize": fp.get("tp_size") or world_size,
+        "gatesPassed": gates.get("passed"),
+        "gateCaseCount": len(gates.get("cases") or []),
+        "gatePassedCount": sum(1 for c in (gates.get("cases") or []) if c.get("passed") is True),
+        "gateCases": [
+            {
+                "caseId": c.get("case_id"),
+                "kind": c.get("kind"),
+                "passed": c.get("passed"),
+                "elapsedS": c.get("elapsed_s"),
+                "cachedTokens": c.get("cached_tokens"),
+                "reason": c.get("reason") or "",
+            }
+            for c in (gates.get("cases") or [])
+        ],
+        "certificationEligible": raw.get("certification_eligible"),
+        "certificationBlockReasons": raw.get("certification_block_reasons") or [],
+        "primaryMetrics": {
+            "scenarioId": primary.get("scenario_id") if primary else None,
+            "ttftMeanMs": primary.get("ttft_mean_ms") if primary else None,
+            "tpotMeanMs": primary.get("tpot_mean_ms") if primary else None,
+            "outputTps": primary.get("output_tps") if primary else None,
+            "itlP99Ms": primary.get("itl_p99_ms") if primary else None,
+            "c32OutputTps": c32.get("output_tps") if c32 else None,
+        },
+        "scenarios": [
+            {
+                "scenarioId": s.get("scenario_id"),
+                "title": s.get("title"),
+                "ttftMeanMs": s.get("ttft_mean_ms"),
+                "tpotMeanMs": s.get("tpot_mean_ms"),
+                "itlP99Ms": s.get("itl_p99_ms"),
+                "outputTps": s.get("output_tps"),
+                "completionRate": s.get("completion_rate"),
+            }
+            for s in scenarios
+        ],
+        "lockedVersions": locked,
+        "sandboxEndpoint": endpoint_origin,
+        "sandboxId": sandbox_id,
+        "taskId": task_id,
+        "phaseTag": phase_tag,
+        "incumbentReceiptId": incumbent_receipt_id,
+        "verdictStatus": verdict_status,
+        "weightedTpsGainPct": weighted_tps_gain_pct,
+        "markdownReport": markdown_report,
+        "extraProbes": extra_probes or {},
+        "sourceFile": f"task:{task_id}",
+    }
+
+
 def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
+    created_sandbox_id = ""
+    created_sandbox_row: dict[str, Any] | None = None
+    machine: dict[str, Any] | None = None
     try:
         conn = get_conn()
         try:
@@ -119,7 +282,15 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             if task.get("base_image_id"):
                 bi = conn.execute("SELECT * FROM base_images WHERE id = ?", (task["base_image_id"],)).fetchone()
                 base_image = dict(bi) if bi else None
-            comp_rows = {}
+            existing_sandbox = None
+            if task.get("sandbox_id"):
+                sb = conn.execute("SELECT * FROM sandboxes WHERE id = ?", (task["sandbox_id"],)).fetchone()
+                existing_sandbox = dict(sb) if sb else None
+            baseline_receipt = None
+            if task.get("baseline_receipt_id"):
+                br = conn.execute("SELECT * FROM receipts WHERE id = ?", (task["baseline_receipt_id"],)).fetchone()
+                baseline_receipt = dict(br) if br else None
+            comp_rows: dict[str, dict[str, Any]] = {}
             for key, col in (
                 ("xengine", "xengine_version_id"),
                 ("evolith", "evolith_version_id"),
@@ -130,15 +301,23 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                     if cr:
                         comp_rows[key] = dict(cr)
             now = utc_now()
+            work_root = get_work_root(machine)
+            run_dir = f"{work_root}/runs/{task_id}"
             conn.execute(
-                "UPDATE pipeline_tasks SET status = 'running', started_at = ?, updated_at = ? WHERE id = ?",
-                (now, now, task_id),
+                "UPDATE pipeline_tasks SET status = 'running', started_at = ?, work_dir = ?, updated_at = ? WHERE id = ?",
+                (now, run_dir, now, task_id),
             )
             conn.commit()
         finally:
             conn.close()
 
-        _append_log(task_id, f"任务启动：{task['name']}（模式={task['task_mode']}）", step="1/4 锁定三组件 Commit SHA")
+        mode = _canonical_mode(task["task_mode"])
+        suite_id = (task.get("suite_id") or "quick_smoke").strip()
+        launch_cfg = json.loads(task.get("launch_config_json") or "{}")
+        req_idxs = [x.strip() for x in (task.get("gpu_indices") or "0").split(",") if x.strip().isdigit()]
+        world_size = max(1, len(req_idxs))
+
+        _append_log(task_id, f"任务启动：{task['name']}（阶段={mode}，Suite={suite_id}）", step="1/5 锁定三组件 Commit SHA")
 
         if machine.get("auth_status") == "forbidden":
             err = f"算力机器 {machine['name']} 授权状态为禁止使用，任务已阻断。"
@@ -146,7 +325,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             _finish_task(task_id, "failed", "授权拦截", err)
             return
 
-        # Step 1: Lock exact Git SHAs for XEngine, Evolith, Evalith
+        # ── Step 1: Lock exact Git SHAs ──
         locked: dict[str, Any] = {}
         for cname in ("xengine", "evolith", "evalith"):
             if _check_cancelled(task_id, cancel_ev):
@@ -185,232 +364,493 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         if _check_cancelled(task_id, cancel_ev):
             return
 
-        # Step 2: Real target machine GPU / Docker / weight directory check
-        _append_log(task_id, f"连接目标机 {machine['name']} 检查空闲卡槽、权重目录与基础镜像…", step="2/4 目标机环境与卡槽核验")
-        ok_probe, probe_data, probe_err = probe_machine(machine)
-        if not ok_probe or not probe_data:
-            err = f"无法探测目标机 {machine['name']}：{probe_err}"
-            _append_log(task_id, f"ERROR: {err}")
-            _finish_task(task_id, "failed", "目标机不可达", err)
-            return
-
-        gpus = probe_data.get("gpus") or []
-        req_idxs = [int(x.strip()) for x in (task.get("gpu_indices") or "").split(",") if x.strip().isdigit()]
-        if gpus and req_idxs:
-            for idx in req_idxs:
-                g = next((x for x in gpus if x["index"] == idx), None)
-                if not g:
-                    err = f"所选卡号 GPU {idx} 不存在于目标机（共 {len(gpus)} 卡）"
-                    _append_log(task_id, f"ERROR: {err}")
-                    _finish_task(task_id, "failed", "卡号无效", err)
-                    return
-                _append_log(task_id, f"GPU {idx} ({g['name']}): 已用 {g['memUsedMiB']}/{g['memTotalMiB']} MiB, 温度 {g.get('tempC')}°C")
-                if g["memUsedMiB"] > 4096 and task["task_mode"] != "evalith_verify":
-                    _append_log(task_id, f"WARN: GPU {idx} 当前已占用 {g['memUsedMiB']} MiB，注意是否存在其他运行中容器")
-
-        # Check weight path on target machine
+        # ── Step 2: Sync isolated XEngine checkout & verify weight path ──
+        _append_log(task_id, f"准备目标机隔离工作目录 {run_dir} 并校验模型权重…", step="2/5 隔离源码同步与权重校验")
         ok_w, out_w, err_w = _run_remote_or_local(
             machine,
             f"test -f {shlex.quote(weight['path'] + '/config.json')} && echo OK",
             timeout_s=10,
         )
         if not ok_w or "OK" not in out_w:
-            err = f"目标机上未找到模型配置文件：{weight['path']}/config.json（{err_w}）"
+            err = f"目标机未找到模型配置文件：{weight['path']}/config.json（{err_w}）"
             _append_log(task_id, f"ERROR: {err}")
             _finish_task(task_id, "failed", "权重路径缺失", err)
             return
-        _append_log(task_id, f"模型权重目录校验通过：{weight['path']}")
+        _append_log(task_id, f"模型权重校验通过：{weight['path']}")
 
-        # Check base Docker image presence if configured
-        image_uri = base_image["image_uri"] if base_image else ""
-        if image_uri:
-            ok_img, out_img, _ = _run_remote_or_local(
+        xengine_dir = ""
+        if comp_rows.get("xengine"):
+            xe_info = locked["xengine"]
+            ok_sync, xengine_dir, err_sync = sync_component_worktree(
                 machine,
-                f"docker images -q {shlex.quote(image_uri)}",
-                timeout_s=10,
+                "XEngine",
+                xe_info["repo"],
+                xe_info["ref"],
+                xe_info.get("sha") or "",
+                run_dir,
+                log_cb=lambda m: _append_log(task_id, m),
             )
-            if ok_img and out_img.strip():
-                _append_log(task_id, f"基础镜像本地已就绪：{image_uri} (id={out_img.strip()[:12]})")
-            else:
-                _append_log(task_id, f"WARN: 目标机本地尚未拉取镜像 {image_uri}（需提前 docker pull）")
+            if not ok_sync:
+                _append_log(task_id, f"ERROR: {err_sync}")
+                _finish_task(task_id, "failed", "同步 XEngine 源码失败", err_sync)
+                return
 
         if _check_cancelled(task_id, cancel_ev):
             return
 
-        # Step 3: Real XEngine capabilities preflight
-        _append_log(task_id, "执行 XEngine 离线能力预检（capabilities --json）…", step="3/4 XEngine 离线预检")
-        world_size = max(1, len(req_idxs))
+        # ── Step 3: Offline Deployment Feasibility Preflight (with mounted latest worker) ──
+        _append_log(task_id, "执行 XEngine 离线部署可行性预检（挂载锁定版 worker 执行 capabilities --json）…", step="3/5 XEngine 离线预检")
+        image_uri = base_image["image_uri"] if base_image else ""
         preflight_ok = False
-        if image_uri:
-            docker_cmd = (
-                f"docker run --rm --entrypoint python3 "
-                f"-v {shlex.quote(weight['path'])}:/model:ro "
-                f"{shlex.quote(image_uri)} "
-                f"-m xengine_worker.capabilities --model-dir /model --backend {shlex.quote(machine['backend'])} "
-                f"--world-size {world_size} --pp-size 1 --json"
-            )
-            ok_cap, out_cap, err_cap = _run_remote_or_local(machine, docker_cmd, timeout_s=35)
-            if ok_cap and out_cap:
-                _append_log(task_id, f"[xengine-preflight] 容器内预检通过：{out_cap[:360]}")
-                preflight_ok = True
-            else:
-                _append_log(task_id, f"[xengine-preflight] 容器内预检未直接通过：{(err_cap or out_cap)[:300]}")
+        day0_required = False
+        preflight_errors: list[str] = []
 
-        if not preflight_ok:
-            # Fallback to static support-matrix verification so user sees exact matrix verdict
+        if image_uri:
+            ok_img, out_img, _ = _run_remote_or_local(machine, f"docker images -q {shlex.quote(image_uri)}", timeout_s=10)
+            if ok_img and out_img.strip():
+                _append_log(task_id, f"基础镜像本地就绪：{image_uri} (id={out_img.strip()[:12]})")
+                mount_worker = ""
+                if xengine_dir:
+                    mount_worker = (
+                        f"-v {shlex.quote(xengine_dir + '/worker')}:/opt/xengine/worker:ro "
+                        f"-e PYTHONPATH=/opt/xengine/worker "
+                    )
+                cap_cmd = (
+                    f"docker run --rm --entrypoint python3 "
+                    f"{mount_worker}"
+                    f"-v {shlex.quote(weight['path'])}:/model:ro "
+                    f"{shlex.quote(image_uri)} "
+                    f"-m xengine_worker.capabilities --model-dir /model "
+                    f"--backend {shlex.quote(machine['backend'])} --world-size {world_size} --pp-size 1 --json"
+                )
+                ok_cap, out_cap, err_cap = _run_remote_or_local(machine, cap_cmd, timeout_s=45)
+                raw_json_str = out_cap.strip() if out_cap.strip().startswith("{") else ""
+                if not raw_json_str and "{" in out_cap:
+                    raw_json_str = out_cap[out_cap.find("{") :]
+                if raw_json_str:
+                    try:
+                        diag = json.loads(raw_json_str)
+                        preflight_ok = bool(diag.get("ok"))
+                        runner_cls = diag.get("runner_class")
+                        preflight_errors = diag.get("errors") or []
+                        warnings = diag.get("warnings") or []
+                        _append_log(
+                            task_id,
+                            f"[capabilities] ok={preflight_ok}, backend={diag.get('backend')}, "
+                            f"model_type={diag.get('model_type')}, runner={runner_cls or 'NONE'}, "
+                            f"precision={diag.get('precision')}, tp={diag.get('tp_size')}",
+                        )
+                        for wmsg in warnings:
+                            _append_log(task_id, f"[capabilities WARN] {wmsg}")
+                        for emsg in preflight_errors:
+                            _append_log(task_id, f"[capabilities ERROR] {emsg}")
+                        if not preflight_ok and not runner_cls:
+                            day0_required = True
+                    except Exception:
+                        _append_log(task_id, f"[capabilities] 原始输出：{(out_cap or err_cap)[:350]}")
+                else:
+                    _append_log(task_id, f"[capabilities] 容器执行返回：{(err_cap or out_cap)[:350]}")
+            else:
+                _append_log(task_id, f"WARN: 目标机本地尚未拉取镜像 {image_uri}")
+
+        if not preflight_ok and not preflight_errors:
             meta = json.loads(weight["metadata_json"]) if weight.get("metadata_json") else {}
             mt = meta.get("modelType") or meta.get("textModelType")
-            static_matrix = load_static_real_data().get("supportMatrix", [])
-            matched = [r for r in static_matrix if r.get("backend") == machine["backend"] and mt in (r.get("modelTypes") or [])]
+            matched = [
+                r for r in load_static_real_data().get("supportMatrix", [])
+                if r.get("backend") == machine["backend"] and mt in (r.get("modelTypes") or [])
+            ]
             if matched:
-                _append_log(task_id, f"[support-matrix] 匹配已验证 Runner：{matched[0]['runner']}（precisions={matched[0]['precisions']}）")
+                _append_log(task_id, f"[support-matrix 兜底] 命中已验证 Runner：{matched[0]['runner']}")
                 preflight_ok = True
             else:
-                _append_log(task_id, f"[support-matrix] model_type={mt or '未知'} 在 {machine['backend']} 暂无现成 Runner，属于 Day-0 新模型场景。")
+                day0_required = True
+                _append_log(task_id, f"[support-matrix 兜底] model_type={mt or '未知'} 在 {machine['backend']} 尚无现成 Runner。")
 
-        if task["task_mode"] == "preflight_only":
+        if mode == "deploy_preflight":
             if preflight_ok:
-                _append_log(task_id, "仅预检模式执行完毕：全部预检通过。")
-                _finish_task(task_id, "completed", "预检通过")
-            else:
-                msg = "预检未覆盖该模型架构（Day-0 场景）：需先编写 XEngine StepRunner 并以 HF Eager 对齐。"
+                _append_log(task_id, "离线部署预检完成：当前权重与锁定 XEngine 版本可直接部署。")
+                _finish_task(task_id, "completed", "预检通过（可直接部署）")
+            elif day0_required:
+                msg = (
+                    "Day-0 新模型场景：当前 XEngine 后端暂无该模型架构的 StepRunner。"
+                    "请先基于基础容器（如 vLLM 0.33）采集 HF Eager 逐层 logits 参考，编写首个 StepRunner 后再发起基线验证。"
+                )
                 _append_log(task_id, f"RESULT: {msg}")
                 _finish_task(task_id, "failed", "需 Day-0 Runner", msg)
+            else:
+                msg = "部署参数不满足 Runner 约束：" + "；".join(preflight_errors)
+                _append_log(task_id, f"RESULT: {msg}")
+                _finish_task(task_id, "failed", "部署参数不合规", msg)
             return
 
         if _check_cancelled(task_id, cancel_ev):
             return
 
-        # Step 4: Real Evalith Verification against provided live sandbox endpoint
-        _append_log(task_id, "进入 Evalith 真实门控验证阶段…", step="4/4 Evalith 真实验证与报告入库")
-        endpoint = (task.get("sandbox_endpoint") or "").strip().rstrip("/")
-        if not endpoint:
-            msg = (
-                "未填写已运行的沙箱 OpenAI 端点（例如 http://127.0.0.1:8236/v1）。"
-                "当前阶段不自动覆盖目标机生产容器，请先在空闲卡启动推理服务或填入现有沙箱地址后重试。"
+        # ── Step 4: Prepare Managed Sandbox or Connect Existing Endpoint ──
+        _append_log(task_id, "准备推理沙箱端点…", step="4/5 拉起受管沙箱 / 连接端点")
+        endpoint_origin = ""
+        active_sandbox_id = ""
+        served_model = sanitize_slug(weight["name"], "xengine-model")
+
+        if existing_sandbox and existing_sandbox.get("status") == "running":
+            endpoint_origin = normalize_openai_origin(existing_sandbox["endpoint_url"])
+            active_sandbox_id = existing_sandbox["id"]
+            served_model = existing_sandbox["served_model_name"] or served_model
+            _append_log(task_id, f"复用已有受管沙箱 {existing_sandbox['name']} ({endpoint_origin}, model={served_model})")
+        elif (task.get("sandbox_endpoint") or "").strip():
+            endpoint_origin = normalize_openai_origin(task["sandbox_endpoint"])
+            _append_log(task_id, f"使用指定外部沙箱端点：{endpoint_origin}")
+        elif task.get("auto_create_sandbox", 1):
+            if not preflight_ok:
+                msg = (
+                    "离线预检未通过（"
+                    + ("需先编写 Day-0 Runner" if day0_required else "；".join(preflight_errors) or "环境未通过")
+                    + "），已中止自动拉起沙箱。"
+                )
+                _append_log(task_id, f"BLOCKED: {msg}")
+                _finish_task(task_id, "failed", "预检阻断", msg)
+                return
+            if not base_image:
+                msg = "自动拉起受管沙箱必须选择一个基础运行镜像。"
+                _append_log(task_id, f"ERROR: {msg}")
+                _finish_task(task_id, "failed", "缺少基础镜像", msg)
+                return
+
+            sb_id = f"sbx-{uuid.uuid4().hex[:8]}"
+            sb_name = f"{weight['name'][:24]}-{task_id[-4:]}"
+            ok_sb, sb_info, err_sb = start_managed_sandbox(
+                sandbox_id=sb_id,
+                machine=machine,
+                weight=weight,
+                base_image=base_image,
+                xengine_checkout_dir=xengine_dir or None,
+                gpu_indices=task.get("gpu_indices") or "0",
+                served_model_name=launch_cfg.get("served_model_name") or served_model,
+                launch_config=launch_cfg,
+                ready_timeout_s=int(launch_cfg.get("ready_timeout_s") or 240),
+                log_cb=lambda m: _append_log(task_id, m),
             )
-            _append_log(task_id, f"BLOCKED: {msg}")
-            _finish_task(task_id, "failed", "待提供沙箱端点", msg)
-            return
+            if not ok_sb:
+                _append_log(task_id, f"ERROR: {err_sb}")
+                _finish_task(task_id, "failed", "沙箱启动失败", err_sb)
+                return
 
-        # Verify endpoint /models reachability on target machine
-        ok_ep, out_ep, err_ep = _run_remote_or_local(
-            machine,
-            f"curl -sf --max-time 6 {shlex.quote(endpoint + '/models')}",
-            timeout_s=12,
-        )
-        if not ok_ep:
-            msg = f"目标机无法访问沙箱端点 {endpoint}/models：{err_ep}"
-            _append_log(task_id, f"ERROR: {msg}")
-            _finish_task(task_id, "failed", "沙箱端点不可达", msg)
-            return
-
-        served_model = weight["name"]
-        try:
-            models_resp = json.loads(out_ep)
-            if isinstance(models_resp.get("data"), list) and models_resp["data"]:
-                served_model = models_resp["data"][0].get("id") or served_model
-        except Exception:
-            pass
-        _append_log(task_id, f"沙箱端点连通正常：{endpoint} · 服务模型={served_model}")
-
-        # Run real evalith gate if installed on target machine (e.g. ~/mimo-9b-work/evalith or PATH)
-        out_receipt_path = f"/tmp/xforge_receipt_{task_id}.json"
-        evalith_cmd = (
-            f"EVALITH_BIN=$(command -v evalith || true); "
-            f"if [ -n \"$EVALITH_BIN\" ]; then "
-            f"  \"$EVALITH_BIN\" gate --url {shlex.quote(endpoint)} --model {shlex.quote(served_model)} --out {shlex.quote(out_receipt_path)}; "
-            f"elif [ -d \"$HOME/mimo-9b-work/evalith/src\" ]; then "
-            f"  PYTHONPATH=\"$HOME/mimo-9b-work/evalith/src\" python3 -m evalith.cli gate --url {shlex.quote(endpoint)} --model {shlex.quote(served_model)} --out {shlex.quote(out_receipt_path)}; "
-            f"else "
-            f"  echo '__NO_EVALITH__'; exit 12; "
-            f"fi"
-        )
-        ok_ev, out_ev, err_ev = _run_remote_or_local(machine, evalith_cmd, timeout_s=180)
-        if "__NO_EVALITH__" in out_ev:
-            msg = "目标机未安装 evalith CLI，请在目标机安装 evalith 后重试（pip install -e evalith）。"
-            _append_log(task_id, f"ERROR: {msg}")
-            _finish_task(task_id, "failed", "缺少 evalith CLI", msg)
-            return
-
-        if out_ev:
-            for ln in out_ev.splitlines()[-12:]:
-                _append_log(task_id, f"[evalith] {ln}")
-
-        # Try reading generated receipt JSON from target machine
-        ok_rcp, out_rcp, _ = _run_remote_or_local(machine, f"cat {shlex.quote(out_receipt_path)} 2>/dev/null || true", timeout_s=10)
-        if ok_rcp and out_rcp.strip().startswith("{"):
-            raw = json.loads(out_rcp)
-            rid = str(raw.get("run_id") or f"run-{task_id}")
-            gates = raw.get("gates") or {}
-            gp = gates.get("passed")
-            normalized = {
-                "id": rid,
-                "schema": raw.get("schema_version", "evalith.receipt.v1"),
-                "suiteId": raw.get("suite_id") or "xforge_gate",
-                "receiptKind": raw.get("receipt_kind") or "gate_run",
-                "createdAt": raw.get("created_at_utc") or utc_now(),
-                "engine": (raw.get("fingerprint") or {}).get("engine") or "xengine",
-                "version": f"{locked.get('xengine', {}).get('name', 'xengine')}@{(locked.get('xengine', {}).get('sha') or 'unknown')[:7]}",
-                "model": served_model,
-                "hardware": f"{machine['name']} ({machine['backend']})",
-                "tpSize": world_size,
-                "gatesPassed": gp,
-                "gateCaseCount": len(gates.get("cases") or []),
-                "gatePassedCount": sum(1 for c in (gates.get("cases") or []) if c.get("passed") is True),
-                "gateCases": [
-                    {
-                        "caseId": c.get("case_id"),
-                        "kind": c.get("kind"),
-                        "passed": c.get("passed"),
-                        "elapsedS": c.get("elapsed_s"),
-                        "cachedTokens": c.get("cached_tokens"),
-                        "reason": c.get("reason") or "",
-                    }
-                    for c in (gates.get("cases") or [])
-                ],
-                "lockedVersions": locked,
-                "sandboxEndpoint": endpoint,
-                "primaryMetrics": {"scenarioId": None, "ttftMeanMs": None, "tpotMeanMs": None, "outputTps": None, "itlP99Ms": None},
-                "scenarios": [],
-                "sourceFile": f"task:{task_id}",
-            }
+            now_sb = utc_now()
+            auto_hours = int(launch_cfg.get("auto_stop_hours") or 4)
             conn = get_conn()
             try:
                 conn.execute(
                     """
-                    INSERT OR REPLACE INTO receipts
+                    INSERT INTO sandboxes
+                    (id, name, machine_id, weight_id, base_image_id, xengine_version_id, xengine_sha,
+                     gpu_indices, serve_port, served_model_name, container_name, container_id,
+                     endpoint_url, work_dir, launch_config_json, status, health_ok, last_health_at,
+                     auto_stop_hours, expires_at, started_at, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 1, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sb_id, sb_name, machine["id"], weight["id"], base_image["id"],
+                        task.get("xengine_version_id"), (locked.get("xengine", {}).get("sha") or ""),
+                        task.get("gpu_indices") or "0", sb_info["serve_port"], sb_info["served_model_name"],
+                        sb_info["container_name"], sb_info["container_id"], sb_info["endpoint_url"],
+                        run_dir, json.dumps(launch_cfg, ensure_ascii=False), now_sb,
+                        auto_hours, compute_expiry_utc(auto_hours), now_sb, now_sb, now_sb,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE pipeline_tasks SET sandbox_id = ?, sandbox_endpoint = ?, updated_at = ? WHERE id = ?",
+                    (sb_id, sb_info["endpoint_url"], now_sb, task_id),
+                )
+                conn.commit()
+                created_sandbox_row = dict(conn.execute("SELECT * FROM sandboxes WHERE id = ?", (sb_id,)).fetchone())
+            finally:
+                conn.close()
+            created_sandbox_id = sb_id
+            active_sandbox_id = sb_id
+            endpoint_origin = sb_info["endpoint_url"]
+            served_model = sb_info["served_model_name"]
+        else:
+            msg = "未选择受管沙箱、未开启自动拉起沙箱、也未提供外部端点。"
+            _append_log(task_id, f"ERROR: {msg}")
+            _finish_task(task_id, "failed", "缺少沙箱端点", msg)
+            return
+
+        # Verify endpoint /v1/models and discover exact served_model_id
+        ok_ep, out_ep, err_ep = _run_remote_or_local(
+            machine,
+            f"curl -sf --max-time 8 {shlex.quote(endpoint_origin + '/v1/models')}",
+            timeout_s=15,
+        )
+        if not ok_ep:
+            msg = f"目标机无法访问沙箱 {endpoint_origin}/v1/models：{err_ep}"
+            _append_log(task_id, f"ERROR: {msg}")
+            _finish_task(task_id, "failed", "沙箱不可达", msg)
+            return
+        try:
+            m_resp = json.loads(out_ep)
+            if isinstance(m_resp.get("data"), list) and m_resp["data"]:
+                served_model = m_resp["data"][0].get("id") or served_model
+        except Exception:
+            pass
+        _append_log(task_id, f"沙箱 /v1/models 校验通过：{endpoint_origin} · model={served_model}")
+
+        if _check_cancelled(task_id, cancel_ev):
+            return
+
+        # ── Step 5: Sync locked Evalith & run `python -m evalith run` ──
+        _append_log(task_id, f"准备 Evalith 裁判环境并执行真实验证（suite={suite_id}）…", step="5/5 Evalith 自动验证与报告入库")
+        evalith_dir = ""
+        if comp_rows.get("evalith"):
+            ev_info = locked["evalith"]
+            ok_esync, evalith_dir, err_esync = sync_component_worktree(
+                machine,
+                "evalith",
+                ev_info["repo"],
+                ev_info["ref"],
+                ev_info.get("sha") or "",
+                run_dir,
+                log_cb=lambda m: _append_log(task_id, m),
+            )
+            if not ok_esync:
+                _append_log(task_id, f"ERROR: {err_esync}")
+                _finish_task(task_id, "failed", "同步 Evalith 失败", err_esync)
+                return
+        else:
+            msg = "未选择 Evalith 版本，无法执行自动化验证。"
+            _append_log(task_id, f"ERROR: {msg}")
+            _finish_task(task_id, "failed", "缺少 Evalith 版本", msg)
+            return
+
+        ok_epy, evalith_py, err_epy = ensure_evalith_python(machine, log_cb=lambda m: _append_log(task_id, m))
+        if not ok_epy:
+            _append_log(task_id, f"ERROR: {err_epy}")
+            _finish_task(task_id, "failed", "Evalith Python 环境未就绪", err_epy)
+            return
+
+        # Push incumbent raw ReceiptV1 JSON if comparing against baseline
+        incumbent_remote_path = ""
+        incumbent_receipt_id = ""
+        if mode == "candidate_verify" and baseline_receipt:
+            raw_inc = (baseline_receipt.get("raw_receipt_json") or "").strip()
+            if raw_inc.startswith("{"):
+                incumbent_remote_path = f"{run_dir}/incumbent.json"
+                ok_inc, err_inc = _write_remote_file(machine, incumbent_remote_path, raw_inc)
+                if ok_inc:
+                    incumbent_receipt_id = baseline_receipt["id"]
+                    _append_log(task_id, f"已下发基线报告 {incumbent_receipt_id} 至 {incumbent_remote_path} 作为 --incumbent 对比标尺")
+                else:
+                    _append_log(task_id, f"WARN: 下发基线 JSON 失败（{err_inc}），本次仅输出单次实测报告")
+                    incumbent_remote_path = ""
+            else:
+                _append_log(task_id, f"WARN: 基线报告 {baseline_receipt['id']} 缺少 raw_receipt_json 原件，跳过 --incumbent 自动对比")
+
+        receipt_remote_path = f"{run_dir}/receipt.json"
+        md_remote_path = f"{run_dir}/report.md"
+        xe_label = f"{locked.get('xengine', {}).get('name', 'xengine')}@{(locked.get('xengine', {}).get('sha') or 'dev')[:7]}"
+        hw_label = f"{machine['name']}-{machine['backend']}"
+
+        eval_cmd_parts = [
+            f"PYTHONPATH={shlex.quote(evalith_dir + '/src')}",
+            shlex.quote(evalith_py),
+            "-m", "evalith", "run",
+            "--endpoint", shlex.quote(endpoint_origin),
+            "--model", shlex.quote(served_model),
+            "--suite", shlex.quote(suite_id),
+            "--engine", "xengine",
+            "--version", shlex.quote(xe_label),
+            "--hardware", shlex.quote(hw_label),
+            "--tp-size", str(world_size),
+            "--save-receipt", shlex.quote(receipt_remote_path),
+            "--markdown-out", shlex.quote(md_remote_path),
+        ]
+        if incumbent_remote_path:
+            eval_cmd_parts += ["--incumbent", shlex.quote(incumbent_remote_path)]
+        eval_cmd = " ".join(eval_cmd_parts) + " 2>&1"
+        _append_log(task_id, f"开始执行 evalith run（suite={suite_id}，endpoint={endpoint_origin}）…")
+        ok_ev, out_ev, err_ev = _run_remote_or_local(machine, eval_cmd, timeout_s=1800)
+
+        for ln in (out_ev or "").splitlines()[-25:]:
+            if ln.strip():
+                _append_log(task_id, f"[evalith] {ln[:240]}")
+
+        # Optional probes (logprob-probe / greedy-probe)
+        extra_probes: dict[str, Any] = {}
+        logprob_ref_saved = ""
+        if task.get("enable_logprob_probe"):
+            lp_out = f"{run_dir}/logprob.json"
+            lp_parts = [
+                f"PYTHONPATH={shlex.quote(evalith_dir + '/src')}",
+                shlex.quote(evalith_py),
+                "-m", "evalith", "logprob-probe",
+                "--endpoint", shlex.quote(endpoint_origin),
+                "--model", shlex.quote(served_model),
+                "--engine", "xengine",
+                "--version", shlex.quote(xe_label),
+                "--save", shlex.quote(lp_out),
+            ]
+            if mode == "candidate_verify" and baseline_receipt and (baseline_receipt.get("logprob_ref_json") or "").strip().startswith("{"):
+                ref_lp_path = f"{run_dir}/ref_logprob.json"
+                if _write_remote_file(machine, ref_lp_path, baseline_receipt["logprob_ref_json"])[0]:
+                    lp_parts += ["--reference", shlex.quote(ref_lp_path)]
+            _append_log(task_id, "执行附加探针：evalith logprob-probe …")
+            ok_lp, out_lp, _ = _run_remote_or_local(machine, " ".join(lp_parts) + " 2>&1", timeout_s=300)
+            extra_probes["logprobProbe"] = {"ok": ok_lp, "output": (out_lp or "")[-800:]}
+            ok_lpf, out_lpf, _ = _run_remote_or_local(machine, f"cat {shlex.quote(lp_out)} 2>/dev/null || true", timeout_s=10)
+            if ok_lpf and out_lpf.strip().startswith("{"):
+                logprob_ref_saved = out_lpf.strip()
+                _append_log(task_id, "已采集并保存概率指纹 logprob.json。")
+
+        if task.get("enable_greedy_probe"):
+            gp_cmd = (
+                f"PYTHONPATH={shlex.quote(evalith_dir + '/src')} {shlex.quote(evalith_py)} "
+                f"-m evalith greedy-probe {shlex.quote(endpoint_origin)} {shlex.quote(served_model)} "
+                f"{shlex.quote('Write a concise 3-step summary of binary search.')} --repeats 3 --max-tokens 64 2>&1"
+            )
+            _append_log(task_id, "执行附加探针：evalith greedy-probe (repeats=3)…")
+            ok_gp, out_gp, _ = _run_remote_or_local(machine, gp_cmd, timeout_s=180)
+            extra_probes["greedyProbe"] = {"ok": ok_gp, "output": (out_gp or "")[-800:]}
+
+        # Fetch generated ReceiptV1 JSON & Markdown report
+        ok_rcp, raw_rcp_text, _ = _run_remote_or_local(machine, f"cat {shlex.quote(receipt_remote_path)} 2>/dev/null || true", timeout_s=15)
+        ok_md, md_text, _ = _run_remote_or_local(machine, f"cat {shlex.quote(md_remote_path)} 2>/dev/null || true", timeout_s=15)
+        md_text = md_text if ok_md else ""
+
+        if ok_rcp and raw_rcp_text.strip().startswith("{"):
+            raw_obj = json.loads(raw_rcp_text)
+            verdict_status, gain_pct = _parse_verdict_from_markdown(md_text or out_ev)
+            phase_tag = "baseline" if mode == "baseline_capture" else "candidate"
+            normalized = _normalize_evalith_receipt(
+                raw_obj,
+                fallback_id=f"run-{task_id}",
+                locked=locked,
+                machine=machine,
+                served_model=served_model,
+                world_size=world_size,
+                endpoint_origin=endpoint_origin,
+                task_id=task_id,
+                sandbox_id=active_sandbox_id,
+                phase_tag=phase_tag,
+                incumbent_receipt_id=incumbent_receipt_id,
+                verdict_status=verdict_status,
+                weighted_tps_gain_pct=gain_pct,
+                markdown_report=md_text,
+                extra_probes=extra_probes,
+            )
+            rid = normalized["id"]
+            gp = normalized["gatesPassed"]
+            auto_baseline = 1 if (mode == "baseline_capture" and gp is True) else 0
+            now_imp = utc_now()
+
+            conn = get_conn()
+            try:
+                # Preserve existing signoff if same run_id ever re-imported; normally run_id is unique
+                conn.execute(
+                    """
+                    INSERT INTO receipts
                     (id, schema_version, suite_id, receipt_kind, created_at_utc, engine, version,
                      model, hardware, tp_size, gates_passed, gate_case_count, gate_passed_count,
-                     source_file, is_agent_baseline, signoff_status, payload_json, imported_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, ?)
+                     source_file, is_agent_baseline, signoff_status, payload_json, raw_receipt_json,
+                     task_id, phase_tag, incumbent_receipt_id, verdict_status, weighted_tps_gain_pct,
+                     markdown_report, sandbox_id, logprob_ref_json, imported_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                      gates_passed=excluded.gates_passed,
+                      gate_case_count=excluded.gate_case_count,
+                      gate_passed_count=excluded.gate_passed_count,
+                      payload_json=excluded.payload_json,
+                      raw_receipt_json=excluded.raw_receipt_json,
+                      verdict_status=excluded.verdict_status,
+                      weighted_tps_gain_pct=excluded.weighted_tps_gain_pct,
+                      markdown_report=excluded.markdown_report,
+                      sandbox_id=excluded.sandbox_id,
+                      logprob_ref_json=excluded.logprob_ref_json
                     """,
                     (
                         rid, normalized["schema"], normalized["suiteId"], normalized["receiptKind"],
                         normalized["createdAt"], normalized["engine"], normalized["version"],
-                        normalized["model"], normalized["hardware"], world_size,
+                        normalized["model"], normalized["hardware"], normalized["tpSize"],
                         None if gp is None else (1 if gp else 0),
                         normalized["gateCaseCount"], normalized["gatePassedCount"],
-                        normalized["sourceFile"], json.dumps(normalized, ensure_ascii=False), utc_now(),
+                        normalized["sourceFile"], auto_baseline,
+                        json.dumps(normalized, ensure_ascii=False), raw_rcp_text.strip(),
+                        task_id, phase_tag, incumbent_receipt_id, verdict_status, gain_pct,
+                        md_text, active_sandbox_id, logprob_ref_saved, now_imp,
                     ),
                 )
                 conn.commit()
             finally:
                 conn.close()
-            _append_log(task_id, f"真实 Evalith 报告已入库：{rid}，已推送至「人工验收台」等待确认。")
-            _finish_task(task_id, "awaiting_review", "待人工确认", result_receipt_id=rid)
+
+            _append_log(
+                task_id,
+                f"真实 ReceiptV1 已永久入库：{rid}（门控={'通过' if gp else '未通过'} {normalized['gatePassedCount']}/{normalized['gateCaseCount']}"
+                + (f"，Verdict={verdict_status}" if verdict_status else "")
+                + "）",
+            )
+
+            # Decide whether to release newly created sandbox now or keep it alive for Human Review Desk
+            keep_for_review = bool(task.get("keep_sandbox_for_review", 1))
+            if mode == "baseline_capture" and created_sandbox_id and not keep_for_review:
+                _stop_created_sandbox(machine, created_sandbox_row, task_id, "优化前基线采集完毕，自动释放基线沙箱容器与 GPU。")
+
+            if mode == "baseline_capture":
+                step_lbl = "基线已入库" if gp else "基线门控未通过（已归档）"
+                _finish_task(
+                    task_id,
+                    "completed" if gp else "failed",
+                    step_lbl,
+                    "" if gp else "基线阶段 Evalith 门控未通过，请查看报告详情。",
+                    result_receipt_id=rid,
+                    verdict_status=verdict_status or ("BASELINE_OK" if gp else "GATE_FAILED"),
+                    markdown_report=md_text,
+                )
+            else:
+                if created_sandbox_id and keep_for_review:
+                    _append_log(task_id, f"受管沙箱 {created_sandbox_row['container_name']} 已保持在线，等待人工验收台实测签核（签核通过后自动释放 GPU）。")
+                _finish_task(
+                    task_id,
+                    "awaiting_review",
+                    "待人工确认" if gp else "门控未通过 · 待人工复核/建单",
+                    "" if gp else "Evalith 门控或对比判定未通过，请在人工验收台查看明细并退回建单。",
+                    result_receipt_id=rid,
+                    verdict_status=verdict_status or ("PASSED" if gp else "REJECTED"),
+                    markdown_report=md_text,
+                )
             return
 
-        if not ok_ev:
-            err_msg = (err_ev or out_ev or "Evalith 执行失败")[:360]
-            _append_log(task_id, f"ERROR: Evalith 执行退出非零：{err_msg}")
-            _finish_task(task_id, "failed", "Evalith 验证失败", err_msg)
-            return
-
-        _append_log(task_id, "Evalith 门控命令执行完成（未生成 --out JSON，详见日志）。")
-        _finish_task(task_id, "awaiting_review", "待人工确认")
+        # No receipt generated -> clean up newly created sandbox so GPU isn't stranded
+        if created_sandbox_id and machine:
+            _stop_created_sandbox(machine, created_sandbox_row, task_id, "Evalith 执行异常未产出报告，自动清理沙箱释放 GPU。")
+        err_msg = (err_ev or out_ev or "Evalith 未能产出 ReceiptV1 JSON")[-400:]
+        _append_log(task_id, f"ERROR: {err_msg}")
+        _finish_task(task_id, "failed", "Evalith 执行失败", err_msg)
     except Exception as exc:
+        if created_sandbox_id and machine:
+            _stop_created_sandbox(machine, created_sandbox_row, task_id, "任务异常终止，自动清理沙箱释放 GPU。")
         _append_log(task_id, f"FATAL: 执行器异常：{exc}")
         _finish_task(task_id, "failed", "执行器异常", str(exc))
     finally:
         _CANCEL_FLAGS.pop(task_id, None)
+
+
+def _stop_created_sandbox(
+    machine: dict[str, Any],
+    sb_row: dict[str, Any] | None,
+    task_id: str,
+    reason: str,
+) -> None:
+    if not sb_row:
+        return
+    stop_managed_sandbox(machine, sb_row)
+    now = utc_now()
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE sandboxes SET status = 'stopped', health_ok = 0, stopped_at = ?, updated_at = ? WHERE id = ?",
+            (now, now, sb_row["id"]),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _append_log(task_id, reason)

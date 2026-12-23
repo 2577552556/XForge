@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -10,17 +11,42 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .ai_tester import test_ai_model, test_ai_provider
 from .db import REPO_ROOT, get_conn, get_db_path, init_db, load_static_real_data, mask_secret, utc_now
 from .prober import inspect_weight, probe_machine, scan_weights_on_machine
+from .release import map_publish_backend, start_release_job
 from .runner import cancel_pipeline_task, start_pipeline_task
+from .sandbox import (
+    BUILTIN_EVALITH_SUITES,
+    check_sandbox_health,
+    compute_expiry_utc,
+    get_sandbox_logs,
+    get_work_root,
+    normalize_openai_origin,
+    proxy_chat_via_machine,
+    reap_expired_sandboxes,
+    sanitize_slug,
+    start_managed_sandbox,
+    stop_managed_sandbox,
+    sync_component_worktree,
+)
 from .versions import check_docker_images_on_machine, list_docker_images_on_machine, resolve_git_ref
 
-app = FastAPI(title="XForge API", version="0.2.0")
+app = FastAPI(title="XForge API", version="0.3.0")
+_REAPER_STARTED = False
+
+
+def _sandbox_reaper_loop() -> None:
+    while True:
+        time.sleep(300)
+        try:
+            reap_expired_sandboxes()
+        except Exception:
+            pass
 
 
 @app.middleware("http")
@@ -33,7 +59,11 @@ async def _no_cache_frontend(request, call_next):
 
 @app.on_event("startup")
 def _on_startup() -> None:
+    global _REAPER_STARTED
     init_db()
+    if not _REAPER_STARTED:
+        _REAPER_STARTED = True
+        threading.Thread(target=_sandbox_reaper_loop, daemon=True).start()
 
 
 def _new_id(prefix: str) -> str:
@@ -90,11 +120,22 @@ def _row_to_ai_model(row: sqlite3.Row) -> dict[str, Any]:
 def _row_to_receipt(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     payload = json.loads(d.pop("payload_json"))
+    raw_json = d.pop("raw_receipt_json", "") or ""
+    logprob_ref = d.pop("logprob_ref_json", "") or ""
     return {
         **payload,
         "id": d["id"],
         "schema": d["schema_version"],
         "isAgentBaseline": bool(d["is_agent_baseline"]),
+        "hasRawReceipt": bool(raw_json.strip().startswith("{")),
+        "hasLogprobRef": bool(logprob_ref.strip().startswith("{")),
+        "taskId": d.get("task_id") or payload.get("taskId") or "",
+        "phaseTag": d.get("phase_tag") or payload.get("phaseTag") or "",
+        "incumbentReceiptId": d.get("incumbent_receipt_id") or payload.get("incumbentReceiptId") or "",
+        "verdictStatus": d.get("verdict_status") or payload.get("verdictStatus") or "",
+        "weightedTpsGainPct": d.get("weighted_tps_gain_pct") if d.get("weighted_tps_gain_pct") is not None else payload.get("weightedTpsGainPct"),
+        "markdownReport": d.get("markdown_report") or payload.get("markdownReport") or "",
+        "sandboxId": d.get("sandbox_id") or payload.get("sandboxId") or "",
         "signoff": {
             "status": d["signoff_status"],
             "reviewer": d["signoff_reviewer"],
@@ -126,6 +167,27 @@ def _row_to_base_image(row: sqlite3.Row) -> dict[str, Any]:
 def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["locked_versions"] = json.loads(d.pop("locked_versions_json", None) or "{}")
+    d["launch_config"] = json.loads(d.pop("launch_config_json", None) or "{}")
+    d["auto_create_sandbox"] = bool(d.get("auto_create_sandbox", 1))
+    d["keep_sandbox_for_review"] = bool(d.get("keep_sandbox_for_review", 1))
+    d["enable_greedy_probe"] = bool(d.get("enable_greedy_probe", 0))
+    d["enable_logprob_probe"] = bool(d.get("enable_logprob_probe", 0))
+    return d
+
+
+def _row_to_sandbox(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["launch_config"] = json.loads(d.pop("launch_config_json", None) or "{}")
+    d["health_ok"] = None if d.get("health_ok") is None else bool(d["health_ok"])
+    return d
+
+
+def _row_to_release(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["locked_versions"] = json.loads(d.pop("locked_versions_json", None) or "{}")
+    d["manifest"] = json.loads(d.pop("manifest_json", None) or "{}")
+    d["dry_run_only"] = bool(d.get("dry_run_only", 1))
+    d["privacy_ok"] = None if d.get("privacy_ok") is None else bool(d["privacy_ok"])
     return d
 
 
@@ -144,6 +206,7 @@ class MachineCreate(BaseModel):
     backend: str = Field("sm120", pattern="^(sm120|sail|ascend|dcu)$")
     hardware_summary: str = ""
     auth_status: str = Field("available", pattern="^(available|readonly|forbidden)$")
+    work_root: str = "/data/xforge-work"
     notes: str = ""
 
 
@@ -160,6 +223,7 @@ class MachineUpdate(BaseModel):
     backend: str | None = Field(None, pattern="^(sm120|sail|ascend|dcu)$")
     hardware_summary: str | None = None
     auth_status: str | None = Field(None, pattern="^(available|readonly|forbidden)$")
+    work_root: str | None = None
     notes: str | None = None
 
 
@@ -236,6 +300,7 @@ class SignoffRequest(BaseModel):
     reviewer: str = Field(..., min_length=1, max_length=64)
     note: str = ""
     bind_baseline: bool = False
+    stop_sandbox: bool = True
 
 
 class BaselineToggle(BaseModel):
@@ -267,11 +332,41 @@ class IssueUpdate(BaseModel):
 
 
 class SandboxChatRequest(BaseModel):
-    endpoint: str = Field(..., min_length=1)
+    endpoint: str = ""
     model: str = Field(..., min_length=1)
     prompt: str = Field(..., min_length=1)
     api_key: str = ""
     max_tokens: int = Field(512, ge=1, le=4096)
+    sandbox_id: str | None = None
+    machine_id: str | None = None
+
+
+class SandboxCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    machine_id: str = Field(..., min_length=1)
+    weight_id: str = Field(..., min_length=1)
+    base_image_id: str = Field(..., min_length=1)
+    xengine_version_id: str | None = None
+    gpu_indices: str = "0"
+    served_model_name: str = ""
+    max_model_len: int = Field(32768, ge=1024, le=1048576)
+    max_seqs: int = Field(16, ge=1, le=512)
+    kv_cache_dtype: str = Field("auto", pattern="^(auto|bf16|bfloat16|fp8|fp8_e4m3)$")
+    enable_prefix_caching: bool = True
+    extra_args: str = ""
+    auto_stop_hours: int = Field(4, ge=1, le=72)
+
+
+class ReleaseCreate(BaseModel):
+    tag: str = Field(..., min_length=3, max_length=64)
+    name: str = ""
+    receipt_id: str = Field(..., min_length=1)
+    machine_id: str = Field(..., min_length=1)
+    registry: str = Field("ghcr.io/eeroeternal", min_length=1, max_length=200)
+    base_image_uri: str = ""
+    backend: str = ""
+    published_by: str = "杨家玮"
+    push_now: bool = False
 
 
 class ComponentVersionCreate(BaseModel):
@@ -316,7 +411,10 @@ class CheckImagesRequest(BaseModel):
 
 class PipelineTaskCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=180)
-    task_mode: str = Field("preflight_only", pattern="^(preflight_only|evalith_verify|evolve_and_verify|day0_bringup)$")
+    task_mode: str = Field(
+        "candidate_verify",
+        pattern="^(deploy_preflight|baseline_capture|candidate_verify|preflight_only|evalith_verify|evolve_and_verify|day0_bringup)$",
+    )
     machine_id: str = Field(..., min_length=1)
     gpu_indices: str = "0"
     weight_id: str = Field(..., min_length=1)
@@ -325,7 +423,14 @@ class PipelineTaskCreate(BaseModel):
     evolith_version_id: str | None = None
     evalith_version_id: str | None = None
     baseline_receipt_id: str | None = None
+    suite_id: str = "quick_smoke"
+    sandbox_id: str | None = None
     sandbox_endpoint: str = ""
+    auto_create_sandbox: bool = True
+    keep_sandbox_for_review: bool = True
+    enable_greedy_probe: bool = False
+    enable_logprob_probe: bool = False
+    launch_config: dict[str, Any] = Field(default_factory=dict)
 
 
 # ── Bootstrap / Health ──
@@ -390,6 +495,34 @@ def api_bootstrap() -> dict[str, Any]:
                 """
             ).fetchall()
         ]
+        sandboxes = [
+            _row_to_sandbox(r)
+            for r in conn.execute(
+                """
+                SELECT s.*, m.name AS machine_name, m.backend AS machine_backend,
+                       w.name AS weight_name, bi.name AS base_image_name
+                FROM sandboxes s
+                LEFT JOIN machines m ON m.id = s.machine_id
+                LEFT JOIN model_weights w ON w.id = s.weight_id
+                LEFT JOIN base_images bi ON bi.id = s.base_image_id
+                ORDER BY CASE WHEN s.status = 'running' THEN 0 ELSE 1 END, s.created_at DESC
+                """
+            ).fetchall()
+        ]
+        releases = [
+            _row_to_release(r)
+            for r in conn.execute(
+                """
+                SELECT rel.*, m.name AS machine_name,
+                       rcp.model AS receipt_model, rcp.hardware AS receipt_hardware,
+                       rcp.version AS receipt_version, rcp.signoff_reviewer AS receipt_reviewer
+                FROM releases rel
+                LEFT JOIN machines m ON m.id = rel.machine_id
+                LEFT JOIN receipts rcp ON rcp.id = rel.receipt_id
+                ORDER BY rel.created_at DESC
+                """
+            ).fetchall()
+        ]
     finally:
         conn.close()
 
@@ -403,6 +536,9 @@ def api_bootstrap() -> dict[str, Any]:
         "componentVersions": component_versions,
         "baseImages": base_images,
         "tasks": tasks,
+        "sandboxes": sandboxes,
+        "releases": releases,
+        "evalithSuites": BUILTIN_EVALITH_SUITES,
         "receipts": receipts,
         "issues": issues,
         "supportMatrix": static_data.get("supportMatrix", []),
@@ -435,13 +571,14 @@ def create_machine(body: MachineCreate) -> dict[str, Any]:
             """
             INSERT INTO machines
             (id, name, connection_mode, ssh_host, ssh_port, ssh_user, ssh_auth_type, ssh_key_path, ssh_password,
-             backend, hardware_summary, auth_status, notes, source_file, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'xforge_db', ?, ?)
+             backend, hardware_summary, auth_status, work_root, notes, source_file, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'xforge_db', ?, ?)
             """,
             (
                 mid, body.name.strip(), body.connection_mode, body.ssh_host.strip(), body.ssh_port,
                 body.ssh_user.strip(), body.ssh_auth_type, key_path, body.ssh_password, body.backend,
-                body.hardware_summary.strip(), body.auth_status, body.notes.strip(), now, now,
+                body.hardware_summary.strip(), body.auth_status, body.work_root.strip() or "/data/xforge-work",
+                body.notes.strip(), now, now,
             ),
         )
         conn.commit()
@@ -1004,21 +1141,29 @@ def import_receipt(body: ReceiptImportRequest) -> dict[str, Any]:
 
     now = utc_now()
     gp = None if normalized["gatesPassed"] is None else (1 if normalized["gatesPassed"] else 0)
+    raw_str = json.dumps(raw, ensure_ascii=False)
     conn = get_conn()
     try:
         conn.execute(
             """
-            INSERT OR REPLACE INTO receipts
+            INSERT INTO receipts
             (id, schema_version, suite_id, receipt_kind, created_at_utc, engine, version,
              model, hardware, tp_size, gates_passed, gate_case_count, gate_passed_count,
-             source_file, is_agent_baseline, signoff_status, payload_json, imported_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, ?)
+             source_file, is_agent_baseline, signoff_status, payload_json, raw_receipt_json,
+             phase_tag, imported_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, ?, 'imported', ?)
+            ON CONFLICT(id) DO UPDATE SET
+              gates_passed=excluded.gates_passed,
+              gate_case_count=excluded.gate_case_count,
+              gate_passed_count=excluded.gate_passed_count,
+              payload_json=excluded.payload_json,
+              raw_receipt_json=excluded.raw_receipt_json
             """,
             (
                 rid, schema, normalized["suiteId"], normalized["receiptKind"], normalized["createdAt"],
                 normalized["engine"], normalized["version"], normalized["model"], normalized["hardware"],
                 normalized["tpSize"], gp, normalized["gateCaseCount"], normalized["gatePassedCount"],
-                normalized["sourceFile"], json.dumps(normalized, ensure_ascii=False), now,
+                normalized["sourceFile"], json.dumps(normalized, ensure_ascii=False), raw_str, now,
             ),
         )
         conn.commit()
@@ -1028,9 +1173,23 @@ def import_receipt(body: ReceiptImportRequest) -> dict[str, Any]:
         conn.close()
 
 
+@app.get("/api/receipts/{receipt_id}/raw")
+def download_raw_receipt(receipt_id: str) -> PlainTextResponse:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT raw_receipt_json, payload_json FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到目标验证报告")
+        content = (row["raw_receipt_json"] or "").strip() or row["payload_json"]
+        return PlainTextResponse(content, media_type="application/json")
+    finally:
+        conn.close()
+
+
 @app.post("/api/receipts/{receipt_id}/signoff")
 def signoff_receipt(receipt_id: str, body: SignoffRequest) -> dict[str, Any]:
     now = utc_now()
+    stopped_sandbox_name = ""
     conn = get_conn()
     try:
         existing = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
@@ -1045,9 +1204,45 @@ def signoff_receipt(receipt_id: str, body: SignoffRequest) -> dict[str, Any]:
             """,
             (body.status, body.reviewer.strip(), body.note.strip(), now, baseline_val, receipt_id),
         )
+        if existing["task_id"]:
+            new_task_status = "completed" if body.status == "approved" else "failed" if body.status == "rejected" else "awaiting_review"
+            new_step = "人工签核通过" if body.status == "approved" else "人工验收退回" if body.status == "rejected" else "待人工确认"
+            conn.execute(
+                "UPDATE pipeline_tasks SET status = ?, current_step = ?, updated_at = ? WHERE id = ?",
+                (new_task_status, new_step, now, existing["task_id"]),
+            )
+        sb_row = None
+        machine_row = None
+        if body.status == "approved" and body.stop_sandbox and existing["sandbox_id"]:
+            sb = conn.execute("SELECT * FROM sandboxes WHERE id = ? AND status = 'running'", (existing["sandbox_id"],)).fetchone()
+            if sb:
+                sb_row = dict(sb)
+                m = conn.execute("SELECT * FROM machines WHERE id = ?", (sb["machine_id"],)).fetchone()
+                machine_row = dict(m) if m else None
         conn.commit()
+    finally:
+        conn.close()
+
+    if sb_row and machine_row:
+        ok_stop, _ = stop_managed_sandbox(machine_row, sb_row)
+        if ok_stop:
+            stopped_sandbox_name = sb_row["container_name"]
+            conn = get_conn()
+            try:
+                conn.execute(
+                    "UPDATE sandboxes SET status = 'stopped', health_ok = 0, stopped_at = ?, updated_at = ? WHERE id = ?",
+                    (utc_now(), utc_now(), sb_row["id"]),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    conn = get_conn()
+    try:
         row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
-        return _row_to_receipt(row)
+        res = _row_to_receipt(row)
+        res["stoppedSandbox"] = stopped_sandbox_name
+        return res
     finally:
         conn.close()
 
@@ -1134,24 +1329,72 @@ def delete_issue(issue_id: str) -> dict[str, Any]:
         conn.close()
 
 
-# ── Real Sandbox OpenAI Proxy (avoids browser CORS) ──
+# ── Real Sandbox OpenAI Proxy (supports SSH tunneling to loopback sandboxes + direct HTTP) ──
 
 @app.post("/api/sandbox/chat")
 async def proxy_sandbox_chat(body: SandboxChatRequest) -> dict[str, Any]:
-    url = f"{body.endpoint.rstrip('/')}/chat/completions"
+    endpoint_url = (body.endpoint or "").strip()
+    model_name = body.model.strip()
+    machine_dict: dict[str, Any] | None = None
+
+    conn = get_conn()
+    try:
+        if body.sandbox_id:
+            sb = conn.execute("SELECT * FROM sandboxes WHERE id = ?", (body.sandbox_id,)).fetchone()
+            if not sb:
+                raise HTTPException(status_code=404, detail="关联受管沙箱不存在")
+            if sb["status"] != "running":
+                raise HTTPException(status_code=400, detail=f"受管沙箱 {sb['name']} 当前状态为 {sb['status']}，已停止服务。")
+            endpoint_url = sb["endpoint_url"]
+            model_name = model_name or sb["served_model_name"]
+            m = conn.execute("SELECT * FROM machines WHERE id = ?", (sb["machine_id"],)).fetchone()
+            machine_dict = dict(m) if m else None
+        elif body.machine_id:
+            m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
+            machine_dict = dict(m) if m else None
+    finally:
+        conn.close()
+
+    if not endpoint_url:
+        raise HTTPException(status_code=400, detail="请先选择一个运行中的受管沙箱，或填写沙箱 Base URL")
+
+    # Route via SSH on target machine when targeting a managed sandbox or specified SSH machine
+    if machine_dict:
+        ok, res, err = proxy_chat_via_machine(
+            machine_dict,
+            endpoint_url,
+            model_name,
+            body.prompt,
+            max_tokens=body.max_tokens,
+            api_key=body.api_key,
+        )
+        if not ok:
+            raise HTTPException(status_code=502, detail=err)
+        return {
+            "ok": True,
+            "viaMachine": machine_dict["name"],
+            "elapsedMs": res.get("elapsedMs", 0),
+            "content": res.get("reply", ""),
+            "reasoning": res.get("reasoning", ""),
+            "finishReason": res.get("finishReason"),
+            "usage": res.get("usage"),
+        }
+
+    origin = normalize_openai_origin(endpoint_url)
+    url = f"{origin}/v1/chat/completions"
     headers = {"Content-Type": "application/json"}
     if body.api_key:
         headers["Authorization"] = f"Bearer {body.api_key}"
     t0 = time.perf_counter()
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=90.0) as client:
             resp = await client.post(
                 url,
                 headers=headers,
                 json={
-                    "model": body.model,
+                    "model": model_name,
                     "messages": [{"role": "user", "content": body.prompt}],
-                    "temperature": 0,
+                    "temperature": 0.2,
                     "max_tokens": body.max_tokens,
                     "stream": False,
                 },
@@ -1160,12 +1403,327 @@ async def proxy_sandbox_chat(body: SandboxChatRequest) -> dict[str, Any]:
         if resp.status_code >= 400:
             raise HTTPException(status_code=502, detail=f"沙箱返回 HTTP {resp.status_code}: {resp.text[:260]}")
         data = resp.json()
-        content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
-        return {"ok": True, "elapsedMs": ms, "content": content, "usage": data.get("usage")}
+        msg = data.get("choices", [{}])[0].get("message", {})
+        return {
+            "ok": True,
+            "elapsedMs": ms,
+            "content": msg.get("content", ""),
+            "reasoning": msg.get("reasoning_content", ""),
+            "usage": data.get("usage"),
+        }
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"无法连接沙箱端点 {url}: {exc}") from exc
+
+
+# ── Managed Sandboxes Lifecycle API ──
+
+def _get_sandbox_joined(sandbox_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            """
+            SELECT s.*, m.name AS machine_name, m.backend AS machine_backend,
+                   w.name AS weight_name, bi.name AS base_image_name
+            FROM sandboxes s
+            LEFT JOIN machines m ON m.id = s.machine_id
+            LEFT JOIN model_weights w ON w.id = s.weight_id
+            LEFT JOIN base_images bi ON bi.id = s.base_image_id
+            WHERE s.id = ?
+            """,
+            (sandbox_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到受管沙箱记录")
+        return _row_to_sandbox(row)
+    finally:
+        conn.close()
+
+
+@app.post("/api/sandboxes")
+def create_managed_sandbox_api(body: SandboxCreate) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
+        if not m:
+            raise HTTPException(status_code=404, detail="算力机器不存在")
+        if m["auth_status"] == "forbidden":
+            raise HTTPException(status_code=400, detail="该算力机器授权状态为「禁止使用」")
+        w = conn.execute("SELECT * FROM model_weights WHERE id = ?", (body.weight_id,)).fetchone()
+        if not w:
+            raise HTTPException(status_code=404, detail="模型权重不存在")
+        bi = conn.execute("SELECT * FROM base_images WHERE id = ?", (body.base_image_id,)).fetchone()
+        if not bi:
+            raise HTTPException(status_code=404, detail="基础镜像不存在")
+        xe = None
+        if body.xengine_version_id:
+            xe = conn.execute("SELECT * FROM component_versions WHERE id = ?", (body.xengine_version_id,)).fetchone()
+        machine_d, weight_d, bi_d = dict(m), dict(w), dict(bi)
+        xe_d = dict(xe) if xe else None
+    finally:
+        conn.close()
+
+    sb_id = _new_id("sbx")
+    xengine_dir = None
+    xengine_sha = ""
+    run_dir = f"{get_work_root(machine_d)}/sandboxes/{sb_id}"
+    if xe_d:
+        ok_r, sha, _ = resolve_git_ref(xe_d["repo_url"], xe_d["git_ref"], timeout_s=12)
+        xengine_sha = sha if (ok_r and sha) else (xe_d.get("resolved_sha") or "")
+        ok_s, xengine_dir, err_s = sync_component_worktree(
+            machine_d, "XEngine", xe_d["repo_url"], xe_d["git_ref"], xengine_sha, run_dir
+        )
+        if not ok_s:
+            raise HTTPException(status_code=400, detail=err_s)
+
+    launch_cfg = {
+        "max_model_len": body.max_model_len,
+        "max_seqs": body.max_seqs,
+        "kv_cache_dtype": body.kv_cache_dtype,
+        "enable_prefix_caching": body.enable_prefix_caching,
+        "extra_args": body.extra_args,
+        "auto_stop_hours": body.auto_stop_hours,
+    }
+    ok_sb, info, err_sb = start_managed_sandbox(
+        sandbox_id=sb_id,
+        machine=machine_d,
+        weight=weight_d,
+        base_image=bi_d,
+        xengine_checkout_dir=xengine_dir,
+        gpu_indices=body.gpu_indices,
+        served_model_name=body.served_model_name or sanitize_slug(weight_d["name"]),
+        launch_config=launch_cfg,
+    )
+    if not ok_sb:
+        raise HTTPException(status_code=400, detail=err_sb)
+
+    now = utc_now()
+    conn = get_conn()
+    try:
+        conn.execute(
+            """
+            INSERT INTO sandboxes
+            (id, name, machine_id, weight_id, base_image_id, xengine_version_id, xengine_sha,
+             gpu_indices, serve_port, served_model_name, container_name, container_id,
+             endpoint_url, work_dir, launch_config_json, status, health_ok, last_health_at,
+             auto_stop_hours, expires_at, started_at, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 1, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sb_id, body.name.strip(), body.machine_id, body.weight_id, body.base_image_id,
+                body.xengine_version_id, xengine_sha, body.gpu_indices, info["serve_port"],
+                info["served_model_name"], info["container_name"], info["container_id"],
+                info["endpoint_url"], run_dir, json.dumps(launch_cfg, ensure_ascii=False),
+                now, body.auto_stop_hours, compute_expiry_utc(body.auto_stop_hours), now, now, now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return _get_sandbox_joined(sb_id)
+
+
+@app.post("/api/sandboxes/{sandbox_id}/health")
+def api_check_sandbox_health(sandbox_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        sb = conn.execute("SELECT * FROM sandboxes WHERE id = ?", (sandbox_id,)).fetchone()
+        if not sb:
+            raise HTTPException(status_code=404, detail="受管沙箱不存在")
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (sb["machine_id"],)).fetchone()
+        sb_d, m_d = dict(sb), dict(m)
+    finally:
+        conn.close()
+
+    ok, detail, err = check_sandbox_health(m_d, sb_d)
+    now = utc_now()
+    new_status = "running" if ok else ("stopped" if detail.get("container_state") in ("gone", "exited", "dead") else "error")
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE sandboxes SET status = ?, health_ok = ?, last_health_at = ?, error_message = ?, updated_at = ? WHERE id = ?",
+            (new_status, 1 if ok else 0, now, err, now, sandbox_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {"ok": ok, "detail": detail, "error": err, "sandbox": _get_sandbox_joined(sandbox_id)}
+
+
+@app.get("/api/sandboxes/{sandbox_id}/logs")
+def api_get_sandbox_logs(sandbox_id: str, tail: int = 160) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        sb = conn.execute("SELECT * FROM sandboxes WHERE id = ?", (sandbox_id,)).fetchone()
+        if not sb:
+            raise HTTPException(status_code=404, detail="受管沙箱不存在")
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (sb["machine_id"],)).fetchone()
+        sb_d, m_d = dict(sb), dict(m)
+    finally:
+        conn.close()
+    ok, logs, err = get_sandbox_logs(m_d, sb_d, tail=tail)
+    return {"ok": ok, "logs": logs, "error": err}
+
+
+@app.post("/api/sandboxes/{sandbox_id}/stop")
+def api_stop_sandbox(sandbox_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        sb = conn.execute("SELECT * FROM sandboxes WHERE id = ?", (sandbox_id,)).fetchone()
+        if not sb:
+            raise HTTPException(status_code=404, detail="受管沙箱不存在")
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (sb["machine_id"],)).fetchone()
+        sb_d, m_d = dict(sb), dict(m)
+    finally:
+        conn.close()
+
+    ok, err = stop_managed_sandbox(m_d, sb_d)
+    if not ok:
+        raise HTTPException(status_code=400, detail=err)
+    now = utc_now()
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE sandboxes SET status = 'stopped', health_ok = 0, stopped_at = ?, updated_at = ? WHERE id = ?",
+            (now, now, sandbox_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return _get_sandbox_joined(sandbox_id)
+
+
+@app.delete("/api/sandboxes/{sandbox_id}")
+def api_delete_sandbox(sandbox_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        sb = conn.execute("SELECT * FROM sandboxes WHERE id = ?", (sandbox_id,)).fetchone()
+        if not sb:
+            raise HTTPException(status_code=404, detail="受管沙箱不存在")
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (sb["machine_id"],)).fetchone()
+        sb_d, m_d = dict(sb), dict(m) if m else None
+    finally:
+        conn.close()
+
+    if m_d and sb_d.get("status") in ("running", "starting"):
+        stop_managed_sandbox(m_d, sb_d)
+    conn = get_conn()
+    try:
+        conn.execute("DELETE FROM sandboxes WHERE id = ?", (sandbox_id,))
+        conn.commit()
+        return {"deleted": True, "id": sandbox_id}
+    finally:
+        conn.close()
+
+
+# ── Releases (Fail-Closed Image Build & Deployment Bundle) ──
+
+def _get_release_joined(release_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            """
+            SELECT rel.*, m.name AS machine_name,
+                   rcp.model AS receipt_model, rcp.hardware AS receipt_hardware,
+                   rcp.version AS receipt_version, rcp.signoff_reviewer AS receipt_reviewer
+            FROM releases rel
+            LEFT JOIN machines m ON m.id = rel.machine_id
+            LEFT JOIN receipts rcp ON rcp.id = rel.receipt_id
+            WHERE rel.id = ?
+            """,
+            (release_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到镜像发布记录")
+        return _row_to_release(row)
+    finally:
+        conn.close()
+
+
+@app.post("/api/releases")
+def create_release_api(body: ReleaseCreate) -> dict[str, Any]:
+    now = utc_now()
+    rel_id = _new_id("rel")
+    conn = get_conn()
+    try:
+        rcp = conn.execute("SELECT * FROM receipts WHERE id = ?", (body.receipt_id,)).fetchone()
+        if not rcp:
+            raise HTTPException(status_code=404, detail="关联验证报告不存在")
+        if rcp["signoff_status"] != "approved":
+            raise HTTPException(status_code=400, detail="强门禁拦截：仅允许基于「人工已签核通过」的验证报告发起镜像交付。")
+        if rcp["gates_passed"] != 1:
+            raise HTTPException(status_code=400, detail="强门禁拦截：该报告 Evalith 门控未通过，禁止进入交付中心。")
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
+        if not m:
+            raise HTTPException(status_code=404, detail="构建算力机不存在")
+        if m["auth_status"] == "forbidden":
+            raise HTTPException(status_code=400, detail="构建机授权状态为禁止使用")
+
+        payload = json.loads(rcp["payload_json"] or "{}")
+        locked = payload.get("lockedVersions") or {}
+        pub_backend = map_publish_backend(body.backend or m["backend"])
+        base_uri = body.base_image_uri.strip()
+        if not base_uri and pub_backend in ("sm120", "ascend"):
+            bi = conn.execute(
+                "SELECT image_uri FROM base_images WHERE backend = ? ORDER BY is_default DESC LIMIT 1",
+                (m["backend"],),
+            ).fetchone()
+            if bi:
+                base_uri = bi["image_uri"]
+
+        conn.execute(
+            """
+            INSERT INTO releases
+            (id, tag, name, backend, machine_id, receipt_id, task_id, base_image_uri, registry,
+             locked_versions_json, dry_run_only, status, published_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+            """,
+            (
+                rel_id, body.tag.strip(), (body.name or f"{rcp['model']} · {body.tag}").strip(),
+                pub_backend, body.machine_id, body.receipt_id, rcp["task_id"] or "",
+                base_uri, body.registry.strip(), json.dumps(locked, ensure_ascii=False),
+                0 if body.push_now else 1, body.published_by.strip(), now, now,
+            ),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=f"发布标签 {body.tag} 已存在，请使用新的不可变语义化版本 Tag（如 v1.7.5）") from exc
+    finally:
+        conn.close()
+
+    start_release_job(rel_id, push_mode=body.push_now)
+    return _get_release_joined(rel_id)
+
+
+@app.post("/api/releases/{release_id}/publish")
+def api_publish_release_now(release_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        rel = conn.execute("SELECT * FROM releases WHERE id = ?", (release_id,)).fetchone()
+        if not rel:
+            raise HTTPException(status_code=404, detail="未找到镜像发布记录")
+        if rel["status"] == "building":
+            raise HTTPException(status_code=400, detail="该发布任务正在构建中")
+        conn.execute("UPDATE releases SET dry_run_only = 0, status = 'queued', updated_at = ? WHERE id = ?", (utc_now(), release_id))
+        conn.commit()
+    finally:
+        conn.close()
+    start_release_job(release_id, push_mode=True)
+    return _get_release_joined(release_id)
+
+
+@app.delete("/api/releases/{release_id}")
+def api_delete_release(release_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM releases WHERE id = ?", (release_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="未找到镜像发布记录")
+        return {"deleted": True, "id": release_id, "remoteImageDeleted": False}
+    finally:
+        conn.close()
 
 
 # ── Component Versions (XEngine / Evolith / Evalith) & Base Images CRUD ──
@@ -1397,14 +1955,23 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
             INSERT INTO pipeline_tasks
             (id, name, task_mode, machine_id, gpu_indices, weight_id, base_image_id,
              xengine_version_id, evolith_version_id, evalith_version_id, baseline_receipt_id,
-             sandbox_endpoint, status, current_step, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '已入队，准备启动', ?, ?)
+             suite_id, sandbox_id, sandbox_endpoint, auto_create_sandbox, keep_sandbox_for_review,
+             launch_config_json, enable_greedy_probe, enable_logprob_probe,
+             status, current_step, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '已入队，准备启动', ?, ?)
             """,
             (
                 tid, body.name.strip(), body.task_mode, body.machine_id, body.gpu_indices.strip() or "0",
                 body.weight_id, body.base_image_id or None,
                 body.xengine_version_id or None, body.evolith_version_id or None, body.evalith_version_id or None,
-                body.baseline_receipt_id or None, body.sandbox_endpoint.strip(), now, now,
+                body.baseline_receipt_id or None, (body.suite_id or "quick_smoke").strip(),
+                (body.sandbox_id or "").strip(), body.sandbox_endpoint.strip(),
+                1 if body.auto_create_sandbox else 0,
+                1 if body.keep_sandbox_for_review else 0,
+                json.dumps(body.launch_config or {}, ensure_ascii=False),
+                1 if body.enable_greedy_probe else 0,
+                1 if body.enable_logprob_probe else 0,
+                now, now,
             ),
         )
         conn.commit()

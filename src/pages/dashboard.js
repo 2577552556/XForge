@@ -68,19 +68,19 @@ export function renderDashboard(ctx) {
             <div class="text-xs text-subtle">镜像 ${(ctx.data.baseImages || []).length} · AI 模型 ${aiModels.length}</div>
           </button>
           <button type="button" class="pipeline-node" data-nav="tasks">
-            <div class="pipeline-node-top"><span>④ 验证任务</span>${icon('pipelines', 14)}</div>
+            <div class="pipeline-node-top"><span>④ 任务与沙箱</span>${icon('pipelines', 14)}</div>
             <div class="pipeline-node-count">${(ctx.data.tasks || []).length}</div>
-            <div class="text-xs text-subtle">待人工确认 ${pendingReviewCount}</div>
+            <div class="text-xs text-subtle">运行中沙箱 ${(ctx.data.sandboxes || []).filter((s) => s.status === 'running').length} · 待验收 ${pendingReviewCount}</div>
           </button>
           <button type="button" class="pipeline-node" data-nav="reports">
             <div class="pipeline-node-top"><span>⑤ 验证报告库</span>${icon('reports', 14)}</div>
             <div class="pipeline-node-count">${receipts.length}</div>
-            <div class="text-xs text-subtle">PASS ${passedReceipts.length} · FAIL ${failedReceipts.length}</div>
+            <div class="text-xs text-subtle">PASS ${passedReceipts.length} · 已签核 ${signedCount}</div>
           </button>
-          <button type="button" class="pipeline-node" data-nav="agent">
-            <div class="pipeline-node-top"><span>⑥ 问题知识库</span>${icon('agent', 14)}</div>
-            <div class="pipeline-node-count">${issues.length}</div>
-            <div class="text-xs text-subtle">构建模板 ${dockerfiles.length} 份</div>
+          <button type="button" class="pipeline-node" data-nav="releases">
+            <div class="pipeline-node-top"><span>⑥ 镜像与问题</span>${icon('releases', 14)}</div>
+            <div class="pipeline-node-count">${(ctx.data.releases || []).length}</div>
+            <div class="text-xs text-subtle">已发布 ${(ctx.data.releases || []).filter((r) => r.status === 'published').length} · 问题单 ${issues.length}</div>
           </button>
         </div>
       </div>
@@ -104,7 +104,7 @@ export function renderDashboard(ctx) {
                     <th>模型与硬件</th>
                     <th>门控结果</th>
                     <th>人工签核</th>
-                    <th class="col-num">B1 Output TPS</th>
+                    <th class="col-num">主场景 Output TPS</th>
                     <th class="col-actions">操作</th>
                   </tr>
                 </thead>

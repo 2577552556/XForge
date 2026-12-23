@@ -60,6 +60,10 @@ export function renderOverlays(ctx) {
     else if (d.type === 'image-form') c = buildImageForm(ctx, d);
     else if (d.type === 'task-form') c = buildTaskForm(ctx, d);
     else if (d.type === 'task-detail') c = buildTaskDetail(ctx, d);
+    else if (d.type === 'sandbox-form') c = buildSandboxForm(ctx, d);
+    else if (d.type === 'sandbox-logs') c = buildSandboxLogs(ctx, d);
+    else if (d.type === 'release-form') c = buildReleaseForm(ctx, d);
+    else if (d.type === 'release-detail') c = buildReleaseDetail(ctx, d);
 
     drawerRoot.innerHTML = `
       <div class="overlay-backdrop open" data-backdrop-close="drawer" role="dialog" aria-modal="true">
@@ -988,16 +992,19 @@ function buildImageForm(ctx, d) {
 
 function buildTaskForm(ctx, d) {
   const allowedMachines = ctx.data.machines.filter((m) => m.auth_status !== 'forbidden');
-  const weights = ctx.data.weights;
+  const weights = ctx.data.weights || [];
   const images = ctx.data.baseImages || [];
   const cvs = ctx.data.componentVersions || [];
+  const suites = ctx.data.evalithSuites || [];
+  const runningSandboxes = (ctx.data.sandboxes || []).filter((s) => s.status === 'running');
+  const baselines = (ctx.data.receipts || []).filter((r) => r.isAgentBaseline || r.phaseTag === 'baseline');
   const defComp = (c) => (cvs.find((v) => v.component === c && v.is_default) || cvs.find((v) => v.component === c))?.id || '';
   const defWeight = weights[0];
   const defMachineId = defWeight?.machine_id || allowedMachines[0]?.id || '';
 
   const f = d.form || {
-    name: defWeight ? `${defWeight.name} · 预检与验证` : '新建验证任务',
-    task_mode: 'preflight_only',
+    name: defWeight ? `${defWeight.name} · 优化前立基线` : '新建验证任务',
+    task_mode: 'baseline_capture',
     machine_id: defMachineId,
     gpu_indices: '1',
     weight_id: defWeight?.id || '',
@@ -1005,18 +1012,29 @@ function buildTaskForm(ctx, d) {
     xengine_version_id: defComp('xengine'),
     evolith_version_id: defComp('evolith'),
     evalith_version_id: defComp('evalith'),
-    baseline_receipt_id: (ctx.data.receipts.find((r) => r.isAgentBaseline))?.id || '',
+    suite_id: 'quick_smoke',
+    baseline_receipt_id: baselines[0]?.id || '',
+    sandbox_source: 'auto',
+    sandbox_id: runningSandboxes[0]?.id || '',
     sandbox_endpoint: '',
+    keep_sandbox_for_review: true,
+    enable_logprob_probe: false,
+    enable_greedy_probe: false,
+    max_model_len: '32768',
+    kv_cache_dtype: 'auto',
+    auto_stop_hours: '4',
+    extra_args: '',
   };
   d.form = f;
 
   const selMachine = allowedMachines.find((m) => m.id === f.machine_id);
   const gpus = selMachine?.last_probe?.gpus || [];
   const machineWeights = weights.filter((w) => w.machine_id === f.machine_id);
+  const isEvalMode = f.task_mode !== 'deploy_preflight';
 
   return {
     size: 'lg',
-    titleHtml: `<span>新建并启动验证任务</span> ${neutralTag('真实 SSH 执行')}`,
+    titleHtml: `<span>新建并启动任务</span> ${neutralTag('真实 SSH 执行')}`,
     tabs: [],
     bodyHtml: `
       <div class="kv-grid cols-2">
@@ -1025,10 +1043,11 @@ function buildTaskForm(ctx, d) {
           <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" />
         </div>
         <div class="field-group">
-          <label class="field-label">执行模式 *</label>
+          <label class="field-label">任务阶段 / 模式 *</label>
           <select class="select-ctrl" style="height:40px;" data-form-field="task_mode">
-            <option value="preflight_only" ${f.task_mode === 'preflight_only' ? 'selected' : ''}>① 仅预检与环境核验（锁 SHA + 卡槽/镜像 + capabilities）</option>
-            <option value="evalith_verify" ${f.task_mode === 'evalith_verify' ? 'selected' : ''}>② Evalith 真实门控验证（需填沙箱端点，自动入库报告）</option>
+            <option value="deploy_preflight" ${f.task_mode === 'deploy_preflight' ? 'selected' : ''}>① 优化前 · 仅部署可行性预检（capabilities --json）</option>
+            <option value="baseline_capture" ${f.task_mode === 'baseline_capture' ? 'selected' : ''}>② 优化前 · 建立基线（预检 → 拉沙箱 → Evalith → 设为基线）</option>
+            <option value="candidate_verify" ${f.task_mode === 'candidate_verify' ? 'selected' : ''}>③ 优化后 · 回归验收（冷容器 → Evalith 对比基线 → 保留沙箱人工确认）</option>
           </select>
         </div>
       </div>
@@ -1041,7 +1060,7 @@ function buildTaskForm(ctx, d) {
           </select>
         </div>
         <div class="field-group">
-          <label class="field-label">指定卡号（逗号分隔，例如 1 或 1,2）</label>
+          <label class="field-label">指定空闲卡号（逗号分隔，如 1 或 1,2）</label>
           <input class="input-field font-mono" value="${escapeHtml(f.gpu_indices)}" data-form-field="gpu_indices" placeholder="1" />
           ${gpus.length ? `<span class="field-help font-mono">最近探测空闲卡：${gpus.filter((g) => g.memUsedMiB < 1024).map((g) => `GPU ${g.index}`).join(', ') || '无'}</span>` : ''}
         </div>
@@ -1055,7 +1074,7 @@ function buildTaskForm(ctx, d) {
           </select>
         </div>
         <div class="field-group">
-          <label class="field-label">3. 基础运行镜像</label>
+          <label class="field-label">3. 基础运行镜像 *</label>
           <select class="select-ctrl" style="height:40px;" data-form-field="base_image_id">
             <option value="">不指定镜像</option>
             ${images.map((i) => `<option value="${escapeHtml(i.id)}" ${f.base_image_id === i.id ? 'selected' : ''}>${escapeHtml(i.name)}</option>`).join('')}
@@ -1064,7 +1083,7 @@ function buildTaskForm(ctx, d) {
       </div>
 
       <div class="card-l3 flex-col" style="gap:10px;">
-        <div class="text-sm fw-600">4. 锁定三组件版本（已自动带出默认版本，启动瞬间解析精确 Commit SHA）</div>
+        <div class="text-sm fw-600">4. 锁定三组件版本（目标机隔离检出至 /data/xforge-work/runs/&lt;task_id&gt;）</div>
         <div class="kv-grid">
           <div class="field-group">
             <label class="field-label">XEngine 版本</label>
@@ -1073,25 +1092,110 @@ function buildTaskForm(ctx, d) {
             </select>
           </div>
           <div class="field-group">
-            <label class="field-label">Evolith 版本</label>
-            <select class="select-ctrl" style="height:36px;" data-form-field="evolith_version_id">
-              ${cvs.filter((v) => v.component === 'evolith').map((v) => `<option value="${escapeHtml(v.id)}" ${f.evolith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
-            </select>
-          </div>
-          <div class="field-group">
             <label class="field-label">Evalith 版本</label>
             <select class="select-ctrl" style="height:36px;" data-form-field="evalith_version_id">
               ${cvs.filter((v) => v.component === 'evalith').map((v) => `<option value="${escapeHtml(v.id)}" ${f.evalith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
             </select>
           </div>
+          <div class="field-group">
+            <label class="field-label">Evolith 版本（记录快照）</label>
+            <select class="select-ctrl" style="height:36px;" data-form-field="evolith_version_id">
+              ${cvs.filter((v) => v.component === 'evolith').map((v) => `<option value="${escapeHtml(v.id)}" ${f.evolith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
+            </select>
+          </div>
         </div>
       </div>
 
-      ${f.task_mode === 'evalith_verify' ? `
-        <div class="field-group">
-          <label class="field-label">5. 目标机上已运行的沙箱 OpenAI 端点（目标机视角）*</label>
-          <input class="input-field font-mono" value="${escapeHtml(f.sandbox_endpoint)}" data-form-field="sandbox_endpoint" placeholder="例如：http://127.0.0.1:8236/v1" />
-          <span class="field-help">将在目标机上运行真实 evalith gate 并自动把生成的 ReceiptV1 写入报告库与人工验收台。</span>
+      ${isEvalMode ? `
+        <div class="card-l3 flex-col" style="gap:10px;">
+          <div class="text-sm fw-600">5. Evalith 验收套件与基线对照</div>
+          <div class="kv-grid cols-2">
+            <div class="field-group">
+              <label class="field-label">评测套件 (Suite) *</label>
+              <select class="select-ctrl" style="height:38px;" data-form-field="suite_id">
+                ${suites.map((s) => `<option value="${escapeHtml(s.id)}" ${f.suite_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)} (${s.gates}G/${s.scenarios}S)</option>`).join('')}
+              </select>
+            </div>
+            ${f.task_mode === 'candidate_verify' ? `
+              <div class="field-group">
+                <label class="field-label">对比基线报告 (--incumbent)</label>
+                <select class="select-ctrl" style="height:38px;" data-form-field="baseline_receipt_id">
+                  <option value="">不对比基线（仅跑单次验收）</option>
+                  ${(ctx.data.receipts || []).map((r) => `<option value="${escapeHtml(r.id)}" ${f.baseline_receipt_id === r.id ? 'selected' : ''}>${r.isAgentBaseline ? '[基线] ' : ''}${escapeHtml(r.id)} · ${escapeHtml(r.model)} (${escapeHtml(r.suiteId || '')})</option>`).join('')}
+                </select>
+              </div>
+            ` : `
+              <div class="field-group">
+                <label class="field-label">基线归档规则</label>
+                <div class="text-xs text-muted" style="padding-top:8px;">门控通过后自动入库并标记为该硬件×模型的优化前基线。</div>
+              </div>
+            `}
+          </div>
+          <div class="flex-row flex-wrap" style="gap:16px;">
+            <label class="flex-row" style="cursor:pointer;">
+              <input type="checkbox" class="checkbox-ctrl" ${f.enable_logprob_probe ? 'checked' : ''} data-form-check="enable_logprob_probe" />
+              <span class="text-xs">附加 logprob-probe（采集/对比概率指纹）</span>
+            </label>
+            <label class="flex-row" style="cursor:pointer;">
+              <input type="checkbox" class="checkbox-ctrl" ${f.enable_greedy_probe ? 'checked' : ''} data-form-check="enable_greedy_probe" />
+              <span class="text-xs">附加 greedy-probe（3 轮确定性探针）</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="card-l3 flex-col" style="gap:10px;">
+          <div class="text-sm fw-600">6. 受管沙箱容器策略</div>
+          <div class="kv-grid cols-2">
+            <div class="field-group">
+              <label class="field-label">沙箱来源</label>
+              <select class="select-ctrl" style="height:38px;" data-form-field="sandbox_source">
+                <option value="auto" ${f.sandbox_source === 'auto' ? 'selected' : ''}>自动在选定空闲卡启动全新冷容器（推荐）</option>
+                <option value="existing" ${f.sandbox_source === 'existing' ? 'selected' : ''}>复用已有运行中的受管沙箱 (${runningSandboxes.length})</option>
+                <option value="external" ${f.sandbox_source === 'external' ? 'selected' : ''}>连接目标机已有外部端点（如 http://127.0.0.1:8236）</option>
+              </select>
+            </div>
+            ${f.sandbox_source === 'existing' ? `
+              <div class="field-group">
+                <label class="field-label">选择受管沙箱</label>
+                <select class="select-ctrl" style="height:38px;" data-form-field="sandbox_id">
+                  ${runningSandboxes.length ? runningSandboxes.map((s) => `<option value="${escapeHtml(s.id)}" ${f.sandbox_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)} (${escapeHtml(s.endpoint_url)})</option>`).join('') : '<option value="">当前无运行中受管沙箱</option>'}
+                </select>
+              </div>
+            ` : f.sandbox_source === 'external' ? `
+              <div class="field-group">
+                <label class="field-label">目标机外部端点（不含 /v1）*</label>
+                <input class="input-field font-mono" value="${escapeHtml(f.sandbox_endpoint)}" data-form-field="sandbox_endpoint" placeholder="http://127.0.0.1:8236" />
+              </div>
+            ` : `
+              <div class="field-group">
+                <label class="field-label">max_model_len / 自动回收(小时)</label>
+                <div class="flex-row">
+                  <input class="input-field font-mono" style="flex:1;" value="${escapeHtml(f.max_model_len)}" data-form-field="max_model_len" placeholder="32768" />
+                  <input class="input-field font-mono" style="width:90px;" value="${escapeHtml(f.auto_stop_hours)}" data-form-field="auto_stop_hours" placeholder="4" title="空闲自动回收小时数" />
+                </div>
+              </div>
+            `}
+          </div>
+          ${f.sandbox_source === 'auto' ? `
+            <div class="kv-grid cols-2">
+              <div class="field-group">
+                <label class="field-label">KV Cache 精度</label>
+                <select class="select-ctrl" style="height:36px;" data-form-field="kv_cache_dtype">
+                  <option value="auto" ${f.kv_cache_dtype === 'auto' ? 'selected' : ''}>auto（自动）</option>
+                  <option value="bf16" ${f.kv_cache_dtype === 'bf16' ? 'selected' : ''}>bf16</option>
+                  <option value="fp8" ${f.kv_cache_dtype === 'fp8' ? 'selected' : ''}>fp8（仅 deepseek_v41）</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label">额外 xe-server serve 参数（可选）</label>
+                <input class="input-field font-mono" value="${escapeHtml(f.extra_args)}" data-form-field="extra_args" placeholder="例如：--num-kv-pages 8192 --max-seqs 16" />
+              </div>
+            </div>
+            <label class="flex-row" style="cursor:pointer;">
+              <input type="checkbox" class="checkbox-ctrl" ${f.keep_sandbox_for_review ? 'checked' : ''} data-form-check="keep_sandbox_for_review" />
+              <span class="text-xs">验证完毕后保留受管沙箱在线供「人工验收台」直测（签核通过或超时后自动释放 GPU）</span>
+            </label>
+          ` : ''}
         </div>
       ` : ''}
     `,
@@ -1108,6 +1212,7 @@ function buildTaskDetail(ctx, d) {
 
   const lv = t.locked_versions || {};
   const isActive = ['queued', 'running'].includes(t.status);
+  const sbx = t.sandbox_id ? (ctx.data.sandboxes || []).find((s) => s.id === t.sandbox_id) : null;
 
   return {
     size: 'xl',
@@ -1117,17 +1222,240 @@ function buildTaskDetail(ctx, d) {
       ${t.error_message ? alertBanner({ tone: 'error', title: '任务阻断 / 报错信息', fact: t.error_message }) : ''}
       ${kvGrid([
         { key: '任务 ID', val: t.id, mono: true, copy: t.id },
-        { key: '当前步骤', val: t.current_step },
-        { key: '目标机 / 卡号', val: `${t.machine_name || t.machine_id} · GPU ${t.gpu_indices}`, mono: true },
+        { key: '当前步骤 / Verdict', val: `${t.current_step}${t.verdict_status ? ` · ${t.verdict_status}` : ''}` },
+        { key: '目标机 / 卡号 / Suite', val: `${t.machine_name || t.machine_id} · GPU ${t.gpu_indices} · ${t.suite_id || '—'}`, mono: true },
         { key: 'XEngine 锁定 SHA', val: lv.xengine?.sha ? `${lv.xengine.name} @ ${lv.xengine.sha.slice(0, 12)}` : '待锁定', mono: true },
-        { key: 'Evolith 锁定 SHA', val: lv.evolith?.sha ? `${lv.evolith.name} @ ${lv.evolith.sha.slice(0, 12)}` : '待锁定', mono: true },
         { key: 'Evalith 锁定 SHA', val: lv.evalith?.sha ? `${lv.evalith.name} @ ${lv.evalith.sha.slice(0, 12)}` : '待锁定', mono: true },
+        { key: '关联受管沙箱', val: sbx ? `${sbx.container_name} (${sbx.status})` : (t.sandbox_endpoint || '无'), mono: true },
       ], 3)}
+      ${t.markdown_report ? `
+        <details class="card-l3" open>
+          <summary class="text-xs fw-600" style="cursor:pointer;">Evalith 自动对比报告 (report.md)</summary>
+          <div style="margin-top:8px;">${codeBlock({ title: 'report.md', lang: 'markdown', content: t.markdown_report })}</div>
+        </details>
+      ` : ''}
       ${codeBlock({ title: `真实执行日志（${isActive ? '每 2 秒自动刷新中' : '已结束'}）`, lang: 'log', content: t.log_text || '等待日志输出…' })}
     `,
     footerHtml: `
-      ${t.result_receipt_id ? `<button type="button" class="btn btn-primary" data-goto-review="${escapeHtml(t.result_receipt_id)}">${icon('review', 14)} 去人工验收台确认报告</button>` : ''}
+      ${t.result_receipt_id ? `<button type="button" class="btn btn-primary" data-goto-review="${escapeHtml(t.result_receipt_id)}">${icon('review', 14)} 去人工验收台试测与签核</button>` : ''}
+      ${sbx?.status === 'running' ? `<button type="button" class="btn btn-danger-soft" data-confirm-stop-sandbox="${escapeHtml(sbx.id)}" data-target-name="${escapeHtml(sbx.container_name)}">停止沙箱释卡</button>` : ''}
       ${isActive ? `<button type="button" class="btn btn-danger-soft" data-cancel-task="${escapeHtml(t.id)}">终止任务</button>` : ''}
+      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
+    `,
+  };
+}
+
+function buildSandboxForm(ctx, d) {
+  const allowedMachines = ctx.data.machines.filter((m) => m.auth_status !== 'forbidden');
+  const weights = ctx.data.weights || [];
+  const images = ctx.data.baseImages || [];
+  const xes = (ctx.data.componentVersions || []).filter((v) => v.component === 'xengine');
+  const defWeight = weights[0];
+  const f = d.form || {
+    name: defWeight ? `${defWeight.name.slice(0, 24)}-sandbox` : 'xengine-sandbox',
+    machine_id: defWeight?.machine_id || allowedMachines[0]?.id || '',
+    gpu_indices: '1',
+    weight_id: defWeight?.id || '',
+    base_image_id: (images.find((i) => i.is_default) || images[0])?.id || '',
+    xengine_version_id: (xes.find((v) => v.is_default) || xes[0])?.id || '',
+    served_model_name: '',
+    max_model_len: '32768',
+    max_seqs: '16',
+    kv_cache_dtype: 'auto',
+    enable_prefix_caching: true,
+    auto_stop_hours: '4',
+    extra_args: '',
+  };
+  d.form = f;
+  const selMachine = allowedMachines.find((m) => m.id === f.machine_id);
+  const gpus = selMachine?.last_probe?.gpus || [];
+  const machineWeights = weights.filter((w) => w.machine_id === f.machine_id);
+
+  return {
+    size: 'md',
+    titleHtml: `<span>启动受管 XEngine 沙箱</span> ${neutralTag('127.0.0.1 隔离端口')}`,
+    tabs: [],
+    bodyHtml: `
+      <div class="field-group">
+        <label class="field-label">沙箱名称 *</label>
+        <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" />
+      </div>
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">目标算力机 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="machine_id">
+            ${allowedMachines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>${escapeHtml(m.name)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">空闲 GPU 卡号 *</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.gpu_indices)}" data-form-field="gpu_indices" />
+          ${gpus.length ? `<span class="field-help font-mono">空闲：${gpus.filter((g) => g.memUsedMiB < 1024).map((g) => `GPU ${g.index}`).join(', ') || '无'}</span>` : ''}
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">模型权重 *</label>
+        <select class="select-ctrl" style="height:40px;" data-form-field="weight_id">
+          ${(machineWeights.length ? machineWeights : weights).map((w) => `<option value="${escapeHtml(w.id)}" ${f.weight_id === w.id ? 'selected' : ''}>${escapeHtml(w.name)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">基础运行镜像 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="base_image_id">
+            ${images.map((i) => `<option value="${escapeHtml(i.id)}" ${f.base_image_id === i.id ? 'selected' : ''}>${escapeHtml(i.name)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">挂载覆盖 XEngine 版本</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="xengine_version_id">
+            <option value="">使用基础镜像内置 Worker</option>
+            ${xes.map((v) => `<option value="${escapeHtml(v.id)}" ${f.xengine_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="kv-grid cols-3">
+        <div class="field-group">
+          <label class="field-label">max_model_len</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.max_model_len)}" data-form-field="max_model_len" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">max_seqs</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.max_seqs)}" data-form-field="max_seqs" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">超时自动回收(h)</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.auto_stop_hours)}" data-form-field="auto_stop_hours" />
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">额外 xe-server serve 参数（可选）</label>
+        <input class="input-field font-mono" value="${escapeHtml(f.extra_args)}" data-form-field="extra_args" placeholder="--num-kv-pages 8192" />
+      </div>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" ${ctx.ui.busyKey === 'sandbox-start' ? 'disabled' : ''} data-submit-sandbox="1">${icon('play', 14)} ${ctx.ui.busyKey === 'sandbox-start' ? '启动等待就绪中…' : '确认启动受管沙箱'}</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildSandboxLogs(ctx, d) {
+  const s = (ctx.data.sandboxes || []).find((x) => x.id === d.id);
+  return {
+    size: 'xl',
+    titleHtml: `<span>受管沙箱日志 · ${escapeHtml(s?.container_name || d.id)}</span>`,
+    tabs: [],
+    bodyHtml: `
+      ${s ? kvGrid([
+        { key: '容器名', val: s.container_name, mono: true },
+        { key: '目标机 / GPU', val: `${s.machine_name || s.machine_id} · GPU ${s.gpu_indices}`, mono: true },
+        { key: '内部端点', val: `${s.endpoint_url} (${s.served_model_name})`, mono: true },
+      ], 3) : ''}
+      ${codeBlock({ title: 'docker logs --tail 160', lang: 'log', content: d.logs || '加载中…' })}
+    `,
+    footerHtml: `
+      <button type="button" class="btn" data-open-sandbox-logs="${escapeHtml(d.id)}">${icon('refresh', 14)} 刷新日志</button>
+      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
+    `,
+  };
+}
+
+function buildReleaseForm(ctx, d) {
+  const eligible = (ctx.data.receipts || []).filter((r) => r.signoff?.status === 'approved' && r.gatesPassed === true);
+  const machines = ctx.data.machines.filter((m) => m.auth_status !== 'forbidden');
+  const images = ctx.data.baseImages || [];
+  const f = d.form || {
+    receipt_id: eligible[0]?.id || '',
+    machine_id: machines[0]?.id || '',
+    tag: 'v1.7.5',
+    name: eligible[0] ? `${eligible[0].model} 正式交付` : '',
+    registry: 'crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine',
+    base_image_uri: (images.find((i) => i.is_default) || images[0])?.image_uri || '',
+    published_by: '杨家玮',
+  };
+  d.form = f;
+
+  return {
+    size: 'md',
+    titleHtml: `<span>创建成品镜像交付（先执行 Dry-Run 隐私扫描）</span>`,
+    tabs: [],
+    bodyHtml: `
+      ${alertBanner({
+        tone: 'info',
+        title: 'Fail-Closed 发布门禁',
+        fact: '首次提交仅运行 publish_release_image.py Dry-Run（执行隐私泄露扫描、版本一致性与 SAIL 许可边界检查），校验通过后再由你点击确认推送镜像。',
+      })}
+      <div class="field-group">
+        <label class="field-label">1. 选择已人工签核通过的验证报告 *</label>
+        <select class="select-ctrl" style="height:40px;" data-form-field="receipt_id">
+          ${eligible.map((r) => `<option value="${escapeHtml(r.id)}" ${f.receipt_id === r.id ? 'selected' : ''}>${escapeHtml(r.id)} · ${escapeHtml(r.model)} · ${escapeHtml(r.hardware)}</option>`).join('')}
+        </select>
+      </div>
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">2. 语义化版本 Tag *</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.tag)}" data-form-field="tag" placeholder="例如：v1.7.5" />
+          <span class="field-help">须满足 semver 格式，如 v1.7.5 或 v1.7.5-rc1</span>
+        </div>
+        <div class="field-group">
+          <label class="field-label">3. 构建算力机 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="machine_id">
+            ${machines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>${escapeHtml(m.name)} (${escapeHtml(m.backend)})</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">目标 OCI 仓库前缀 *</label>
+        <input class="input-field font-mono" value="${escapeHtml(f.registry)}" data-form-field="registry" />
+      </div>
+      <div class="field-group">
+        <label class="field-label">基础镜像坐标 (--base-image)</label>
+        <input class="input-field font-mono" value="${escapeHtml(f.base_image_uri)}" data-form-field="base_image_uri" />
+      </div>
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">交付名称</label>
+          <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">发布负责人</label>
+          <input class="input-field" value="${escapeHtml(f.published_by)}" data-form-field="published_by" />
+        </div>
+      </div>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-submit-release="1">${icon('check', 14)} 运行隐私扫描与 Dry-Run</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildReleaseDetail(ctx, d) {
+  const rel = (ctx.data.releases || []).find((x) => x.id === d.id);
+  if (!rel) return { titleHtml: '交付详情', size: 'xl', tabs: [], bodyHtml: '', footerHtml: '' };
+  const pullCmd = rel.image_ref ? `docker pull ${rel.image_ref}${rel.image_digest ? `@${rel.image_digest}` : ''}` : '';
+
+  return {
+    size: 'xl',
+    titleHtml: `<span>镜像交付 · ${escapeHtml(rel.tag)}</span> ${neutralTag(rel.backend)}`,
+    tabs: [],
+    bodyHtml: `
+      ${rel.error_message ? alertBanner({ tone: 'error', title: '校验或构建失败', fact: rel.error_message }) : ''}
+      ${kvGrid([
+        { key: '发布 Tag', val: rel.tag, mono: true },
+        { key: '关联签核报告', val: rel.receipt_id, mono: true },
+        { key: '构建机 / 后端', val: `${rel.machine_name || rel.machine_id} · ${rel.backend}`, mono: true },
+        { key: '目标镜像坐标', val: rel.image_ref || '待生成', mono: true, copy: pullCmd },
+        { key: '真实 Digest', val: rel.image_digest || '未推送（仅 Dry-Run）', mono: true },
+        { key: '隐私与许可校验', val: rel.privacy_report || '等待校验' },
+      ], 3)}
+      ${rel.compose_yaml ? codeBlock({ title: '可交付 docker-compose.yaml', lang: 'yaml', content: rel.compose_yaml }) : ''}
+      ${codeBlock({ title: 'publish_release_image.py 执行日志', lang: 'log', content: rel.build_log || '等待输出…' })}
+    `,
+    footerHtml: `
+      ${rel.status === 'dry_run_ok' ? `<button type="button" class="btn btn-primary" data-confirm-publish-release="${escapeHtml(rel.id)}" data-target-name="${escapeHtml(rel.tag)}">确认正式构建并推送镜像</button>` : ''}
+      ${rel.compose_yaml ? `<button type="button" class="btn" data-download-compose="${escapeHtml(rel.id)}">${icon('download', 14)} 下载 docker-compose.yaml</button>` : ''}
       <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
     `,
   };

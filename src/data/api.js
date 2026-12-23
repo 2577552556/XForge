@@ -80,4 +80,16 @@ export const api = {
   createTask: (payload) => request('POST', '/api/tasks', payload),
   cancelTask: (id) => request('POST', `/api/tasks/${encodeURIComponent(id)}/cancel`),
   deleteTask: (id) => request('DELETE', `/api/tasks/${encodeURIComponent(id)}`),
+
+  // Managed Sandboxes
+  createSandbox: (payload) => request('POST', '/api/sandboxes', payload),
+  checkSandboxHealth: (id) => request('POST', `/api/sandboxes/${encodeURIComponent(id)}/health`),
+  getSandboxLogs: (id, tail = 160) => request('GET', `/api/sandboxes/${encodeURIComponent(id)}/logs?tail=${tail}`),
+  stopSandbox: (id) => request('POST', `/api/sandboxes/${encodeURIComponent(id)}/stop`),
+  deleteSandbox: (id) => request('DELETE', `/api/sandboxes/${encodeURIComponent(id)}`),
+
+  // Releases (Fail-Closed Image Publish & Bundle)
+  createRelease: (payload) => request('POST', '/api/releases', payload),
+  publishReleaseNow: (id) => request('POST', `/api/releases/${encodeURIComponent(id)}/publish`),
+  deleteRelease: (id) => request('DELETE', `/api/releases/${encodeURIComponent(id)}`),
 };

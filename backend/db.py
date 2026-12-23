@@ -210,6 +210,12 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS pipeline_tasks (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -292,59 +298,73 @@ def init_db() -> None:
                     ),
                 )
 
-        if conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == 0:
-            for r in real_data.get("receipts", []):
-                gp = None if r.get("gatesPassed") is None else (1 if r["gatesPassed"] else 0)
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO receipts
-                    (id, schema_version, suite_id, receipt_kind, created_at_utc, engine, version,
-                     model, hardware, tp_size, gates_passed, gate_case_count, gate_passed_count,
-                     source_file, is_agent_baseline, signoff_status, payload_json, imported_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, ?)
-                    """,
-                    (
-                        r["id"],
-                        r.get("schema", "evalith.receipt.v1"),
-                        r.get("suiteId"),
-                        r.get("receiptKind", "standard"),
-                        r.get("createdAt", ""),
-                        r.get("engine", ""),
-                        r.get("version", ""),
-                        r.get("model", ""),
-                        r.get("hardware", ""),
-                        r.get("tpSize"),
-                        gp,
-                        r.get("gateCaseCount", 0),
-                        r.get("gatePassedCount", 0),
-                        r.get("sourceFile", ""),
-                        json.dumps(r, ensure_ascii=False),
-                        now,
-                    ),
-                )
+        # Historical workspace receipts & issues are kept in local files / realData.json,
+        # and are only auto-seeded into SQLite when explicitly opted-in via XFORGE_SEED_HISTORY=1
+        # (and never re-seeded after being cleared).
+        seed_history = os.environ.get("XFORGE_SEED_HISTORY", "0") == "1"
+        already_seeded = conn.execute(
+            "SELECT value FROM app_meta WHERE key = 'history_seeded'"
+        ).fetchone()
 
-        if conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0] == 0:
-            for iss in real_data.get("issues", []):
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO issues
-                    (id, title, date, status, stage, server, receipt_id, tags_json, summary, source_file, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        iss["id"],
-                        iss["title"],
-                        iss.get("date", ""),
-                        iss.get("status", "open"),
-                        iss.get("stage", ""),
-                        iss.get("server", ""),
-                        json.dumps(iss.get("tags", []), ensure_ascii=False),
-                        iss.get("summary", ""),
-                        iss.get("sourceFile", ""),
-                        now,
-                        now,
-                    ),
-                )
+        if seed_history and not already_seeded:
+            if conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0] == 0:
+                for r in real_data.get("receipts", []):
+                    gp = None if r.get("gatesPassed") is None else (1 if r["gatesPassed"] else 0)
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO receipts
+                        (id, schema_version, suite_id, receipt_kind, created_at_utc, engine, version,
+                         model, hardware, tp_size, gates_passed, gate_case_count, gate_passed_count,
+                         source_file, is_agent_baseline, signoff_status, payload_json, imported_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, ?)
+                        """,
+                        (
+                            r["id"],
+                            r.get("schema", "evalith.receipt.v1"),
+                            r.get("suiteId"),
+                            r.get("receiptKind", "standard"),
+                            r.get("createdAt", ""),
+                            r.get("engine", ""),
+                            r.get("version", ""),
+                            r.get("model", ""),
+                            r.get("hardware", ""),
+                            r.get("tpSize"),
+                            gp,
+                            r.get("gateCaseCount", 0),
+                            r.get("gatePassedCount", 0),
+                            r.get("sourceFile", ""),
+                            json.dumps(r, ensure_ascii=False),
+                            now,
+                        ),
+                    )
+
+            if conn.execute("SELECT COUNT(*) FROM issues").fetchone()[0] == 0:
+                for iss in real_data.get("issues", []):
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO issues
+                        (id, title, date, status, stage, server, receipt_id, tags_json, summary, source_file, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            iss["id"],
+                            iss["title"],
+                            iss.get("date", ""),
+                            iss.get("status", "open"),
+                            iss.get("stage", ""),
+                            iss.get("server", ""),
+                            json.dumps(iss.get("tags", []), ensure_ascii=False),
+                            iss.get("summary", ""),
+                            iss.get("sourceFile", ""),
+                            now,
+                            now,
+                        ),
+                    )
+
+            conn.execute(
+                "INSERT OR REPLACE INTO app_meta (key, value, updated_at) VALUES ('history_seeded', '1', ?)",
+                (now,),
+            )
 
         # Seed real upstream repo defaults for XEngine / Evolith / Evalith (from PROJECTS.md)
         if conn.execute("SELECT COUNT(*) FROM component_versions").fetchone()[0] == 0:

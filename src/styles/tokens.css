@@ -1,0 +1,286 @@
+/* ==========================================================================
+ * XForge Design Tokens — Aligned 1:1 with docs/design.md (v4.0)
+ * Multi-Theme Semantic Tokens: Light (default), Dark, and Brand Accent
+ * ========================================================================== */
+
+:root,
+:root[data-theme='light'] {
+  /* ── Brand / Primary (v4.0: #2744A5 / Hover #1F3A89 / Active #182F70) ── */
+  --c-primary: #2744a5;
+  --c-primary-ink: #2744a5;
+  --c-primary-hover: #1f3a89;
+  --c-primary-active: #182f70;
+  --color-primary-rgb: 39, 68, 165;
+  --c-primary-light: rgba(var(--color-primary-rgb), 0.10);
+  --c-primary-20: rgba(var(--color-primary-rgb), 0.20);
+
+  /* Semantic aliases */
+  --color-primary: var(--c-primary);
+  --color-primary-hover: var(--c-primary-hover);
+  --color-primary-active: var(--c-primary-active);
+  --color-primary-10: var(--c-primary-light);
+  --color-primary-20: var(--c-primary-20);
+
+  /* ── Background / Surface (3-tier canvas + L1..L4 cards) ── */
+  --c-bg: #ffffff;
+  --c-surface: #ffffff;
+  --c-surface-2: #f4f4f5;
+  --c-surface-tray: #f8f9fb;
+  --c-row-selected-bg: #eef1fa;
+  --c-border: #e4e4e7;
+  --c-border-light: #f0f1f4;
+  --c-tabs-bg: #f5f6f7;
+  --c-switch-off-hover: #d9d9dc;
+  --c-overlay-scrim: rgba(15, 17, 23, 0.50);
+
+  --color-surface-frame: #f4f4f5;
+  --color-surface-panel: var(--c-surface);
+  --color-surface-tray: var(--c-surface-tray);
+  --color-surface-muted: var(--c-surface-2);
+  --color-tabs-bg: var(--c-tabs-bg);
+  --color-border: var(--c-border);
+
+  /* ── Text (WCAG AA >= 4.5:1) ── */
+  --c-ink: #22222a;
+  --c-ink-hover: #131318;
+  --c-ink-2: #71717a;
+  --c-ink-muted-text: #5e5e68;
+  --c-ink-3: #5b6678;
+  --c-ink-4: #a1a1aa;
+  --c-placeholder: #9ca3af;
+  --c-on-brand: #ffffff;
+
+  --color-text-primary: var(--c-ink);
+  --color-text-secondary: var(--c-ink-2);
+  --color-text-subtle: var(--c-ink-3);
+  --color-placeholder: var(--c-placeholder);
+  --color-on-brand: var(--c-on-brand);
+
+  /* ── Status (10% bg / 20% border / WCAG AA ink) ── */
+  --c-success: #21c45d;
+  --c-success-ink: #146c34;
+  --c-success-bg: rgba(33, 196, 93, 0.10);
+  --c-success-hover: rgba(33, 196, 93, 0.15);
+  --c-success-border: rgba(33, 196, 93, 0.22);
+
+  --c-warning: #ffa71a;
+  --c-warning-ink: #92400e;
+  --c-warning-bg: rgba(255, 167, 26, 0.10);
+  --c-warning-border: rgba(255, 167, 26, 0.25);
+
+  --c-error: #ef4343;
+  --c-error-solid: #dc2626;
+  --c-error-solid-hover: #b91c1c;
+  --c-error-solid-active: #991b1b;
+  --c-error-ink: #b91c1c;
+  --c-error-bg: rgba(239, 67, 67, 0.10);
+  --c-error-border: rgba(239, 67, 67, 0.22);
+
+  --c-auxiliary: #7c3bed;
+  --c-auxiliary-ink: #6d28d9;
+  --c-auxiliary-bg: rgba(124, 59, 237, 0.10);
+  --c-auxiliary-border: rgba(124, 59, 237, 0.22);
+
+  --c-info: #0284c7;
+  --c-info-ink: #0369a1;
+  --c-info-bg: rgba(2, 132, 199, 0.10);
+  --c-info-border: rgba(2, 132, 199, 0.22);
+
+  /* ── Org / Hardware Avatars (AA >= 4.5:1 with white text) ── */
+  --org-avatar-1: #1d4ed8;
+  --org-avatar-2: #0e7490;
+  --org-avatar-3: #b45309;
+  --org-avatar-4: #15803d;
+  --org-avatar-5: #6d28d9;
+
+  /* ── Sidebar ── */
+  --c-sidebar-bg: #ffffff;
+  --c-sidebar-text: var(--c-ink-2);
+  --c-sidebar-text-hover: var(--c-ink);
+  --c-sidebar-hover: rgba(14, 21, 32, 0.04);
+  --c-sidebar-active-bg: var(--c-primary-light);
+  --c-sidebar-active-text: var(--c-primary-ink);
+  --c-sidebar-group: var(--c-ink-3);
+  --c-sidebar-divider: var(--c-border-light);
+
+  /* ── Data Visualization Chart Palette (§1.3 Chart 1-7) ── */
+  --chart-1: #2744a5;
+  --chart-2: #21c45d;
+  --chart-3: #d97706;
+  --chart-4: #0891b2;
+  --chart-5: #7c3bed;
+  --chart-6: #ef4343;
+  --chart-7: #64748b;
+
+  /* ── Typography (§2) ── */
+  --font-body: 'Inter', -apple-system, BlinkMacSystemFont, 'HarmonyOS Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-size-body: 14px;
+  --line-height-body: 20px;
+
+  /* ── Radius (§3.2) ── */
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+  --r-panel: 12px;
+  --r-xl: 16px;
+  --r-pill: 9999px;
+
+  /* ── Spacing (8-step scale: 4..48px) ── */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+  --sp-8: 32px;
+  --sp-10: 40px;
+  --sp-12: 48px;
+
+  /* ── Shadows ── */
+  --shadow-card: 0 1px 4px rgba(10, 21, 60, 0.07);
+  --shadow-drop: 0 4px 16px rgba(10, 21, 60, 0.10);
+  --shadow-modal: 0 8px 32px rgba(10, 21, 60, 0.18);
+
+  /* ── Motion (§2.2) ── */
+  --duration-micro: 120ms;
+  --duration-switch: 150ms;
+  --duration-default: 200ms;
+  --duration-complex: 260ms;
+  --ease-default: ease;
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-switch: cubic-bezier(0.4, 0, 0.21, 1);
+
+  /* ── Layout Dimensions ── */
+  --sidebar-width: 256px;
+  --sidebar-width-collapsed: 48px;
+  --topbar-height: 56px;
+  --page-padding-x: 24px;
+  --page-padding-y: 20px;
+
+  /* ── Code Surface ── */
+  --c-code-bg: #f6f7fa;
+  --c-code-header: #eef0f5;
+  --c-diff-add-bg: rgba(33, 196, 93, 0.10);
+  --c-diff-del-bg: rgba(239, 67, 67, 0.10);
+}
+
+/* ── Dark Theme (§1.2 / §1.3 Dark Baseline, WCAG AA >= 4.5:1) ── */
+:root[data-theme='dark'] {
+  --c-primary: #3b5bdb;
+  --c-primary-ink: #93b4ff;
+  --c-primary-hover: #4464e8;
+  --c-primary-active: #364fc7;
+  --color-primary-rgb: 59, 91, 219;
+  --c-primary-light: rgba(var(--color-primary-rgb), 0.22);
+  --c-primary-20: rgba(var(--color-primary-rgb), 0.34);
+
+  --c-bg: #0f1117;
+  --c-surface: #171923;
+  --c-surface-2: #1f2230;
+  --c-surface-tray: #12141c;
+  --c-row-selected-bg: #1e2640;
+  --c-border: #27272f;
+  --c-border-light: #1f2230;
+  --c-tabs-bg: #12141c;
+  --c-switch-off-hover: #353849;
+  --c-overlay-scrim: rgba(0, 0, 0, 0.62);
+
+  --color-surface-frame: #0f1117;
+
+  --c-ink: #f4f4f5;
+  --c-ink-hover: #ffffff;
+  --c-ink-2: #a1a1aa;
+  --c-ink-muted-text: #b4b4be;
+  --c-ink-3: #a1a1aa;
+  --c-ink-4: #71717a;
+  --c-placeholder: #8b8d98;
+  --c-on-brand: #ffffff;
+
+  --c-success: #34d399;
+  --c-success-ink: #6ee7b7;
+  --c-success-bg: rgba(52, 211, 153, 0.16);
+  --c-success-hover: rgba(52, 211, 153, 0.22);
+  --c-success-border: rgba(52, 211, 153, 0.34);
+
+  --c-warning: #fbbf24;
+  --c-warning-ink: #fde68a;
+  --c-warning-bg: rgba(251, 191, 36, 0.16);
+  --c-warning-border: rgba(251, 191, 36, 0.34);
+
+  --c-error: #f87171;
+  --c-error-solid: #dc2626;
+  --c-error-solid-hover: #c81e1e;
+  --c-error-solid-active: #b91c1c;
+  --c-error-ink: #fca5a5;
+  --c-error-bg: rgba(248, 113, 113, 0.16);
+  --c-error-border: rgba(248, 113, 113, 0.34);
+
+  --c-auxiliary: #a78bfa;
+  --c-auxiliary-ink: #c4b5fd;
+  --c-auxiliary-bg: rgba(167, 139, 250, 0.16);
+  --c-auxiliary-border: rgba(167, 139, 250, 0.34);
+
+  --c-info: #38bdf8;
+  --c-info-ink: #7dd3fc;
+  --c-info-bg: rgba(56, 189, 248, 0.16);
+  --c-info-border: rgba(56, 189, 248, 0.34);
+
+  --c-sidebar-bg: #12141c;
+  --c-sidebar-hover: rgba(255, 255, 255, 0.06);
+  --c-sidebar-divider: var(--c-border);
+
+  --chart-1: #5b7cfa;
+  --chart-2: #34d399;
+  --chart-3: #fbbf24;
+  --chart-4: #22d3ee;
+  --chart-5: #a78bfa;
+  --chart-6: #f87171;
+  --chart-7: #94a3b8;
+
+  --shadow-card: 0 1px 4px rgba(0, 0, 0, 0.35);
+  --shadow-drop: 0 6px 20px rgba(0, 0, 0, 0.45);
+  --shadow-modal: 0 10px 36px rgba(0, 0, 0, 0.55);
+
+  --c-code-bg: #0c0e14;
+  --c-code-header: #161925;
+  --c-diff-add-bg: rgba(52, 211, 153, 0.14);
+  --c-diff-del-bg: rgba(248, 113, 113, 0.14);
+}
+
+/* ── Optional OEM / Brand Accent Overrides (§1.1) ── */
+:root[data-brand='teal'][data-theme='light'] {
+  --c-primary: #0f766e;
+  --c-primary-ink: #0f766e;
+  --c-primary-hover: #115e59;
+  --c-primary-active: #134e4a;
+  --color-primary-rgb: 15, 118, 110;
+  --chart-1: #0f766e;
+}
+
+:root[data-brand='teal'][data-theme='dark'] {
+  --c-primary: #0d9488;
+  --c-primary-ink: #5eead4;
+  --c-primary-hover: #14b8a6;
+  --c-primary-active: #0f766e;
+  --color-primary-rgb: 13, 148, 136;
+  --chart-1: #2dd4bf;
+}
+
+:root[data-brand='indigo'][data-theme='light'] {
+  --c-primary: #4338ca;
+  --c-primary-ink: #4338ca;
+  --c-primary-hover: #3730a3;
+  --c-primary-active: #312e81;
+  --color-primary-rgb: 67, 56, 202;
+  --chart-1: #4338ca;
+}
+
+:root[data-brand='indigo'][data-theme='dark'] {
+  --c-primary: #4f46e5;
+  --c-primary-ink: #a5b4fc;
+  --c-primary-hover: #6366f1;
+  --c-primary-active: #4338ca;
+  --color-primary-rgb: 79, 70, 229;
+  --chart-1: #818cf8;
+}

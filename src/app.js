@@ -265,19 +265,23 @@ document.addEventListener('click', async (e) => {
     if (el.dataset.submitMachine) {
       const f = ctx.ui.drawer?.form;
       if (!f?.name?.trim()) { showToast('请填写算力机器名称', 'warning'); return; }
+      const isNew = el.dataset.submitMachine === 'new';
       const payload = {
         name: f.name.trim(),
         connection_mode: f.connection_mode,
         ssh_host: (f.ssh_host || '').trim(),
         ssh_port: Number(f.ssh_port) || 22,
         ssh_user: (f.ssh_user || '').trim(),
-        ssh_key_path: (f.ssh_key_path || '').trim(),
+        ssh_auth_type: f.ssh_auth_type || 'key_path',
         backend: f.backend,
         hardware_summary: (f.hardware_summary || '').trim(),
         auth_status: f.auth_status,
         notes: (f.notes || '').trim(),
       };
-      if (el.dataset.submitMachine === 'new') await api.createMachine(payload);
+      if (f.ssh_auth_type === 'key_path') payload.ssh_key_path = (f.ssh_key_path || '').trim();
+      if (f.ssh_auth_type === 'key_paste' && (f.ssh_key_content || '').trim()) payload.ssh_key_content = f.ssh_key_content;
+      if (f.ssh_auth_type === 'password' && (f.ssh_password || '').trim()) payload.ssh_password = f.ssh_password;
+      if (isNew) await api.createMachine(payload);
       else await api.updateMachine(el.dataset.submitMachine, payload);
       ctx.ui.drawer = null;
       await reloadBootstrap(true);
@@ -652,7 +656,7 @@ document.addEventListener('change', async (e) => {
     }
     if (t.dataset.formField && ctx.ui.drawer?.form) {
       ctx.ui.drawer.form[t.dataset.formField] = t.value;
-      if (t.dataset.formField === 'connection_mode') renderOverlays(ctx);
+      if (t.dataset.formField === 'connection_mode' || t.dataset.formField === 'ssh_auth_type') renderOverlays(ctx);
       return;
     }
     if (t.dataset.formCheck && ctx.ui.drawer?.form) {

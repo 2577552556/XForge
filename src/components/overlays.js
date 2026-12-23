@@ -103,13 +103,21 @@ export function renderOverlays(ctx) {
 
 function buildMachineForm(ctx, d) {
   const existing = d.id && d.id !== 'new' ? ctx.data.machines.find((x) => x.id === d.id) : null;
-  const f = d.form || (existing ? { ...existing } : {
+  const f = d.form || (existing ? {
+    ...existing,
+    ssh_auth_type: existing.ssh_auth_type || 'key_path',
+    ssh_key_content: '',
+    ssh_password: '',
+  } : {
     name: '',
     connection_mode: 'ssh',
     ssh_host: '',
     ssh_port: 22,
     ssh_user: 'root',
+    ssh_auth_type: 'key_paste',
     ssh_key_path: '',
+    ssh_key_content: '',
+    ssh_password: '',
     backend: 'sm120',
     hardware_summary: '',
     auth_status: 'available',
@@ -139,8 +147,9 @@ function buildMachineForm(ctx, d) {
       ${f.connection_mode === 'ssh' ? `
         <div class="kv-grid cols-2">
           <div class="field-group">
-            <label class="field-label">SSH 主机 / IP / 别名 *</label>
-            <input class="input-field font-mono" value="${escapeHtml(f.ssh_host)}" data-form-field="ssh_host" placeholder="例如：192.168.1.200 或 10.8.141.36" />
+            <label class="field-label">SSH 主机 IP / 域名 *</label>
+            <input class="input-field font-mono" value="${escapeHtml(f.ssh_host)}" data-form-field="ssh_host" placeholder="例如：117.160.123.99" />
+            <span class="field-help">须填后端宿主机可解析的真实 IP/域名，勿只填本机 SSH 别名</span>
           </div>
           <div class="field-group">
             <label class="field-label">SSH 端口 / 用户</label>
@@ -151,9 +160,29 @@ function buildMachineForm(ctx, d) {
           </div>
         </div>
         <div class="field-group">
-          <label class="field-label">SSH 私钥路径（可选，留空走默认 SSH 配置）</label>
-          <input class="input-field font-mono" value="${escapeHtml(f.ssh_key_path)}" data-form-field="ssh_key_path" placeholder="/root/.ssh/id_ed25519" />
+          <label class="field-label">SSH 认证方式</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="ssh_auth_type">
+            <option value="key_paste" ${f.ssh_auth_type === 'key_paste' ? 'selected' : ''}>粘贴私钥内容（后端 0600 托管，不回显明文）</option>
+            <option value="key_path" ${f.ssh_auth_type === 'key_path' ? 'selected' : ''}>指定后端服务器已有私钥文件路径</option>
+            <option value="password" ${f.ssh_auth_type === 'password' ? 'selected' : ''}>SSH 密码认证（sshpass）</option>
+          </select>
         </div>
+        ${f.ssh_auth_type === 'key_paste' ? `
+          <div class="field-group">
+            <label class="field-label">SSH 私钥内容 ${existing?.has_managed_key ? '（已托管私钥，留空保持不变）' : ''}</label>
+            <textarea class="textarea-field font-mono" style="min-height:96px;" data-form-field="ssh_key_content" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;...">${escapeHtml(f.ssh_key_content)}</textarea>
+          </div>
+        ` : f.ssh_auth_type === 'password' ? `
+          <div class="field-group">
+            <label class="field-label">SSH 密码 ${existing?.has_ssh_password ? '（已保存密码，留空保持不变）' : ''}</label>
+            <input type="password" class="input-field font-mono" value="${escapeHtml(f.ssh_password)}" data-form-field="ssh_password" placeholder="${existing?.has_ssh_password ? '留空表示不修改密码' : '输入 SSH 登录密码'}" />
+          </div>
+        ` : `
+          <div class="field-group">
+            <label class="field-label">后端服务器私钥路径（可选，留空走默认 SSH 密钥）</label>
+            <input class="input-field font-mono" value="${escapeHtml(f.ssh_key_path)}" data-form-field="ssh_key_path" placeholder="/root/.ssh/5090.txt" />
+          </div>
+        `}
       ` : `<div class="card-l3 text-xs text-muted">选择「本机直连」后，硬件探测与模型权重解析将直接在 XForge 后端所在宿主机上执行只读命令。</div>`}
 
       <div class="kv-grid cols-2">

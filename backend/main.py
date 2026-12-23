@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .ai_tester import test_ai_model, test_ai_provider
-from .db import REPO_ROOT, get_conn, init_db, load_static_real_data, mask_secret, utc_now
+from .db import REPO_ROOT, get_conn, get_db_path, init_db, load_static_real_data, mask_secret, utc_now
 from .prober import inspect_weight, probe_machine, scan_weights_on_machine
 
 app = FastAPI(title="XForge API", version="0.2.0")
@@ -38,8 +38,22 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:8]}"
 
 
+def _save_managed_ssh_key(machine_id: str, key_content: str) -> str:
+    keys_dir = get_db_path().parent / "keys"
+    keys_dir.mkdir(parents=True, exist_ok=True)
+    keys_dir.chmod(0o700)
+    key_file = keys_dir / f"{machine_id}.key"
+    normalized = key_content.strip().replace("\r\n", "\n") + "\n"
+    key_file.write_text(normalized, encoding="utf-8")
+    key_file.chmod(0o600)
+    return str(key_file)
+
+
 def _row_to_machine(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
+    raw_pwd = d.pop("ssh_password", "")
+    d["has_ssh_password"] = bool(raw_pwd)
+    d["has_managed_key"] = bool(d.get("ssh_key_path", "").endswith(".key") and "/keys/" in d.get("ssh_key_path", ""))
     d["last_probe_ok"] = None if d["last_probe_ok"] is None else bool(d["last_probe_ok"])
     d["last_probe"] = json.loads(d["last_probe_json"]) if d.get("last_probe_json") else None
     d.pop("last_probe_json", None)
@@ -103,7 +117,10 @@ class MachineCreate(BaseModel):
     ssh_host: str = ""
     ssh_port: int = Field(22, ge=1, le=65535)
     ssh_user: str = "root"
+    ssh_auth_type: str = Field("key_path", pattern="^(key_path|key_paste|password)$")
     ssh_key_path: str = ""
+    ssh_key_content: str = ""
+    ssh_password: str = ""
     backend: str = Field("sm120", pattern="^(sm120|sail|ascend|dcu)$")
     hardware_summary: str = ""
     auth_status: str = Field("available", pattern="^(available|readonly|forbidden)$")
@@ -116,7 +133,10 @@ class MachineUpdate(BaseModel):
     ssh_host: str | None = None
     ssh_port: int | None = Field(None, ge=1, le=65535)
     ssh_user: str | None = None
+    ssh_auth_type: str | None = Field(None, pattern="^(key_path|key_paste|password)$")
     ssh_key_path: str | None = None
+    ssh_key_content: str | None = None
+    ssh_password: str | None = None
     backend: str | None = Field(None, pattern="^(sm120|sail|ascend|dcu)$")
     hardware_summary: str | None = None
     auth_status: str | None = Field(None, pattern="^(available|readonly|forbidden)$")
@@ -306,18 +326,21 @@ def list_machines() -> list[dict[str, Any]]:
 def create_machine(body: MachineCreate) -> dict[str, Any]:
     now = utc_now()
     mid = _new_id("node")
+    key_path = body.ssh_key_path.strip()
+    if body.ssh_auth_type == "key_paste" and body.ssh_key_content.strip():
+        key_path = _save_managed_ssh_key(mid, body.ssh_key_content)
     conn = get_conn()
     try:
         conn.execute(
             """
             INSERT INTO machines
-            (id, name, connection_mode, ssh_host, ssh_port, ssh_user, ssh_key_path,
+            (id, name, connection_mode, ssh_host, ssh_port, ssh_user, ssh_auth_type, ssh_key_path, ssh_password,
              backend, hardware_summary, auth_status, notes, source_file, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'xforge_db', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'xforge_db', ?, ?)
             """,
             (
                 mid, body.name.strip(), body.connection_mode, body.ssh_host.strip(), body.ssh_port,
-                body.ssh_user.strip(), body.ssh_key_path.strip(), body.backend,
+                body.ssh_user.strip(), body.ssh_auth_type, key_path, body.ssh_password, body.backend,
                 body.hardware_summary.strip(), body.auth_status, body.notes.strip(), now, now,
             ),
         )
@@ -338,6 +361,9 @@ def update_machine(machine_id: str, body: MachineUpdate) -> dict[str, Any]:
         if not existing:
             raise HTTPException(status_code=404, detail="未找到目标算力机器")
         updates = body.model_dump(exclude_none=True)
+        key_content = updates.pop("ssh_key_content", None)
+        if key_content and key_content.strip():
+            updates["ssh_key_path"] = _save_managed_ssh_key(machine_id, key_content)
         if not updates:
             return _row_to_machine(existing)
         updates["updated_at"] = utc_now()

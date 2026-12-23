@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import shlex
 import subprocess
 from typing import Any
@@ -14,28 +15,39 @@ from typing import Any
 
 def _run_remote_or_local(machine: dict[str, Any], remote_cmd: str, timeout_s: int = 20) -> tuple[bool, str, str]:
     mode = machine.get("connection_mode", "ssh")
+    env = os.environ.copy()
     if mode == "local":
         cmd = ["bash", "-lc", remote_cmd]
     else:
         host = (machine.get("ssh_host") or "").strip()
         if not host:
-            return False, "", "SSH 主机地址为空，请先编辑算力机器填写 ssh_host"
+            return False, "", "SSH 主机地址为空，请先编辑算力机器填写可被 XForge 后端解析的真实 IP 或域名"
         port = int(machine.get("ssh_port") or 22)
         user = (machine.get("ssh_user") or "").strip()
+        auth_type = (machine.get("ssh_auth_type") or "key_path").strip()
         key_path = (machine.get("ssh_key_path") or "").strip()
+        password = machine.get("ssh_password") or ""
 
         target = f"{user}@{host}" if user else host
-        cmd = [
+        ssh_cmd = [
             "ssh",
-            "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=6",
             "-o", "StrictHostKeyChecking=accept-new",
         ]
         if port != 22:
-            cmd += ["-p", str(port)]
-        if key_path:
-            cmd += ["-i", key_path]
-        cmd += [target, remote_cmd]
+            ssh_cmd += ["-p", str(port)]
+
+        if auth_type == "password":
+            if not password:
+                return False, "", "认证方式为密码，但尚未配置 SSH 密码，请点击「编辑」填写"
+            env["SSHPASS"] = password
+            ssh_cmd += ["-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "PubkeyAuthentication=no"]
+            cmd = ["sshpass", "-e", *ssh_cmd, target, remote_cmd]
+        else:
+            ssh_cmd += ["-o", "BatchMode=yes"]
+            if key_path:
+                ssh_cmd += ["-o", "IdentitiesOnly=yes", "-i", key_path]
+            cmd = [*ssh_cmd, target, remote_cmd]
 
     try:
         proc = subprocess.run(
@@ -43,6 +55,7 @@ def _run_remote_or_local(machine: dict[str, Any], remote_cmd: str, timeout_s: in
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            env=env,
         )
         if proc.returncode == 0:
             return True, proc.stdout.strip(), proc.stderr.strip()

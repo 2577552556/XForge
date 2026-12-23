@@ -65,7 +65,9 @@ def init_db() -> None:
                 ssh_host TEXT NOT NULL DEFAULT '',
                 ssh_port INTEGER NOT NULL DEFAULT 22,
                 ssh_user TEXT NOT NULL DEFAULT 'root',
+                ssh_auth_type TEXT NOT NULL DEFAULT 'key_path',
                 ssh_key_path TEXT NOT NULL DEFAULT '',
+                ssh_password TEXT NOT NULL DEFAULT '',
                 backend TEXT NOT NULL DEFAULT 'sm120',
                 hardware_summary TEXT NOT NULL DEFAULT '',
                 auth_status TEXT NOT NULL DEFAULT 'available',
@@ -182,6 +184,13 @@ def init_db() -> None:
             );
             """
         )
+
+        # Lightweight schema migration for existing SQLite databases
+        m_cols = {r[1] for r in conn.execute("PRAGMA table_info(machines)").fetchall()}
+        if "ssh_auth_type" not in m_cols:
+            conn.execute("ALTER TABLE machines ADD COLUMN ssh_auth_type TEXT NOT NULL DEFAULT 'key_path'")
+        if "ssh_password" not in m_cols:
+            conn.execute("ALTER TABLE machines ADD COLUMN ssh_password TEXT NOT NULL DEFAULT ''")
 
         now = utc_now()
         # Seed fixed Agent role slots (with NULL models until user configures real AI models)

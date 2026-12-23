@@ -47,7 +47,8 @@ XForge/
     │   ├── layout.css                # 256/48px 侧栏、56px 顶栏、@container 流式网格与抽屉骨架
     │   └── components.css            # v4.0 01–23 基础与扩展控件样式契约
     ├── data/
-    │   └── mockData.js               # 贴合 XEngine / Evolith / Evalith 真实结构的演示数据与状态库
+    │   ├── realData.json             # 由 scripts/build_real_data.py 提取的真实仓库资产（零拟造数据）
+    │   └── store.js                  # 真实数据加载与本地人工签核/基线标记存储
     ├── components/
     │   ├── icons.js                  # Lucide 风格线性图标集（13–16px 统一描边）
     │   ├── primitives.js             # StatusTag / Alert / KVGrid / Progress / Charts / CodeBlock

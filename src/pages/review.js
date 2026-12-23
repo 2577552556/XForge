@@ -1,201 +1,205 @@
-// Page 3: 人工验收台 (Human Verification, Interactive Playground & Zero-Prompt Feedback to Agent)
+// Page 3: 人工验收台 — Real Receipts Sign-off + Real OpenAI-Compatible Endpoint Tester (Zero Fake Replies)
 import { icon } from '../components/icons.js';
 import {
   alertBanner,
-  deltaSpan,
   emptyState,
   escapeHtml,
+  fmtDate,
+  fmtNum,
   gateVerdictTag,
+  humanSignoffTag,
   neutralTag,
   statusTag,
 } from '../components/primitives.js';
 
-const PRESET_PROMPTS = [
-  { id: 'needle', label: '32K 长上下文捞针测试', text: '请从前文 32K 日志片段中准确提取出第 4 节点在 14:22:09 的 KV Cache 驱逐原因与对应 request_id，并以 JSON 输出。' },
-  { id: 'tool', label: '多轮工具调用 JSON 严谨性', text: '调用 get_gpu_telemetry(node="gpu-sm120-5090-01", slots=[0,1]) 与 check_apc_hit_rate，确保返回严格合法 JSON，无多余前后缀。' },
-  { id: 'concurrency', label: '并发 32 路一致性抽查', text: '给出快速排序的 Rust 无 unsafe 实现，并解释在多线程批处理下的内存对齐注意事项（对比单路输出是否逐字一致）。' },
-];
-
 export function renderReview(ctx) {
-  const candidates = ctx.state.pipelines.filter((p) => p.stage === 'awaiting_review' || p.stage === 'approved_ready');
-  const awaiting = ctx.state.pipelines.filter((p) => p.stage === 'awaiting_review');
+  const receipts = ctx.real.receipts;
+  const signoffs = ctx.user.signoffs;
+  const q = (ctx.ui.reviewQuery || '').toLowerCase();
 
-  if (!ctx.ui.reviewSelectedId || !candidates.some((p) => p.id === ctx.ui.reviewSelectedId)) {
-    ctx.ui.reviewSelectedId = (awaiting[0] || candidates[0])?.id || null;
+  const list = receipts.filter((r) => {
+    if (!q) return true;
+    return `${r.id} ${r.model} ${r.version} ${r.hardware} ${r.engine}`.toLowerCase().includes(q);
+  });
+
+  if (!ctx.ui.reviewSelectedId || !receipts.some((r) => r.id === ctx.ui.reviewSelectedId)) {
+    ctx.ui.reviewSelectedId = receipts[0]?.id || null;
   }
-  const active = candidates.find((p) => p.id === ctx.ui.reviewSelectedId);
-  const messages = (active && ctx.ui.chatHistory[active.id]) || [
-    {
-      role: 'assistant',
-      text: active
-        ? `沙箱实例已就绪（${active.sandboxEndpoint}），已加载 ${active.engineVersion}。您可以直接点击上方预设测试场景或输入任意问题验证真实效果；满意即可签核归档，发现问题直接填写现象提交给 Agent 自动修复。`
-        : '',
-      metrics: active ? { ttft: `${active.metrics.ttftMs}ms`, tpot: `${active.metrics.tpotMs}ms`, tps: `${active.metrics.tps} tok/s`, apc: `${active.metrics.apcHitPct}%` } : null,
-    },
-  ];
+  const active = receipts.find((r) => r.id === ctx.ui.reviewSelectedId);
+  const activeSignoff = active ? signoffs[active.id] : null;
+  const chatHistory = (active && ctx.ui.chatHistory[active.id]) || [];
+
+  const approvedCount = Object.values(signoffs).filter((s) => s.status === 'approved').length;
+  const pendingCount = receipts.length - Object.keys(signoffs).length;
 
   return `
     <div class="page-subnav">
       <div class="flex-row flex-wrap">
-        <span class="text-sm fw-600">人工测试确认与问题反馈</span>
-        ${statusTag(`待签核 ${awaiting.length} 项`, awaiting.length ? 'warning' : 'success')}
+        <span class="text-sm fw-600">人工测试确认与问题建档</span>
+        ${statusTag(`待签核 ${pendingCount}`, 'warning')}
+        ${statusTag(`本地已签核 ${approvedCount}`, 'success')}
       </div>
       <div class="flex-row">
-        ${active && active.stage === 'awaiting_review'
-          ? `<button type="button" class="btn btn-primary" data-approve-pipeline="${active.id}">${icon('checkCircle', 14)} 确认通过并归档为基线</button>`
-          : `<button type="button" class="btn btn-primary" data-nav="releases">${icon('releases', 14)} 前往镜像交付中心</button>`}
+        ${active ? `
+          <button type="button" class="btn btn-primary" data-signoff-approve="${escapeHtml(active.id)}">
+            ${icon('checkCircle', 14)} 签核通过并绑定为下轮基线
+          </button>
+        ` : ''}
       </div>
     </div>
 
     <div class="page-body">
       ${!active ? emptyState({
-        title: '当前暂无待人工确认的引擎版本',
-        description: '所有已验证版本均已完成签核。您可以提交新的验证任务，或前往验证报告库查看历史归档。',
-        actionHtml: `<button type="button" class="btn btn-primary" data-open-new-task="1">新建验证优化任务</button>`,
+        title: '暂无可验收的真实 Receipt',
+        description: '运行 Evalith 验证并导入 realData.json 后，报告将自动出现在此处供人工确认。',
       }) : `
         <div class="grid-split-workbench">
-          <!-- 左侧候选队列 -->
+          <!-- 左侧：真实归档报告队列 -->
           <div class="card-l2">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">已验证候选队列</h2>
-                <p class="card-subtitle">已通过 Evalith 自动门控，等待人工最终确认</p>
+            <div class="card-header" style="flex-direction:column;align-items:stretch;gap:8px;">
+              <div class="flex-between">
+                <h2 class="card-title">真实待验报告 (${list.length})</h2>
+              </div>
+              <div class="search-box" style="width:100%;">
+                ${icon('search', 15)}
+                <input type="search" class="search-input" placeholder="筛选 Run ID / 模型 / 硬件…" value="${escapeHtml(ctx.ui.reviewQuery || '')}" data-review-search="1" />
               </div>
             </div>
-            <div style="padding:10px;display:flex;flex-direction:column;gap:8px;">
-              ${candidates.map((p) => {
-                const isSel = p.id === active.id;
+            <div style="padding:10px;display:flex;flex-direction:column;gap:8px;max-height:720px;overflow-y:auto;">
+              ${list.slice(0, 30).map((r) => {
+                const isSel = r.id === active.id;
                 return `
-                  <button type="button" class="card-l4 ${isSel ? 'selected' : ''}" style="text-align:left;cursor:pointer;padding:12px;" data-select-review="${p.id}">
-                    <div class="flex-between" style="margin-bottom:6px;">
-                      ${p.stage === 'awaiting_review' ? statusTag('待人工确认', 'warning') : statusTag('已签核归档', 'success')}
-                      <span class="font-mono text-xs text-subtle">${escapeHtml(p.hardwareLabel)}</span>
+                  <button type="button" class="card-l4 ${isSel ? 'selected' : ''}" style="text-align:left;cursor:pointer;padding:10px 12px;" data-select-review="${escapeHtml(r.id)}">
+                    <div class="flex-between" style="margin-bottom:4px;">
+                      ${humanSignoffTag(signoffs[r.id])}
+                      ${gateVerdictTag(r.gatesPassed, r.receiptKind)}
                     </div>
-                    <div class="text-sm fw-600" style="margin-bottom:4px;">${escapeHtml(p.name)}</div>
-                    <div class="text-xs text-muted font-mono">TPS ${p.metrics.tps} (${p.metrics.tpsDelta > 0 ? '+' : ''}${p.metrics.tpsDelta}%) · Logprob ${p.metrics.logprobMaxDiff.toFixed(4)}</div>
-                    <div class="text-xs text-subtle" style="margin-top:4px;">报告 ${escapeHtml(p.reportId)} · 基线 ${escapeHtml(p.baselineReportId)}</div>
+                    <div class="font-mono text-xs fw-600 truncate" style="margin-top:4px;">${escapeHtml(r.id)}</div>
+                    <div class="text-xs text-muted truncate" title="${escapeHtml(r.model)}">${escapeHtml(r.model)}</div>
+                    <div class="text-xs text-subtle font-mono truncate">${escapeHtml(r.hardware)} · TPS ${r.primaryMetrics?.outputTps ?? '—'}</div>
                   </button>
                 `;
               }).join('')}
             </div>
           </div>
 
-          <!-- 右侧交互试测与签核工作区 -->
+          <!-- 右侧：真实报告详情 + 真实 HTTP 端点试测 + 签核/建档 -->
           <div class="flex-col" style="gap:16px;min-width:0;">
-            <!-- 指标对比快照 -->
-            <div class="card-l2-padded">
-              <div class="flex-between flex-wrap" style="margin-bottom:12px;">
+            <div class="card-l2-padded flex-col" style="gap:12px;">
+              <div class="flex-between flex-wrap">
                 <div>
                   <div class="flex-row flex-wrap">
-                    <span class="fw-600" style="font-size:15px;">${escapeHtml(active.name)}</span>
-                    ${gateVerdictTag(active.gateStatus)}
-                    ${neutralTag(active.precision)}
+                    <span class="font-mono fw-600" style="font-size:15px;">${escapeHtml(active.id)}</span>
+                    ${gateVerdictTag(active.gatesPassed, active.receiptKind)}
+                    ${humanSignoffTag(activeSignoff)}
                   </div>
                   <div class="text-xs text-subtle font-mono" style="margin-top:4px;">
-                    沙箱端点：${escapeHtml(active.sandboxEndpoint)} · 对比历史基线：${escapeHtml(active.baselineReportId)}
+                    ${escapeHtml(active.engine)} · ${escapeHtml(active.version)} · ${escapeHtml(active.model)} · ${escapeHtml(active.hardware)}
                   </div>
+                  <div class="text-xs text-subtle font-mono">源文件：${escapeHtml(active.sourceFile)} · 生成于 ${fmtDate(active.createdAt)}</div>
                 </div>
-                <div class="flex-row">
-                  <button type="button" class="btn btn-sm" data-open-report="${active.reportId}">${icon('reports', 13)} 查看 Evalith 报告</button>
-                  <button type="button" class="btn btn-sm" data-open-pipeline="${active.id}" data-drawer-init-tab="evolith">${icon('gitCommit', 13)} 看补丁 Diff</button>
-                </div>
+                <button type="button" class="btn btn-sm" data-open-receipt="${escapeHtml(active.id)}">${icon('reports', 13)} 查看完整门控与 JSON</button>
               </div>
+
+              ${active.certificationBlockReasons?.length ? alertBanner({
+                tone: 'error',
+                title: '该报告包含认证 / 门控阻断项（来自原始 Receipt）',
+                fact: active.certificationBlockReasons.join('；'),
+              }) : ''}
+
               <div class="grid-kpi-4">
                 <div class="card-l3">
-                  <div class="kv-key">首字延迟 TTFT</div>
-                  <div class="font-mono fw-600" style="font-size:18px;">${active.metrics.ttftMs} ms ${deltaSpan(active.metrics.ttftDelta, true)}</div>
+                  <div class="kv-key">门控用例通过</div>
+                  <div class="font-mono fw-600" style="font-size:18px;">${active.gatePassedCount}/${active.gateCaseCount}</div>
                 </div>
                 <div class="card-l3">
-                  <div class="kv-key">单字延迟 TPOT</div>
-                  <div class="font-mono fw-600" style="font-size:18px;">${active.metrics.tpotMs} ms ${deltaSpan(active.metrics.tpotDelta, true)}</div>
+                  <div class="kv-key">B1 TTFT Mean</div>
+                  <div class="font-mono fw-600" style="font-size:18px;">${fmtNum(active.primaryMetrics?.ttftMeanMs, ' ms', 1)}</div>
                 </div>
                 <div class="card-l3">
-                  <div class="kv-key">生成吞吐 TPS</div>
-                  <div class="font-mono fw-600" style="font-size:18px;">${active.metrics.tps} ${deltaSpan(active.metrics.tpsDelta, false)}</div>
+                  <div class="kv-key">B1 TPOT Mean</div>
+                  <div class="font-mono fw-600" style="font-size:18px;">${fmtNum(active.primaryMetrics?.tpotMeanMs, ' ms', 2)}</div>
                 </div>
                 <div class="card-l3">
-                  <div class="kv-key">ITL p99 / APC 命中</div>
-                  <div class="font-mono fw-600" style="font-size:16px;">${active.metrics.itlP99Ms}ms · ${active.metrics.apcHitPct}%</div>
+                  <div class="kv-key">B1 Output TPS</div>
+                  <div class="font-mono fw-600" style="font-size:18px;">${fmtNum(active.primaryMetrics?.outputTps, '', 1)}</div>
                 </div>
               </div>
             </div>
 
-            <!-- 交互式沙箱试测 Playground -->
+            <!-- 真实 HTTP 沙箱试测（零假回复，直连用户填写的 OpenAI 兼容地址） -->
             <div class="card-l2-padded flex-col" style="gap:12px;">
-              <div class="flex-between flex-wrap">
-                <div>
-                  <h2 class="card-title">交互式沙箱实测（直连待验收候选引擎）</h2>
-                  <p class="card-subtitle">发送真实业务问题抽查手感、工具调用与长文本稳定性</p>
+              <div>
+                <h2 class="card-title">真实 OpenAI 兼容沙箱试测（不伪造任何回复）</h2>
+                <p class="card-subtitle">填写当前实际运行中的 XEngine / vLLM 地址，浏览器将直接向 <code>/v1/chat/completions</code> 发起真实请求并统计实际耗时</p>
+              </div>
+              <div class="kv-grid cols-2">
+                <div class="field-group">
+                  <label class="field-label">沙箱 Base URL</label>
+                  <input class="input-field compact font-mono" id="sandbox-endpoint-input" value="${escapeHtml(ctx.user.sandboxEndpoint)}" placeholder="例如：http://192.168.1.200:8000/v1" />
                 </div>
-                <div class="flex-row flex-wrap">
-                  ${PRESET_PROMPTS.map((pr) => `
-                    <button type="button" class="btn btn-sm" data-send-preset="${pr.id}" data-pipeline-id="${active.id}">${escapeHtml(pr.label)}</button>
+                <div class="field-group">
+                  <label class="field-label">请求 model 名称</label>
+                  <input class="input-field compact font-mono" id="sandbox-model-input" value="${escapeHtml(ctx.user.sandboxModel || active.model)}" placeholder="例如：mimo-v2.6-distill-qwen-9b" />
+                </div>
+              </div>
+
+              ${chatHistory.length ? `
+                <div class="chat-stream" id="review-chat-stream">
+                  ${chatHistory.map((m) => `
+                    <div class="chat-msg ${m.role === 'user' ? 'is-user' : 'is-assistant'}">
+                      <div style="white-space:pre-wrap;">${escapeHtml(m.text)}</div>
+                      ${m.meta ? `<div class="chat-metrics-strip"><span>${escapeHtml(m.meta)}</span></div>` : ''}
+                    </div>
                   `).join('')}
                 </div>
-              </div>
-
-              <div class="chat-stream" id="review-chat-stream">
-                ${messages.map((m) => `
-                  <div class="chat-msg ${m.role === 'user' ? 'is-user' : 'is-assistant'}">
-                    <div style="white-space:pre-wrap;">${escapeHtml(m.text)}</div>
-                    ${m.metrics ? `
-                      <div class="chat-metrics-strip">
-                        <span>TTFT ${escapeHtml(m.metrics.ttft)}</span>
-                        <span>TPOT ${escapeHtml(m.metrics.tpot)}</span>
-                        <span>TPS ${escapeHtml(m.metrics.tps)}</span>
-                        <span>APC 命中 ${escapeHtml(m.metrics.apc)}</span>
-                      </div>
-                    ` : ''}
-                  </div>
-                `).join('')}
-              </div>
+              ` : `
+                <div class="card-l3 text-xs text-subtle">
+                  尚未发起实测请求。填写上方真实运行中的端点 URL 后发送提示词；若未启动沙箱或跨域受限，将直接报错提示，不会生成模拟回复。
+                </div>
+              `}
 
               <div class="flex-row">
-                <input type="text" id="review-chat-input" class="input-field compact" style="flex:1;height:36px;" placeholder="输入任意测试提示词，直接发往沙箱实测（回车发送）…" data-chat-enter="${active.id}" />
-                <button type="button" class="btn" style="height:36px;" data-send-chat="${active.id}">${icon('send', 14)} 发送试测</button>
+                <input type="text" id="review-chat-input" class="input-field compact" style="flex:1;height:36px;" placeholder="输入测试提示词，向真实端点发起 /v1/chat/completions…" data-chat-enter="${escapeHtml(active.id)}" />
+                <button type="button" class="btn" style="height:36px;" data-send-real-chat="${escapeHtml(active.id)}">${icon('send', 14)} 发送真实请求</button>
               </div>
             </div>
 
-            <!-- 人工签核 or 提交问题交由 Agent 自动闭环 -->
+            <!-- 人工签核结论 & 问题建档 -->
             <div class="card-l2-padded flex-col" style="gap:12px;">
               <div class="flex-between flex-wrap">
                 <div>
-                  <h2 class="card-title">验收结论与问题直提（免手工写优化 Prompt）</h2>
-                  <p class="card-subtitle">发现任何精度、格式或延迟问题，直接用自然语言描述即可，Agent 会自动构造复现探针、改代码并回归</p>
+                  <h2 class="card-title">人工签核与问题建档（遵循 issues/TEMPLATE.md）</h2>
+                  <p class="card-subtitle">签核状态保存在本地浏览器；提交问题可同步导出为标准 Markdown 放入仓库 <code>issues/</code> 目录供 Agent 消费</p>
                 </div>
-                ${active.stage === 'awaiting_review'
-                  ? statusTag('签核后报告将归档供下轮 Agent 复用', 'info', false)
-                  : statusTag('本版本已签核通过', 'success')}
+                ${activeSignoff ? statusTag(`${activeSignoff.reviewer} · ${activeSignoff.at}`, activeSignoff.status === 'approved' ? 'success' : 'error', false) : ''}
               </div>
 
-              <div class="flex-row flex-wrap" style="gap:6px;">
-                <span class="text-xs text-subtle">快捷现象标签：</span>
-                ${[
-                  '多轮工具调用 JSON 偶发截断',
-                  '并发 32 路时首字 TTFT 抖动 > 400ms',
-                  '长上下文 32K 处 APC 命中率偏低',
-                  '特定中文数学题输出逻辑偏差',
-                ].map((tpl) => `
-                  <button type="button" class="btn btn-sm" data-fill-feedback="${escapeHtml(tpl)}">+ ${escapeHtml(tpl)}</button>
-                `).join('')}
+              <div class="kv-grid cols-2">
+                <div class="field-group">
+                  <label class="field-label">签核人 / 反馈人</label>
+                  <input class="input-field compact" id="review-signer-input" value="${escapeHtml(activeSignoff?.reviewer || '杨家玮')}" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">关联服务器（来自 devices/README.md）</label>
+                  <select class="select-ctrl" id="review-server-select">
+                    <option value="">不指定</option>
+                    ${ctx.real.devices.map((dev) => `<option value="${escapeHtml(dev.name)}">${escapeHtml(dev.name)} (${escapeHtml(dev.hardware)})</option>`).join('')}
+                  </select>
+                </div>
               </div>
 
-              <textarea id="review-feedback-box" class="textarea-field" placeholder="描述遇到的问题现象（例如：并发 32 路跑长对话时，第 6 轮之后工具调用 JSON 偶发缺少右括号，且流式卡顿明显）…"></textarea>
+              <textarea id="review-feedback-box" class="textarea-field" placeholder="填写人工验收备注，或描述遇到的问题现象（点击右侧按钮生成标准化问题记录并可导出 .md 文件）…">${escapeHtml(activeSignoff?.note || '')}</textarea>
 
               <div class="flex-between flex-wrap">
-                <label class="flex-row text-xs text-muted" style="cursor:pointer;">
-                  <input type="checkbox" class="checkbox-ctrl" checked id="review-attach-context" />
-                  <span>自动附加当前试测对话上下文 + 报告 ${escapeHtml(active.reportId)} + 历史基线 ${escapeHtml(active.baselineReportId)}</span>
-                </label>
+                <span class="text-xs text-subtle">当前为前端本地存储；接入后端后将写入数据库并自动触发 Agent 优化流程</span>
                 <div class="flex-row">
-                  <button type="button" class="btn btn-danger-soft" data-submit-review-issue="${active.id}">
-                    ${icon('bug', 14)} 发现问题 · 交由 Agent 自动修复
+                  <button type="button" class="btn btn-danger-soft" data-record-issue="${escapeHtml(active.id)}">
+                    ${icon('bug', 14)} 退回并记录问题 (.md)
                   </button>
-                  ${active.stage === 'awaiting_review' ? `
-                    <button type="button" class="btn btn-primary" data-approve-pipeline="${active.id}">
-                      ${icon('check', 14)} 确认通过并归档报告
-                    </button>
-                  ` : ''}
+                  <button type="button" class="btn btn-primary" data-signoff-approve="${escapeHtml(active.id)}">
+                    ${icon('check', 14)} 确认通过并绑定基线
+                  </button>
                 </div>
               </div>
             </div>

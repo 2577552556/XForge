@@ -1,4 +1,4 @@
-// Overlays: Keep-Alive Multi-Tab Drawer (§4.11 LG 760px / XL 960px), Real Preflight Matcher, Toast
+// Overlays — All Phase 1 CRUD Drawers (Machines, Weights, Weight Inspector, Scan, AI Providers, AI Models, Receipts, Issues) + Confirm Modal
 import { icon } from './icons.js';
 import {
   alertBanner,
@@ -26,57 +26,572 @@ export function showToast(message, tone = 'info') {
     el.style.opacity = '0';
     el.style.transition = 'opacity 180ms ease';
     setTimeout(() => el.remove(), 200);
-  }, 3200);
+  }, 3400);
 }
 
 export function closeAllOverlays(ctx) {
   ctx.ui.drawer = null;
+  ctx.ui.modal = null;
   ctx.renderOverlays();
 }
 
 export function renderOverlays(ctx) {
   const drawerRoot = document.getElementById('drawer-root');
+  const modalRoot = document.getElementById('modal-root');
+
   if (!ctx.ui.drawer) {
     drawerRoot.innerHTML = '';
-    return;
+  } else {
+    const d = ctx.ui.drawer;
+    let c = { titleHtml: '', size: 'lg', tabs: [], bodyHtml: '', footerHtml: '' };
+    if (d.type === 'machine-form') c = buildMachineForm(ctx, d);
+    else if (d.type === 'machine-detail') c = buildMachineDetail(ctx, d);
+    else if (d.type === 'weight-form') c = buildWeightForm(ctx, d);
+    else if (d.type === 'weight-detail') c = buildWeightDetail(ctx, d);
+    else if (d.type === 'scan-weights') c = buildScanWeightsDrawer(ctx, d);
+    else if (d.type === 'provider-form') c = buildProviderForm(ctx, d);
+    else if (d.type === 'aimodel-form') c = buildAiModelForm(ctx, d);
+    else if (d.type === 'receipt') c = buildReceiptDrawer(ctx, d);
+    else if (d.type === 'compare') c = buildCompareDrawer(ctx, d);
+    else if (d.type === 'import-receipt') c = buildImportReceiptDrawer(ctx, d);
+    else if (d.type === 'issue') c = buildIssueDetail(ctx, d);
+    else if (d.type === 'issue-form') c = buildIssueForm(ctx, d);
+
+    drawerRoot.innerHTML = `
+      <div class="overlay-backdrop open" data-close-overlay="drawer" role="dialog" aria-modal="true">
+        <div class="drawer-panel drawer-${c.size}" onclick="event.stopPropagation()">
+          <div class="drawer-header">
+            <h2 class="drawer-title">${c.titleHtml}</h2>
+            <button type="button" class="icon-btn" data-close-overlay="drawer" aria-label="关闭抽屉">${icon('x', 16)}</button>
+          </div>
+          ${c.tabs.length ? `
+            <div class="drawer-tabs" role="tablist">
+              ${c.tabs.map((t) => `
+                <button type="button" role="tab" aria-selected="${d.tab === t.id}" class="underline-tab ${d.tab === t.id ? 'active' : ''}" data-drawer-tab="${t.id}">
+                  ${escapeHtml(t.label)}
+                </button>
+              `).join('')}
+            </div>
+          ` : ''}
+          <div class="drawer-body">${c.bodyHtml}</div>
+          ${c.footerHtml ? `<div class="drawer-footer">${c.footerHtml}</div>` : ''}
+        </div>
+      </div>
+    `;
   }
 
-  const d = ctx.ui.drawer;
-  let content = { titleHtml: '', size: 'lg', tabs: [], bodyHtml: '', footerHtml: '' };
-  if (d.type === 'receipt') content = buildReceiptDrawer(ctx, d);
-  else if (d.type === 'compare') content = buildCompareDrawer(ctx, d);
-  else if (d.type === 'issue') content = buildIssueDrawer(ctx, d);
-  else if (d.type === 'new-task') content = buildNewTaskDrawer(ctx, d);
-
-  drawerRoot.innerHTML = `
-    <div class="overlay-backdrop open" data-close-overlay="drawer" role="dialog" aria-modal="true">
-      <div class="drawer-panel drawer-${content.size}" onclick="event.stopPropagation()">
-        <div class="drawer-header">
-          <h2 class="drawer-title">${content.titleHtml}</h2>
-          <button type="button" class="icon-btn" data-close-overlay="drawer" aria-label="关闭抽屉">${icon('x', 16)}</button>
-        </div>
-        ${content.tabs.length ? `
-          <div class="drawer-tabs" role="tablist">
-            ${content.tabs.map((t) => `
-              <button type="button" role="tab" aria-selected="${d.tab === t.id}" class="underline-tab ${d.tab === t.id ? 'active' : ''}" data-drawer-tab="${t.id}">
-                ${escapeHtml(t.label)}
-              </button>
-            `).join('')}
+  if (!ctx.ui.modal) {
+    modalRoot.innerHTML = '';
+  } else {
+    const m = ctx.ui.modal;
+    modalRoot.innerHTML = `
+      <div class="modal-backdrop open" data-close-overlay="modal" role="dialog" aria-modal="true">
+        <div class="modal-dialog modal-sm" onclick="event.stopPropagation()">
+          <div class="modal-header">
+            <h3 class="modal-title">${escapeHtml(m.title)}</h3>
+            <button type="button" class="icon-btn" data-close-overlay="modal" aria-label="关闭弹窗">${icon('x', 16)}</button>
           </div>
-        ` : ''}
-        <div class="drawer-body">${content.bodyHtml}</div>
-        ${content.footerHtml ? `<div class="drawer-footer">${content.footerHtml}</div>` : ''}
+          <div class="modal-body">${m.bodyHtml}</div>
+          <div class="modal-footer">${m.footerHtml}</div>
+        </div>
       </div>
-    </div>
-  `;
+    `;
+  }
 }
 
+// ── 1. Machine Form & Detail ──
+
+function buildMachineForm(ctx, d) {
+  const existing = d.id && d.id !== 'new' ? ctx.data.machines.find((x) => x.id === d.id) : null;
+  const f = d.form || (existing ? { ...existing } : {
+    name: '',
+    connection_mode: 'ssh',
+    ssh_host: '',
+    ssh_port: 22,
+    ssh_user: 'root',
+    ssh_key_path: '',
+    backend: 'sm120',
+    hardware_summary: '',
+    auth_status: 'available',
+    notes: '',
+  });
+  d.form = f;
+
+  return {
+    size: 'md',
+    titleHtml: `<span>${existing ? '编辑算力机器' : '新增算力机器'}</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">机器名称 *</label>
+          <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" placeholder="例如：ws-200 或 bodesi-102" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">连接方式 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="connection_mode">
+            <option value="ssh" ${f.connection_mode === 'ssh' ? 'selected' : ''}>SSH 远端节点</option>
+            <option value="local" ${f.connection_mode === 'local' ? 'selected' : ''}>本机直连（XForge 所在宿主机）</option>
+          </select>
+        </div>
+      </div>
+
+      ${f.connection_mode === 'ssh' ? `
+        <div class="kv-grid cols-2">
+          <div class="field-group">
+            <label class="field-label">SSH 主机 / IP / 别名 *</label>
+            <input class="input-field font-mono" value="${escapeHtml(f.ssh_host)}" data-form-field="ssh_host" placeholder="例如：192.168.1.200 或 10.8.141.36" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">SSH 端口 / 用户</label>
+            <div class="flex-row">
+              <input type="number" class="input-field font-mono" style="width:96px;" value="${escapeHtml(f.ssh_port)}" data-form-field="ssh_port" />
+              <input class="input-field font-mono" style="flex:1;" value="${escapeHtml(f.ssh_user)}" data-form-field="ssh_user" placeholder="root" />
+            </div>
+          </div>
+        </div>
+        <div class="field-group">
+          <label class="field-label">SSH 私钥路径（可选，留空走默认 SSH 配置）</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.ssh_key_path)}" data-form-field="ssh_key_path" placeholder="/root/.ssh/id_ed25519" />
+        </div>
+      ` : `<div class="card-l3 text-xs text-muted">选择「本机直连」后，硬件探测与模型权重解析将直接在 XForge 后端所在宿主机上执行只读命令。</div>`}
+
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">加速卡后端 (Backend) *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="backend">
+            <option value="sm120" ${f.backend === 'sm120' ? 'selected' : ''}>sm120 (NVIDIA Blackwell)</option>
+            <option value="sail" ${f.backend === 'sail' ? 'selected' : ''}>sail (平头哥 PPU-ZW810E)</option>
+            <option value="ascend" ${f.backend === 'ascend' ? 'selected' : ''}>ascend (华为昇腾 910C/950PR)</option>
+            <option value="dcu" ${f.backend === 'dcu' ? 'selected' : ''}>dcu (海光 DCU BW1000)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">授权与可用状态 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="auth_status">
+            <option value="available" ${f.auth_status === 'available' ? 'selected' : ''}>可用（允许探测与调度）</option>
+            <option value="readonly" ${f.auth_status === 'readonly' ? 'selected' : ''}>只读（仅允许探测，禁止跑任务）</option>
+            <option value="forbidden" ${f.auth_status === 'forbidden' ? 'selected' : ''}>禁止使用（彻底阻断连接）</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label">硬件配置摘要（探测后也会自动回填）</label>
+        <input class="input-field" value="${escapeHtml(f.hardware_summary)}" data-form-field="hardware_summary" placeholder="例如：8× NVIDIA RTX 5090 (32 GiB/卡)" />
+      </div>
+
+      <div class="field-group">
+        <label class="field-label">关键约束与备注</label>
+        <textarea class="textarea-field" data-form-field="notes" placeholder="例如：使用前需避开 CI 任务、VPN 要求等">${escapeHtml(f.notes)}</textarea>
+      </div>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-submit-machine="${existing ? escapeHtml(existing.id) : 'new'}">${icon('check', 14)} ${existing ? '保存修改' : '确认新增'}</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildMachineDetail(ctx, d) {
+  const m = ctx.data.machines.find((x) => x.id === d.id);
+  if (!m) return { titleHtml: '算力机器详情', size: 'lg', tabs: [], bodyHtml: '', footerHtml: '' };
+
+  const probe = m.last_probe;
+  const gpus = probe?.gpus || [];
+  const procs = probe?.processes || [];
+
+  return {
+    size: 'lg',
+    titleHtml: `<span class="font-mono">${escapeHtml(m.name)}</span> ${neutralTag(m.backend)} ${m.auth_status === 'available' ? statusTag('可用', 'success') : m.auth_status === 'readonly' ? statusTag('只读', 'warning') : statusTag('禁止使用', 'error')}`,
+    tabs: [],
+    bodyHtml: `
+      ${kvGrid([
+        { key: '连接模式', val: m.connection_mode === 'local' ? '本机直连 (local)' : 'SSH 远端' },
+        { key: 'SSH 地址', val: m.connection_mode === 'local' ? 'localhost' : `${m.ssh_user ? `${m.ssh_user}@` : ''}${m.ssh_host}:${m.ssh_port}`, mono: true },
+        { key: '硬件摘要', val: m.hardware_summary || '—' },
+        { key: '最近探测时间', val: fmtDate(m.last_probe_at), mono: true },
+        { key: '主机名 / 架构', val: probe?.hostname ? `${probe.hostname} (${probe.arch})` : '—', mono: true },
+        { key: 'CPU / 内存 / 驱动', val: probe?.cpuCount ? `${probe.cpuCount} 核 · ${probe.memTotalGiB ?? '—'} GiB · ${probe.driverVersion || probe.acceleratorTool || '—'}` : '—', mono: true },
+      ], 3)}
+
+      ${m.last_probe_ok === false ? alertBanner({
+        tone: 'error',
+        title: '最近一次真实探测失败',
+        fact: probe?.error || '连接或执行失败',
+      }) : ''}
+
+      ${gpus.length ? `
+        <div class="card-l2">
+          <div class="card-header"><span class="card-title">真实加速卡实时遥测（来自 ${escapeHtml(probe.acceleratorTool || 'smi')}）</span></div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead><tr><th>卡号</th><th>型号</th><th class="col-num">已用 / 总显存 (MiB)</th><th class="col-num">剩余 (MiB)</th><th class="col-num">利用率</th><th class="col-num">温度</th></tr></thead>
+              <tbody>
+                ${gpus.map((g) => `
+                  <tr>
+                    <td class="font-mono fw-600">GPU ${g.index}</td>
+                    <td class="text-sm">${escapeHtml(g.name)}</td>
+                    <td class="col-num">${g.memUsedMiB} / ${g.memTotalMiB}</td>
+                    <td class="col-num">${g.memFreeMiB}</td>
+                    <td class="col-num">${g.utilPct != null ? `${g.utilPct}%` : '—'}</td>
+                    <td class="col-num">${g.tempC != null ? `${g.tempC}°C` : '—'}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : probe?.rawSummary ? codeBlock({ title: probe.acceleratorTool || 'smi', lang: 'text', content: probe.rawSummary }) : `<div class="card-l3 text-xs text-muted">暂无加速卡探测记录。点击下方「立即探测硬件」执行只读采集。</div>`}
+
+      ${procs.length ? `
+        <div class="card-l2">
+          <div class="card-header"><span class="card-title">当前占用显存进程 (${procs.length})</span></div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead><tr><th>PID</th><th>进程名</th><th class="col-num">显存占用 (MiB)</th></tr></thead>
+              <tbody>
+                ${procs.map((p) => `<tr><td class="font-mono">${escapeHtml(p.pid)}</td><td class="font-mono text-xs">${escapeHtml(p.name)}</td><td class="col-num">${escapeHtml(p.usedMemMiB)}</td></tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : ''}
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" ${m.auth_status === 'forbidden' ? 'disabled' : ''} data-probe-machine="${escapeHtml(m.id)}">${icon('refresh', 14)} 立即探测硬件</button>
+      <button type="button" class="btn" data-open-machine-form="${escapeHtml(m.id)}">编辑配置</button>
+      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
+    `,
+  };
+}
+
+// ── 2 & 3. Model Weights Form, Detail (Key Metadata), Directory Scanner ──
+
+function buildWeightForm(ctx, d) {
+  const existing = d.id && d.id !== 'new' ? ctx.data.weights.find((x) => x.id === d.id) : null;
+  const machines = ctx.data.machines;
+  const f = d.form || (existing ? { ...existing, auto_inspect: false } : {
+    name: '',
+    machine_id: machines.find((m) => m.auth_status !== 'forbidden')?.id || machines[0]?.id || '',
+    path: '',
+    source: 'local',
+    notes: '',
+    auto_inspect: true,
+  });
+  d.form = f;
+
+  return {
+    size: 'md',
+    titleHtml: `<span>${existing ? '编辑模型权重' : '登记模型权重'}</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="field-group">
+        <label class="field-label">权重展示名称 *</label>
+        <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" placeholder="例如：MiMo-V2.6-Distill-Qwen-9B" />
+      </div>
+      <div class="field-group">
+        <label class="field-label">所属算力机器 *</label>
+        <select class="select-ctrl" style="height:40px;" data-form-field="machine_id">
+          ${machines.map((m) => `
+            <option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>
+              ${escapeHtml(m.name)} (${escapeHtml(m.backend)} · ${m.connection_mode === 'local' ? '本机' : m.ssh_host || 'SSH'})
+            </option>
+          `).join('')}
+        </select>
+      </div>
+      <div class="field-group">
+        <label class="field-label">权重目录绝对路径 *</label>
+        <input class="input-field font-mono" value="${escapeHtml(f.path)}" data-form-field="path" placeholder="/data/models/Qwen4-35B-A3B" />
+        <span class="field-help">目录内应包含 <code>config.json</code> 及 <code>.safetensors</code> / <code>.bin</code> 权重文件。</span>
+      </div>
+      <div class="field-group">
+        <label class="field-label">来源标记</label>
+        <select class="select-ctrl" style="height:40px;" data-form-field="source">
+          <option value="local" ${f.source === 'local' ? 'selected' : ''}>本地已有权重</option>
+          <option value="huggingface" ${f.source === 'huggingface' ? 'selected' : ''}>HuggingFace</option>
+          <option value="modelscope" ${f.source === 'modelscope' ? 'selected' : ''}>ModelScope</option>
+        </select>
+      </div>
+      <div class="field-group">
+        <label class="field-label">备注</label>
+        <textarea class="textarea-field" data-form-field="notes" placeholder="用途、量化来源、校验记录等">${escapeHtml(f.notes)}</textarea>
+      </div>
+      ${!existing ? `
+        <label class="flex-row" style="cursor:pointer;">
+          <input type="checkbox" class="checkbox-ctrl" ${f.auto_inspect ? 'checked' : ''} data-form-check="auto_inspect" />
+          <span class="text-sm">保存后立即自动读取远端目录解析关键信息（config.json / 分片 / XEngine 预检）</span>
+        </label>
+      ` : ''}
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-submit-weight="${existing ? escapeHtml(existing.id) : 'new'}">${icon('check', 14)} ${existing ? '保存修改' : '保存并登记'}</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildWeightDetail(ctx, d) {
+  const w = ctx.data.weights.find((x) => x.id === d.id);
+  if (!w) return { titleHtml: '权重详情', size: 'lg', tabs: [], bodyHtml: '', footerHtml: '' };
+
+  const meta = w.metadata;
+  const compat = meta?.xengineCompatibility;
+
+  return {
+    size: 'lg',
+    titleHtml: `<span>${escapeHtml(w.name)}</span> ${neutralTag(w.machine_name || w.machine_id)}`,
+    tabs: [],
+    bodyHtml: `
+      ${w.inspect_status === 'error' ? alertBanner({
+        tone: 'error',
+        title: '获取权重关键信息失败',
+        fact: w.inspect_error,
+        actionText: '请确认目录路径存在且所在机器可连通后重新点击「重新获取关键信息」。',
+      }) : ''}
+
+      ${compat ? alertBanner({
+        tone: compat.matchedOnTargetBackend ? 'success' : 'warning',
+        title: compat.matchedOnTargetBackend
+          ? `XEngine 支持矩阵预检通过（${compat.targetBackend}）`
+          : `XEngine 当前 ${compat.targetBackend} 矩阵未覆盖此模型（需 Day-0 Runner）`,
+        fact: compat.matchedOnTargetBackend
+          ? `匹配 Runner：${compat.matchedRunners.join(', ')}；已验证精度：${compat.matchedPrecisions.join(', ')}。`
+          : `model_type=${meta.modelType || 'unknown'} 在 ${compat.targetBackend} 暂无已验证 Runner${compat.matchedOtherBackends?.length ? `（其他后端已支持：${compat.matchedOtherBackends.join(', ')}）` : ''}。`,
+        actionText: compat.estimatedMinVramGiB ? `权重物理体积 ${meta.totalWeightGiB} GiB，粗略估算最低显存需求 ≈ ${compat.estimatedMinVramGiB} GiB（含 KV/开销）。` : undefined,
+      }) : ''}
+
+      ${meta ? `
+        ${kvGrid([
+          { key: 'model_type / text_model_type', val: `${meta.modelType || '—'}${meta.textModelType && meta.textModelType !== meta.modelType ? ` / ${meta.textModelType}` : ''}`, mono: true },
+          { key: 'Architectures', val: (meta.architectures || []).join(', ') || '—', mono: true },
+          { key: '数据类型 / 量化方案', val: `${meta.torchDtype || '—'} / ${meta.quantMethod || '无量化配置'}`, mono: true },
+          { key: '层数 / 隐藏维 (L / H)', val: `${meta.numHiddenLayers ?? '—'} / ${meta.hiddenSize ?? '—'}`, mono: true },
+          { key: 'Attention Heads (Q / KV)', val: `${meta.numAttentionHeads ?? '—'} / ${meta.numKeyValueHeads ?? '—'}`, mono: true },
+          { key: '最大上下文长度', val: meta.maxPositionEmbeddings ? `${meta.maxPositionEmbeddings.toLocaleString()} tokens` : '—', mono: true },
+          { key: 'MoE 专家数 / 激活数', val: meta.numExperts ? `${meta.numExperts} / ${meta.expertsPerTok ?? '—'}` : 'Dense（非 MoE）', mono: true },
+          { key: '特殊架构特性', val: [meta.hasVision && '视觉多模态', meta.hasLinearAttention && '线性注意力/GDN', meta.hasMla && 'MLA'].filter(Boolean).join(' · ') || '标准 Transformer' },
+          { key: '物理格式 / 分片 / 体积', val: `${meta.weightFormat} · ${meta.shardCount} 片 · ${meta.totalWeightGiB} GiB`, mono: true },
+          { key: '分片完整度校验', val: meta.missingShards?.length ? `缺失 ${meta.missingShards.length} 片: ${meta.missingShards.join(', ')}` : (meta.tensorCount ? `完整 (${meta.tensorCount} tensors)` : '已扫描本地文件') },
+          { key: 'Tokenizer / Chat Template', val: `${meta.tokenizerClass || '—'} · ${meta.hasChatTemplate ? '含对话模板' : '无模板'}` },
+          { key: 'Tool Call 模板特征', val: (meta.toolCallHints || []).join(', ') || '未检测到显式标签', mono: true },
+        ], 3)}
+        ${codeBlock({ title: '完整解析 JSON (config + shards + compatibility)', lang: 'json', content: JSON.stringify(meta, null, 2) })}
+      ` : `<div class="card-l3 text-sm text-muted">尚未解析该权重的真实关键信息。点击下方「立即获取关键信息」将读取目标机上的 <code>config.json</code>、<code>tokenizer_config.json</code> 与分片清单。</div>`}
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-inspect-weight="${escapeHtml(w.id)}">${icon('refresh', 14)} 立即获取关键信息</button>
+      <button type="button" class="btn" data-open-weight-form="${escapeHtml(w.id)}">编辑登记</button>
+      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
+    `,
+  };
+}
+
+function buildScanWeightsDrawer(ctx, d) {
+  const machines = ctx.data.machines.filter((m) => m.auth_status !== 'forbidden');
+  const f = d.form || { machine_id: machines[0]?.id || '', base_dir: '/data/models' };
+  d.form = f;
+  const scanRes = d.scanResult;
+
+  return {
+    size: 'lg',
+    titleHtml: `<span>扫描算力机器目录并导入权重</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">目标机器 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="machine_id">
+            ${machines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>${escapeHtml(m.name)} (${m.connection_mode === 'local' ? '本机' : m.ssh_host})</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">扫描根目录 *</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.base_dir)}" data-form-field="base_dir" placeholder="/data/models" />
+        </div>
+      </div>
+      <div class="flex-row">
+        <button type="button" class="btn btn-primary" ${ctx.ui.busyKey === 'scan' ? 'disabled' : ''} data-exec-scan-weights="1">${icon('search', 14)} ${ctx.ui.busyKey === 'scan' ? '扫描中…' : '开始扫描目录'}</button>
+        <span class="text-xs text-subtle">自动查找含 <code>config.json</code> 的子目录并统计真实分片大小</span>
+      </div>
+      ${scanRes ? (scanRes.items?.length ? `
+        <div class="card-l2">
+          <table class="data-table">
+            <thead><tr><th>目录名 / 路径</th><th>model_type</th><th class="col-num">分片 / 体积</th><th class="col-actions">操作</th></tr></thead>
+            <tbody>
+              ${scanRes.items.map((it) => `
+                <tr>
+                  <td><div class="fw-500">${escapeHtml(it.name)}</div><div class="cell-sub font-mono">${escapeHtml(it.path)}</div></td>
+                  <td class="font-mono text-xs">${escapeHtml(it.modelType || '—')}</td>
+                  <td class="col-num">${it.shardCount} 片 · ${it.sizeGiB} GiB</td>
+                  <td class="col-actions">
+                    <button type="button" class="btn btn-sm" data-import-scanned-weight="${escapeHtml(it.path)}" data-scanned-name="${escapeHtml(it.name)}" data-scanned-machine="${escapeHtml(f.machine_id)}">导入并解析</button>
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      ` : `<div class="card-l3 text-sm text-muted">目录 <code>${escapeHtml(scanRes.baseDir)}</code> 下未发现包含 <code>config.json</code> 的模型子目录。</div>`) : ''}
+    `,
+    footerHtml: `<button type="button" class="btn" data-close-overlay="drawer">关闭</button>`,
+  };
+}
+
+// ── 4. AI Provider & AI Model Forms ──
+
+function buildProviderForm(ctx, d) {
+  const existing = d.id && d.id !== 'new' ? ctx.data.providers.find((x) => x.id === d.id) : null;
+  const f = d.form || (existing ? {
+    name: existing.name,
+    provider_type: existing.provider_type,
+    base_url: existing.base_url,
+    api_key: '',
+    proxy_url: existing.proxy_url,
+    timeout_s: existing.timeout_s,
+    enabled: existing.enabled,
+    notes: existing.notes,
+  } : {
+    name: '',
+    provider_type: 'openai_compatible',
+    base_url: 'https://api.openai.com/v1',
+    api_key: '',
+    proxy_url: '',
+    timeout_s: 30,
+    enabled: true,
+    notes: '',
+  });
+  d.form = f;
+
+  return {
+    size: 'md',
+    titleHtml: `<span>${existing ? '编辑 AI 服务商' : '新增 AI 服务商'}</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">服务商名称 *</label>
+          <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" placeholder="例如：DeepSeek / Kimi / 内网 XEngine" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">接口协议 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="provider_type">
+            <option value="openai_compatible" ${f.provider_type === 'openai_compatible' ? 'selected' : ''}>OpenAI 兼容 (/v1)</option>
+            <option value="anthropic" ${f.provider_type === 'anthropic' ? 'selected' : ''}>Anthropic (/v1/messages)</option>
+            <option value="gemini" ${f.provider_type === 'gemini' ? 'selected' : ''}>Google Gemini (v1beta)</option>
+            <option value="local_xengine" ${f.provider_type === 'local_xengine' ? 'selected' : ''}>本地 XEngine 端点</option>
+          </select>
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">Base URL *</label>
+        <input class="input-field font-mono" value="${escapeHtml(f.base_url)}" data-form-field="base_url" placeholder="https://api.moonshot.cn/v1" />
+      </div>
+      <div class="field-group">
+        <label class="field-label">API Key ${existing?.has_api_key ? `（已保存：${existing.api_key_masked}，留空保持不变）` : '（可选，本地端点可留空）'}</label>
+        <input type="password" class="input-field font-mono" value="${escapeHtml(f.api_key)}" data-form-field="api_key" placeholder="${existing?.has_api_key ? '留空表示不修改已存密钥' : 'sk-...'}" />
+      </div>
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">HTTP 代理（可选）</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.proxy_url)}" data-form-field="proxy_url" placeholder="http://127.0.0.1:7890" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">超时秒数</label>
+          <input type="number" class="input-field font-mono" value="${escapeHtml(f.timeout_s)}" data-form-field="timeout_s" />
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">备注</label>
+        <textarea class="textarea-field" data-form-field="notes">${escapeHtml(f.notes)}</textarea>
+      </div>
+      <label class="flex-row" style="cursor:pointer;">
+        <input type="checkbox" class="checkbox-ctrl" ${f.enabled ? 'checked' : ''} data-form-check="enabled" />
+        <span class="text-sm">启用此 AI 服务商</span>
+      </label>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-submit-provider="${existing ? escapeHtml(existing.id) : 'new'}">${icon('check', 14)} ${existing ? '保存修改' : '确认新增'}</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildAiModelForm(ctx, d) {
+  const existing = d.id && d.id !== 'new' ? ctx.data.aiModels.find((x) => x.id === d.id) : null;
+  const providers = ctx.data.providers;
+  const f = d.form || (existing ? {
+    provider_id: existing.provider_id,
+    model_id: existing.model_id,
+    display_name: existing.display_name,
+    context_length: existing.context_length || '',
+    capabilitiesText: (existing.capabilities || []).join(', '),
+    enabled: existing.enabled,
+    notes: existing.notes,
+  } : {
+    provider_id: providers[0]?.id || '',
+    model_id: '',
+    display_name: '',
+    context_length: 131072,
+    capabilitiesText: 'coding, reasoning',
+    enabled: true,
+    notes: '',
+  });
+  d.form = f;
+
+  return {
+    size: 'md',
+    titleHtml: `<span>${existing ? '编辑可用 AI 模型' : '新增可用 AI 模型'}</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="field-group">
+        <label class="field-label">所属 AI 服务商 *</label>
+        <select class="select-ctrl" style="height:40px;" data-form-field="provider_id">
+          ${providers.map((p) => `<option value="${escapeHtml(p.id)}" ${f.provider_id === p.id ? 'selected' : ''}>${escapeHtml(p.name)} (${escapeHtml(p.base_url)})</option>`).join('')}
+        </select>
+      </div>
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">Model ID（API 真实传参名）*</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.model_id)}" data-form-field="model_id" placeholder="例如：kimi-k2-thinking / deepseek-reasoner" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">展示名称 *</label>
+          <input class="input-field" value="${escapeHtml(f.display_name)}" data-form-field="display_name" placeholder="例如：Kimi K2 Coding" />
+        </div>
+      </div>
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">上下文长度 (tokens)</label>
+          <input type="number" class="input-field font-mono" value="${escapeHtml(f.context_length)}" data-form-field="context_length" placeholder="131072" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">能力标签（逗号分隔）</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.capabilitiesText)}" data-form-field="capabilitiesText" placeholder="coding, reasoning, triage" />
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">备注</label>
+        <textarea class="textarea-field" data-form-field="notes">${escapeHtml(f.notes)}</textarea>
+      </div>
+      <label class="flex-row" style="cursor:pointer;">
+        <input type="checkbox" class="checkbox-ctrl" ${f.enabled ? 'checked' : ''} data-form-check="enabled" />
+        <span class="text-sm">启用该模型（启用后可在「Agent 角色路由」中被选用）</span>
+      </label>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-submit-aimodel="${existing ? escapeHtml(existing.id) : 'new'}">${icon('check', 14)} ${existing ? '保存修改' : '确认新增'}</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+// ── Receipt Detail, Compare, Import ──
+
 function buildReceiptDrawer(ctx, d) {
-  const r = ctx.real.receipts.find((x) => x.id === d.id);
+  const r = ctx.data.receipts.find((x) => x.id === d.id);
   if (!r) return { titleHtml: '未找到报告', size: 'xl', tabs: [], bodyHtml: '', footerHtml: '' };
 
-  const signoff = ctx.user.signoffs[r.id];
-  const isBaseline = Boolean(ctx.user.baselines[r.id]);
   const tabs = [
     { id: 'summary', label: '报告摘要与门控' },
     { id: 'scenarios', label: `压测场景 (${r.scenarios?.length || 0})` },
@@ -88,38 +603,18 @@ function buildReceiptDrawer(ctx, d) {
   let bodyHtml = '';
   if (activeTab === 'summary') {
     bodyHtml = `
-      ${(r.certificationBlockReasons && r.certificationBlockReasons.length > 0) ? alertBanner({
-        tone: 'error',
-        title: '认证 / 门控阻断原因（来自原始 Receipt 字段）',
-        fact: r.certificationBlockReasons.join('；'),
-      }) : ''}
+      ${r.certificationBlockReasons?.length ? alertBanner({ tone: 'error', title: '认证 / 门控阻断原因', fact: r.certificationBlockReasons.join('；') }) : ''}
       ${kvGrid([
-        { key: 'Run ID / 报告 ID', val: r.id, mono: true, copy: r.id },
-        { key: 'Schema 版本', val: r.schema, mono: true },
-        { key: '源文件（权威事实源）', val: r.sourceFile, mono: true, copy: r.sourceFile },
+        { key: 'Run ID', val: r.id, mono: true, copy: r.id },
+        { key: 'Schema', val: r.schema, mono: true },
+        { key: '源文件', val: r.sourceFile, mono: true, copy: r.sourceFile },
         { key: '引擎与版本', val: `${r.engine} · ${r.version}`, mono: true },
         { key: '模型', val: r.model, mono: true },
         { key: '硬件 / TP', val: `${r.hardware}${r.tpSize ? ` (TP=${r.tpSize})` : ''}` },
-        { key: 'Suite ID', val: r.suiteId || '—', mono: true },
-        { key: '生成时间 (UTC)', val: fmtDate(r.createdAt), mono: true },
-        { key: '人工签核状态', val: signoff ? `${signoff.status === 'approved' ? '已通过' : '已退回'} · ${signoff.reviewer} (${signoff.at})` : '待人工确认' },
       ], 3)}
-
-      <div class="card-l3 flex-between">
-        <div>
-          <div class="text-sm fw-600">标记为下一轮 Agent 对比基线（本地保存）</div>
-          <div class="text-xs text-subtle">开启后将在「验证报告库」与新建任务向导中作为历史基线选项优先展示</div>
-        </div>
-        <button type="button" class="switch-track" role="switch" aria-checked="${isBaseline}" data-toggle-baseline="${escapeHtml(r.id)}">
-          <span class="switch-thumb"></span>
-        </button>
-      </div>
-
       ${(r.gateCases && r.gateCases.length) ? `
         <div class="card-l2">
-          <div class="card-header">
-            <span class="card-title">真实门控用例结果（${r.gatePassedCount}/${r.gateCaseCount} 通过）</span>
-          </div>
+          <div class="card-header"><span class="card-title">真实门控用例（${r.gatePassedCount}/${r.gateCaseCount} 通过）</span></div>
           <div class="table-scroll">
             <table class="data-table">
               <thead><tr><th>用例 ID</th><th>类型</th><th>结果</th><th class="col-num">耗时 (s)</th><th class="col-num">Cached Tokens</th><th>说明</th></tr></thead>
@@ -139,61 +634,34 @@ function buildReceiptDrawer(ctx, d) {
           </div>
         </div>
       ` : ''}
-
-      ${(r.optimizations && r.optimizations.length) ? `
-        <div class="card-l3">
-          <div class="text-sm fw-600" style="margin-bottom:6px;">已记录实测优化项（来自原始 silicon receipt）</div>
-          <ul style="margin:0;padding-left:18px;font-size:13px;line-height:20px;color:var(--c-ink-2);">
-            ${r.optimizations.map((opt) => `<li>${escapeHtml(opt)}</li>`).join('')}
-          </ul>
-        </div>
-      ` : ''}
     `;
   } else if (activeTab === 'scenarios') {
-    bodyHtml = (r.scenarios && r.scenarios.length) ? `
+    bodyHtml = r.scenarios?.length ? `
       <div class="card-l2">
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
+        <table class="data-table">
+          <thead><tr><th>场景</th><th class="col-num">TTFT Mean</th><th class="col-num">TPOT Mean</th><th class="col-num">ITL p99</th><th class="col-num">Output TPS</th><th class="col-num">完成率</th></tr></thead>
+          <tbody>
+            ${r.scenarios.map((s) => `
               <tr>
-                <th>场景</th>
-                <th class="col-num">TTFT Mean (ms)</th>
-                <th class="col-num">TPOT Mean (ms)</th>
-                <th class="col-num">ITL p99 (ms)</th>
-                <th class="col-num">Output TPS</th>
-                <th class="col-num">完成率</th>
+                <td><div class="fw-500 text-sm">${escapeHtml(s.title || s.scenarioId)}</div><div class="cell-sub font-mono">${escapeHtml(s.scenarioId)}</div></td>
+                <td class="col-num">${fmtNum(s.ttftMeanMs, ' ms', 1)}</td>
+                <td class="col-num">${fmtNum(s.tpotMeanMs, ' ms', 2)}</td>
+                <td class="col-num">${fmtNum(s.itlP99Ms, ' ms', 2)}</td>
+                <td class="col-num">${fmtNum(s.outputTps, '', 1)}</td>
+                <td class="col-num">${s.completionRate != null ? `${(s.completionRate * 100).toFixed(0)}%` : '—'}</td>
               </tr>
-            </thead>
-            <tbody>
-              ${r.scenarios.map((s) => `
-                <tr>
-                  <td>
-                    <div class="fw-500 text-sm">${escapeHtml(s.title || s.scenarioId)}</div>
-                    <div class="cell-sub font-mono">${escapeHtml(s.scenarioId)}</div>
-                  </td>
-                  <td class="col-num">${fmtNum(s.ttftMeanMs, '', 1)}</td>
-                  <td class="col-num">${fmtNum(s.tpotMeanMs, '', 2)}</td>
-                  <td class="col-num">${fmtNum(s.itlP99Ms, '', 2)}</td>
-                  <td class="col-num">${fmtNum(s.outputTps, '', 1)}</td>
-                  <td class="col-num">${s.completionRate != null ? `${(s.completionRate * 100).toFixed(0)}%` : '—'}</td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </div>
+            `).join('')}
+          </tbody>
+        </table>
       </div>
-    ` : `<div class="card-l3 text-sm text-muted">该份真实 Receipt 文件不含 <code>scenarios[]</code> 压测数组字段（可能为 diagnostic / failstop / silicon evidence 类型）。</div>`;
+    ` : `<div class="card-l3 text-sm text-muted">该份报告不含 scenarios[] 压测数组字段。</div>`;
   } else {
-    bodyHtml = codeBlock({
-      title: r.sourceFile,
-      lang: 'json',
-      content: JSON.stringify(r, null, 2),
-    });
+    bodyHtml = codeBlock({ title: r.sourceFile, lang: 'json', content: JSON.stringify(r, null, 2) });
   }
 
   return {
     size: 'xl',
-    titleHtml: `<span class="font-mono">${escapeHtml(r.id)}</span> ${gateVerdictTag(r.gatesPassed, r.receiptKind)} ${humanSignoffTag(signoff)}`,
+    titleHtml: `<span class="font-mono">${escapeHtml(r.id)}</span> ${gateVerdictTag(r.gatesPassed, r.receiptKind)} ${humanSignoffTag(r.signoff)}`,
     tabs,
     bodyHtml,
     footerHtml: `
@@ -206,252 +674,156 @@ function buildReceiptDrawer(ctx, d) {
 
 function buildCompareDrawer(ctx, d) {
   const [idA, idB] = d.ids || [];
-  const a = ctx.real.receipts.find((r) => r.id === idA);
-  const b = ctx.real.receipts.find((r) => r.id === idB);
+  const a = ctx.data.receipts.find((r) => r.id === idA);
+  const b = ctx.data.receipts.find((r) => r.id === idB);
   if (!a || !b) return { titleHtml: '双报告对比', size: 'xl', tabs: [], bodyHtml: '', footerHtml: '' };
 
-  const allScenarioIds = Array.from(new Set([
-    ...(a.scenarios || []).map((s) => s.scenarioId),
-    ...(b.scenarios || []).map((s) => s.scenarioId),
-  ]));
-
-  const bodyHtml = `
-    <div class="kv-grid cols-2">
-      <div class="kv-item">
-        <div class="kv-key">报告 A（基准）</div>
-        <div class="font-mono fw-600">${escapeHtml(a.id)}</div>
-        <div class="text-xs text-muted" style="margin-top:4px;">${escapeHtml(a.engine)} · ${escapeHtml(a.version)} · ${escapeHtml(a.hardware)}</div>
-      </div>
-      <div class="kv-item">
-        <div class="kv-key">报告 B（对比）</div>
-        <div class="font-mono fw-600">${escapeHtml(b.id)}</div>
-        <div class="text-xs text-muted" style="margin-top:4px;">${escapeHtml(b.engine)} · ${escapeHtml(b.version)} · ${escapeHtml(b.hardware)}</div>
-      </div>
-    </div>
-    ${allScenarioIds.length === 0 ? `<div class="card-l3 text-sm text-muted">所选两份真实报告均不含可逐项对比的 <code>scenarios[]</code> 压测指标。</div>` : `
-      <div class="card-l2">
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>压测场景</th>
-                <th class="col-num">A TTFT (ms)</th>
-                <th class="col-num">B TTFT (ms)</th>
-                <th class="col-num">A Output TPS</th>
-                <th class="col-num">B Output TPS</th>
-                <th class="col-num">TPS 变化</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${allScenarioIds.map((sid) => {
-                const sa = (a.scenarios || []).find((s) => s.scenarioId === sid);
-                const sb = (b.scenarios || []).find((s) => s.scenarioId === sid);
-                let deltaHtml = '<span class="text-subtle">—</span>';
-                if (sa?.outputTps && sb?.outputTps) {
-                  const pct = ((sb.outputTps - sa.outputTps) / sa.outputTps) * 100;
-                  const c = pct >= 0 ? 'var(--c-success-ink)' : 'var(--c-error-ink)';
-                  deltaHtml = `<span class="font-mono fw-500" style="color:${c};">${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span>`;
-                }
-                return `
-                  <tr>
-                    <td class="font-mono text-xs">${escapeHtml(sid)}</td>
-                    <td class="col-num">${fmtNum(sa?.ttftMeanMs)}</td>
-                    <td class="col-num">${fmtNum(sb?.ttftMeanMs)}</td>
-                    <td class="col-num">${fmtNum(sa?.outputTps)}</td>
-                    <td class="col-num">${fmtNum(sb?.outputTps)}</td>
-                    <td class="col-num">${deltaHtml}</td>
-                  </tr>
-                `;
-              }).join('')}
-            </tbody>
-          </table>
-        </div>
-      </div>
-    `}
-  `;
-
+  const allSids = Array.from(new Set([...(a.scenarios || []).map((s) => s.scenarioId), ...(b.scenarios || []).map((s) => s.scenarioId)]));
   return {
     size: 'xl',
     titleHtml: `<span>双报告真实指标对比</span> ${neutralTag(`${a.id} vs ${b.id}`)}`,
     tabs: [],
-    bodyHtml,
+    bodyHtml: `
+      <div class="kv-grid cols-2">
+        <div class="kv-item"><div class="kv-key">报告 A</div><div class="font-mono fw-600">${escapeHtml(a.id)}</div><div class="text-xs text-muted">${escapeHtml(a.engine)} · ${escapeHtml(a.version)}</div></div>
+        <div class="kv-item"><div class="kv-key">报告 B</div><div class="font-mono fw-600">${escapeHtml(b.id)}</div><div class="text-xs text-muted">${escapeHtml(b.engine)} · ${escapeHtml(b.version)}</div></div>
+      </div>
+      ${allSids.length ? `
+        <div class="card-l2">
+          <table class="data-table">
+            <thead><tr><th>场景</th><th class="col-num">A TTFT</th><th class="col-num">B TTFT</th><th class="col-num">A TPS</th><th class="col-num">B TPS</th><th class="col-num">TPS 变化</th></tr></thead>
+            <tbody>
+              ${allSids.map((sid) => {
+                const sa = (a.scenarios || []).find((s) => s.scenarioId === sid);
+                const sb = (b.scenarios || []).find((s) => s.scenarioId === sid);
+                let delta = '<span class="text-subtle">—</span>';
+                if (sa?.outputTps && sb?.outputTps) {
+                  const pct = ((sb.outputTps - sa.outputTps) / sa.outputTps) * 100;
+                  delta = `<span class="font-mono fw-500" style="color:${pct >= 0 ? 'var(--c-success-ink)' : 'var(--c-error-ink)'};">${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span>`;
+                }
+                return `<tr><td class="font-mono text-xs">${escapeHtml(sid)}</td><td class="col-num">${fmtNum(sa?.ttftMeanMs)}</td><td class="col-num">${fmtNum(sb?.ttftMeanMs)}</td><td class="col-num">${fmtNum(sa?.outputTps)}</td><td class="col-num">${fmtNum(sb?.outputTps)}</td><td class="col-num">${delta}</td></tr>`;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      ` : `<div class="card-l3 text-sm text-muted">所选两份报告均无 scenarios[] 压测指标。</div>`}
+    `,
     footerHtml: `<button type="button" class="btn" data-close-overlay="drawer">关闭</button>`,
   };
 }
 
-function buildIssueDrawer(ctx, d) {
-  const allIssues = [...ctx.user.userIssues, ...ctx.real.issues];
-  const item = allIssues.find((x) => x.id === d.id);
-  if (!item) return { titleHtml: '问题记录', size: 'lg', tabs: [], bodyHtml: '', footerHtml: '' };
+function buildImportReceiptDrawer() {
+  return {
+    size: 'md',
+    titleHtml: `<span>导入 Evalith Receipt JSON</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="field-group">
+        <label class="field-label">选择本地 Receipt JSON 文件</label>
+        <input type="file" id="receipt-file-input" accept=".json,application/json" class="input-field" style="padding:7px 10px;" />
+      </div>
+      <div class="field-group">
+        <label class="field-label">或直接粘贴原始 ReceiptV1 JSON 内容</label>
+        <textarea id="receipt-json-textarea" class="textarea-field font-mono" style="min-height:220px;" placeholder='{"schema_version": "evalith.receipt.v1", "run_id": "...", ...}'></textarea>
+      </div>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-submit-import-receipt="1">${icon('check', 14)} 解析并写入报告库</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
 
-  const bodyHtml = `
-    ${kvGrid([
-      { key: '问题编号', val: item.id, mono: true, copy: item.id },
-      { key: '状态', val: item.status },
-      { key: '记录日期', val: item.date || '—', mono: true },
-      { key: '所属阶段', val: item.stage || '—', mono: true },
-      { key: '服务器', val: item.server || '—', mono: true },
-      { key: '源文件', val: item.sourceFile || '本地新建（未写入仓库）', mono: true },
-    ], 3)}
-    <div class="card-l3">
-      <div class="text-sm fw-600" style="margin-bottom:6px;">问题现象摘要</div>
-      <div class="text-sm text-muted" style="line-height:22px;">${escapeHtml(item.summary || '—')}</div>
-    </div>
-    <div class="flex-row flex-wrap" style="gap:6px;">
-      ${(item.tags || []).map((t) => neutralTag(t)).join('')}
-    </div>
-  `;
+// ── Issue Detail & Form ──
 
+function buildIssueDetail(ctx, d) {
+  const item = ctx.data.issues.find((x) => x.id === d.id);
+  if (!item) return { titleHtml: '问题详情', size: 'lg', tabs: [], bodyHtml: '', footerHtml: '' };
   return {
     size: 'lg',
     titleHtml: `<span class="font-mono">${escapeHtml(item.id)}</span> ${statusTag(item.status, item.status === 'resolved' ? 'success' : 'warning')}`,
     tabs: [],
-    bodyHtml,
-    footerHtml: `<button type="button" class="btn" data-close-overlay="drawer">关闭</button>`,
+    bodyHtml: `
+      ${kvGrid([
+        { key: '问题编号', val: item.id, mono: true, copy: item.id },
+        { key: '状态', val: item.status },
+        { key: '日期', val: item.date || '—', mono: true },
+        { key: '阶段', val: item.stage || '—', mono: true },
+        { key: '服务器', val: item.server || '—', mono: true },
+        { key: '来源', val: item.source_file || 'xforge_db', mono: true },
+      ], 3)}
+      <div class="card-l3"><div class="text-sm fw-600" style="margin-bottom:6px;">问题标题</div><div class="text-sm">${escapeHtml(item.title)}</div></div>
+      <div class="card-l3"><div class="text-sm fw-600" style="margin-bottom:6px;">问题现象与根因摘要</div><div class="text-sm text-muted" style="white-space:pre-wrap;">${escapeHtml(item.summary || '—')}</div></div>
+      <div class="flex-row flex-wrap" style="gap:6px;">${(item.tags || []).map((t) => neutralTag(t)).join('')}</div>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-open-issue-form="${escapeHtml(item.id)}">编辑问题单</button>
+      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
+    `,
   };
 }
 
-function buildNewTaskDrawer(ctx, d) {
-  const allowedDevices = ctx.real.devices.filter((dev) => dev.allowed);
-  const allModelTypes = Array.from(new Set(ctx.real.supportMatrix.flatMap((m) => m.modelTypes)));
-
-  const form = d.form || {
-    deviceId: allowedDevices[0]?.id || '',
-    backend: 'sm120',
-    modelType: allModelTypes[0] || 'qwen4_moe',
-    customModelType: '',
-    modelPath: '',
-    baseImage: '',
-    precision: 'bf16',
-    worldSize: '1',
-    preflightResult: null,
-    enableDay0Agent: false,
-  };
-  d.form = form;
-
-  const effectiveModelType = form.modelType === '__custom__' ? (form.customModelType || '').trim() : form.modelType;
-
-  let preflightHtml = `<div class="card-l3 text-xs text-subtle">第一步依据真实 <code>XEngine/docs/guides/support-matrix.md</code> 校验当前 <code>backend × model_type × precision</code> 是否已有已验证 Runner。</div>`;
-  if (form.preflightResult) {
-    if (form.preflightResult.matched) {
-      preflightHtml = alertBanner({
-        tone: 'success',
-        title: `支持矩阵匹配通过：${form.preflightResult.runner}`,
-        fact: `已验证精度：${form.preflightResult.precisions.join(', ')}；World/PP：${form.preflightResult.world}；requires_vllm=${form.preflightResult.requiresVllm}。`,
-      });
-    } else {
-      preflightHtml = alertBanner({
-        tone: 'warning',
-        title: 'XEngine 支持矩阵未覆盖该组合（需 Day-0 Runner 支线）',
-        fact: `当前矩阵中未找到 backend=${form.backend} 且支持 model_type=${effectiveModelType || '(未填)'} / precision=${form.precision} 的已验证 Runner。`,
-        cause: 'XEngine 遵循 Fail-Loud 原则，启动前 capabilities 检查会直接拒绝未验证组合。',
-        actionText: '可勾选下方「启用 AI Day-0 StepRunner 支线」，并生成标准离线预检命令到目标服务器执行。',
-      });
-    }
-  }
-
-  const cmdPreview = `python3 -m xengine_worker.capabilities \\\n  --model-dir ${form.modelPath || '<MODEL_PATH>'} \\\n  --backend ${form.backend} \\\n  --world-size ${form.worldSize} \\\n  --pp-size 1 --json`;
-
-  const bodyHtml = `
-    ${alertBanner({
-      tone: 'info',
-      title: '草稿模式说明（未接入远端 SSH 调度后端）',
-      fact: '提交后仅保存为本地任务草稿并生成可复制的真实预检命令，不会伪造运行状态或虚假吞吐数据。',
-    })}
-
-    <div class="field-group">
-      <label class="field-label">1. 选择已授权服务器（来源：devices/README.md）</label>
-      <select class="select-ctrl" style="height:40px;" data-newtask-field="deviceId">
-        ${ctx.real.devices.map((dev) => `
-          <option value="${escapeHtml(dev.id)}" ${dev.id === form.deviceId ? 'selected' : ''} ${dev.allowed ? '' : 'disabled'}>
-            ${escapeHtml(dev.name)} · ${escapeHtml(dev.hardware)} [${escapeHtml(dev.authStatus)}]
-          </option>
-        `).join('')}
-      </select>
-    </div>
-
-    <div class="kv-grid cols-2">
-      <div class="field-group">
-        <label class="field-label">2. 目标 Backend</label>
-        <select class="select-ctrl" style="height:40px;" data-newtask-field="backend">
-          <option value="sm120" ${form.backend === 'sm120' ? 'selected' : ''}>sm120 (NVIDIA RTX 5090 / 6000D)</option>
-          <option value="sail" ${form.backend === 'sail' ? 'selected' : ''}>sail (T-Head PPU-ZW810E)</option>
-          <option value="ascend" ${form.backend === 'ascend' ? 'selected' : ''}>ascend (Huawei Ascend 910C)</option>
-          <option value="dcu" ${form.backend === 'dcu' ? 'selected' : ''}>dcu (Hygon DCU BW1000_H)</option>
-        </select>
-      </div>
-      <div class="field-group">
-        <label class="field-label">3. model_type (config.json)</label>
-        <select class="select-ctrl" style="height:40px;" data-newtask-field="modelType">
-          ${allModelTypes.map((mt) => `<option value="${escapeHtml(mt)}" ${form.modelType === mt ? 'selected' : ''}>${escapeHtml(mt)}</option>`).join('')}
-          <option value="__custom__" ${form.modelType === '__custom__' ? 'selected' : ''}>自定义 Day-0 新模型类型…</option>
-        </select>
-      </div>
-    </div>
-
-    ${form.modelType === '__custom__' ? `
-      <div class="field-group">
-        <label class="field-label">自定义 model_type 名称</label>
-        <input class="input-field font-mono" value="${escapeHtml(form.customModelType)}" data-newtask-field="customModelType" placeholder="例如：qwen4_new_arch" />
-      </div>
-    ` : ''}
-
-    <div class="kv-grid cols-2">
-      <div class="field-group">
-        <label class="field-label">精度</label>
-        <select class="select-ctrl" style="height:40px;" data-newtask-field="precision">
-          <option value="bf16" ${form.precision === 'bf16' ? 'selected' : ''}>bf16</option>
-          <option value="fp8" ${form.precision === 'fp8' ? 'selected' : ''}>fp8</option>
-          <option value="nvfp4" ${form.precision === 'nvfp4' ? 'selected' : ''}>nvfp4</option>
-          <option value="mxfp4" ${form.precision === 'mxfp4' ? 'selected' : ''}>mxfp4</option>
-        </select>
-      </div>
-      <div class="field-group">
-        <label class="field-label">World Size (TP)</label>
-        <select class="select-ctrl" style="height:40px;" data-newtask-field="worldSize">
-          ${['1', '2', '4', '8', '16'].map((w) => `<option value="${w}" ${form.worldSize === w ? 'selected' : ''}>TP=${w}</option>`).join('')}
-        </select>
-      </div>
-    </div>
-
-    <div class="field-group">
-      <label class="field-label">4. 模型权重路径（选填，用于生成真实预检命令）</label>
-      <input class="input-field font-mono" value="${escapeHtml(form.modelPath)}" data-newtask-field="modelPath" placeholder="/data/models/..." />
-    </div>
-
-    <div class="field-group">
-      <label class="field-label">5. 基础容器镜像（选填，例如 vllm/vllm-openai:v0.33.0）</label>
-      <input class="input-field font-mono" value="${escapeHtml(form.baseImage)}" data-newtask-field="baseImage" placeholder="留空或填写基础镜像坐标" />
-    </div>
-
-    <div class="flex-between card-l3">
-      <div>
-        <div class="text-sm fw-600">对照 XEngine 真实支持矩阵做预检</div>
-        <div class="text-xs text-subtle">依据 <code>XEngine/docs/guides/support-matrix.md</code> 13 条真实记录匹配</div>
-      </div>
-      <button type="button" class="btn" data-run-preflight="1">${icon('shieldCheck', 14)} 校验矩阵</button>
-    </div>
-
-    ${preflightHtml}
-
-    ${(form.preflightResult && !form.preflightResult.matched) ? `
-      <label class="card-l3 flex-row" style="cursor:pointer;">
-        <input type="checkbox" class="checkbox-ctrl" ${form.enableDay0Agent ? 'checked' : ''} data-newtask-check="enableDay0Agent" />
-        <span class="text-sm">标记为 Day-0 新模型任务（需要先编写 StepRunner 并对齐 HF Eager BF16 输出）</span>
-      </label>
-    ` : ''}
-
-    ${codeBlock({ title: '目标机真实预检命令', lang: 'bash', content: cmdPreview })}
-  `;
+function buildIssueForm(ctx, d) {
+  const existing = d.id && d.id !== 'new' ? ctx.data.issues.find((x) => x.id === d.id) : null;
+  const f = d.form || (existing ? {
+    title: existing.title,
+    status: existing.status,
+    stage: existing.stage,
+    server: existing.server,
+    tagsText: (existing.tags || []).join(', '),
+    summary: existing.summary,
+  } : {
+    title: '',
+    status: 'open',
+    stage: 'stage-eval',
+    server: '',
+    tagsText: 'xengine, evalith',
+    summary: '',
+  });
+  d.form = f;
 
   return {
-    size: 'lg',
-    titleHtml: `<span>新建任务草稿与矩阵预检</span> ${neutralTag('真实矩阵校验')}`,
+    size: 'md',
+    titleHtml: `<span>${existing ? `编辑问题单 ${existing.id}` : '新增问题单'}</span>`,
     tabs: [],
-    bodyHtml,
+    bodyHtml: `
+      <div class="field-group">
+        <label class="field-label">问题标题 *</label>
+        <input class="input-field" value="${escapeHtml(f.title)}" data-form-field="title" placeholder="简洁描述异常现象与定位" />
+      </div>
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">状态</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="status">
+            <option value="open" ${f.status === 'open' ? 'selected' : ''}>open (待排查)</option>
+            <option value="in-progress" ${f.status === 'in-progress' ? 'selected' : ''}>in-progress (修复中)</option>
+            <option value="resolved" ${f.status === 'resolved' ? 'selected' : ''}>resolved (已解决)</option>
+            <option value="wontfix" ${f.status === 'wontfix' ? 'selected' : ''}>wontfix (已知限制)</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">所属阶段</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.stage)}" data-form-field="stage" placeholder="stage-eval / stage-evolve" />
+        </div>
+      </div>
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">服务器</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.server)}" data-form-field="server" placeholder="bodesi-102" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">标签（逗号分隔）</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.tagsText)}" data-form-field="tagsText" placeholder="sm120, qwen3.5, accuracy" />
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">问题现象与复现详情</label>
+        <textarea class="textarea-field" style="min-height:130px;" data-form-field="summary">${escapeHtml(f.summary)}</textarea>
+      </div>
+    `,
     footerHtml: `
-      <button type="button" class="btn btn-primary" data-create-task-submit="1">${icon('plus', 14)} 保存本地任务草稿</button>
-      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
+      <button type="button" class="btn btn-primary" data-submit-issue="${existing ? escapeHtml(existing.id) : 'new'}">${icon('check', 14)} ${existing ? '保存修改' : '确认创建'}</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
     `,
   };
 }

@@ -7,3 +7,10 @@ dist/
 .env.local
 .vscode/
 .idea/
+.venv/
+__pycache__/
+*.pyc
+data/*.db
+data/*.db-shm
+data/*.db-wal
+

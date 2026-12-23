@@ -1,4 +1,4 @@
-// Page 6: 镜像交付中心 — Honest Empty Release Registry + Real XEngine Dockerfiles Inventory
+// 镜像与部署模板中心 — Honest Empty OCI Releases + Real XEngine Dockerfiles
 import { icon } from '../components/icons.js';
 import {
   alertBanner,
@@ -9,77 +9,51 @@ import {
 } from '../components/primitives.js';
 
 export function renderReleases(ctx) {
-  const dockerfiles = ctx.real.dockerfiles;
-  const signedReceipts = ctx.real.receipts.filter((r) => ctx.user.signoffs[r.id]?.status === 'approved');
+  const dockerfiles = ctx.data.dockerfiles;
+  const signedCount = ctx.data.receipts.filter((r) => r.signoff?.status === 'approved').length;
 
   return `
     <div class="page-subnav">
       <div class="flex-row flex-wrap">
-        <span class="text-sm fw-600">镜像交付中心</span>
-        ${statusTag('已推送 OCI 镜像 0 个', 'neutral', false)}
-        ${statusTag(`真实 Dockerfile 模板 ${dockerfiles.length}`, 'navy', false)}
+        <span class="text-sm fw-600">镜像交付中心（第二阶段接入构建流水线）</span>
+        ${statusTag('已发布镜像 0', 'neutral', false)}
+        ${statusTag(`已签核报告 ${signedCount}`, signedCount ? 'success' : 'neutral', false)}
       </div>
       <div class="flex-row">
-        <button type="button" class="btn btn-primary" data-nav="review">${icon('review', 14)} 前往人工验收台签核</button>
+        <button type="button" class="btn btn-primary" data-nav="review">${icon('review', 14)} 去人工验收台签核</button>
       </div>
     </div>
 
     <div class="page-body">
       ${alertBanner({
         tone: 'info',
-        title: '尚未连接镜像构建与 OCI 仓库后端（不伪造虚假镜像坐标或 Digest）',
-        fact: '当前已构建并推送至仓库的成品镜像为 0 个；接入 XEngine/scripts/publish_release_image.py 与私仓后，此处将列出真实带 sha256 校验的镜像资产。',
-        actionText: '下方列出 XEngine 仓库中真实存在的 6 份多后端 Dockerfile 构建模板，以及您在本地完成人工签核的 Receipt 清单。',
+        title: '第二阶段将对接 publish_release_image.py 与 bundle.py',
+        fact: '当前未推送任何正式 OCI 镜像，页面不伪造镜像 Digest 或下载链接；下方展示 XEngine 仓库真实存在的 6 份后端构建模板。',
       })}
 
       <div class="card-l2">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">已发布 OCI 镜像清单（0）</h2>
-            <p class="card-subtitle">仅当后端完成隐私扫描、许可边界校验并成功推送后显示</p>
-          </div>
-        </div>
+        <div class="card-header"><h2 class="card-title">已发布成品镜像（0）</h2></div>
         ${emptyState({
-          title: '尚无已发布的成品镜像',
-          description: signedReceipts.length
-            ? `您当前已在本地签核通过 ${signedReceipts.length} 份真实报告，待接入后端构建服务后即可触发 publish_release_image.py 产出真实镜像。`
-            : '请先在「人工验收台」完成版本签核，待后端构建流水线接入后即可在此导出真实镜像与部署包。',
+          title: '尚无已构建发布的成品镜像',
+          description: '完成第二阶段任务编排与仓库构建对接后，通过人工签核的候选版本可在此一键构建并导出 OCI 坐标与 docker-compose 部署包。',
         })}
       </div>
 
       <div class="card-l2">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">XEngine 真实后端构建模板（来源：XEngine/deploy/docker/）</h2>
-            <p class="card-subtitle">直接扫描自 XEngine 仓库，用于后续自动化镜像构建</p>
-          </div>
-        </div>
+        <div class="card-header"><h2 class="card-title">XEngine 真实后端 Dockerfile 清单 (${dockerfiles.length})</h2></div>
         <div class="table-scroll">
           <table class="data-table">
-            <thead>
-              <tr>
-                <th>Dockerfile</th>
-                <th>目标后端</th>
-                <th>基础镜像声明 (首条 FROM)</th>
-                <th class="col-num">文件行数</th>
-                <th class="col-actions">标准构建命令</th>
-              </tr>
-            </thead>
+            <thead><tr><th>Dockerfile</th><th>后端</th><th>首条 FROM 基础镜像</th><th class="col-num">行数</th><th class="col-actions">命令</th></tr></thead>
             <tbody>
               ${dockerfiles.map((df) => {
-                const buildCmd = `python3 XEngine/scripts/publish_release_image.py --backend ${df.backend}`;
+                const cmd = `python3 XEngine/scripts/publish_release_image.py --backend ${df.backend}`;
                 return `
                   <tr>
-                    <td>
-                      <div class="font-mono fw-500">${escapeHtml(df.name)}</div>
-                      <div class="cell-sub font-mono">${escapeHtml(df.path)}</div>
-                    </td>
+                    <td><div class="font-mono fw-500">${escapeHtml(df.name)}</div><div class="cell-sub font-mono">${escapeHtml(df.path)}</div></td>
                     <td>${neutralTag(df.backend)}</td>
                     <td class="font-mono text-xs text-muted">${escapeHtml(df.baseFrom || '—')}</td>
                     <td class="col-num">${df.lineCount}</td>
-                    <td class="col-actions">
-                      <button type="button" class="btn btn-sm" data-copy="${escapeHtml(buildCmd)}">${icon('copy', 13)} 复制构建命令</button>
-                    </td>
+                    <td class="col-actions"><button type="button" class="btn btn-sm" data-copy="${escapeHtml(cmd)}">${icon('copy', 13)} 复制构建命令</button></td>
                   </tr>
                 `;
               }).join('')}

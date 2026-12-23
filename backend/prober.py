@@ -1,0 +1,387 @@
+"""Real local/SSH machine telemetry prober and model weight metadata inspector.
+
+Zero fabricated metrics: every returned field comes directly from executing read-only
+commands against the target machine or parsing real config/safetensors files on disk.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import shlex
+import subprocess
+from typing import Any
+
+
+def _run_remote_or_local(machine: dict[str, Any], remote_cmd: str, timeout_s: int = 20) -> tuple[bool, str, str]:
+    mode = machine.get("connection_mode", "ssh")
+    if mode == "local":
+        cmd = ["bash", "-lc", remote_cmd]
+    else:
+        host = (machine.get("ssh_host") or "").strip()
+        if not host:
+            return False, "", "SSH 主机地址为空，请先编辑算力机器填写 ssh_host"
+        port = int(machine.get("ssh_port") or 22)
+        user = (machine.get("ssh_user") or "").strip()
+        key_path = (machine.get("ssh_key_path") or "").strip()
+
+        target = f"{user}@{host}" if user else host
+        cmd = [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=6",
+            "-o", "StrictHostKeyChecking=accept-new",
+        ]
+        if port != 22:
+            cmd += ["-p", str(port)]
+        if key_path:
+            cmd += ["-i", key_path]
+        cmd += [target, remote_cmd]
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if proc.returncode == 0:
+            return True, proc.stdout.strip(), proc.stderr.strip()
+        err = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+        return False, proc.stdout.strip(), err
+    except subprocess.TimeoutExpired:
+        return False, "", f"执行超时（>{timeout_s}s）"
+    except FileNotFoundError as exc:
+        return False, "", f"缺少命令依赖：{exc}"
+    except Exception as exc:
+        return False, "", str(exc)
+
+
+MACHINE_PROBE_PY = r'''
+import json, os, platform, shutil, subprocess
+
+def run(cmd):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+        return p.returncode == 0, p.stdout.strip()
+    except Exception:
+        return False, ""
+
+info = {
+    "hostname": platform.node(),
+    "arch": platform.machine(),
+    "cpuCount": os.cpu_count(),
+    "memTotalGiB": None,
+    "acceleratorTool": None,
+    "driverVersion": None,
+    "gpus": [],
+    "processes": [],
+}
+
+try:
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemTotal:"):
+                kb = int(line.split()[1])
+                info["memTotalGiB"] = round(kb / 1024 / 1024, 1)
+                break
+except Exception:
+    pass
+
+if shutil.which("nvidia-smi"):
+    info["acceleratorTool"] = "nvidia-smi"
+    ok, out = run([
+        "nvidia-smi",
+        "--query-gpu=index,name,memory.total,memory.used,memory.free,temperature.gpu,utilization.gpu,driver_version",
+        "--format=csv,noheader,nounits",
+    ])
+    if ok and out:
+        for line in out.splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) >= 8:
+                info["driverVersion"] = parts[7]
+                info["gpus"].append({
+                    "index": int(parts[0]),
+                    "name": parts[1],
+                    "memTotalMiB": int(float(parts[2])),
+                    "memUsedMiB": int(float(parts[3])),
+                    "memFreeMiB": int(float(parts[4])),
+                    "tempC": int(float(parts[5])) if parts[5] not in ("N/A", "[N/A]") else None,
+                    "utilPct": int(float(parts[6])) if parts[6] not in ("N/A", "[N/A]") else None,
+                })
+    ok_p, out_p = run([
+        "nvidia-smi",
+        "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+        "--format=csv,noheader,nounits",
+    ])
+    if ok_p and out_p:
+        for line in out_p.splitlines()[:20]:
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) >= 4:
+                info["processes"].append({
+                    "pid": parts[1],
+                    "name": parts[2],
+                    "usedMemMiB": parts[3],
+                })
+elif shutil.which("npu-smi"):
+    info["acceleratorTool"] = "npu-smi"
+    ok, out = run(["npu-smi", "info", "-l"])
+    if ok:
+        info["rawSummary"] = out[:1200]
+elif shutil.which("hy-smi"):
+    info["acceleratorTool"] = "hy-smi"
+    ok, out = run(["hy-smi", "--showproductname"])
+    if ok:
+        info["rawSummary"] = out[:1200]
+elif shutil.which("ppu-smi"):
+    info["acceleratorTool"] = "ppu-smi"
+    ok, out = run(["ppu-smi", "-L"])
+    if ok:
+        info["rawSummary"] = out[:1200]
+
+print(json.dumps(info, ensure_ascii=False))
+'''
+
+
+WEIGHT_INSPECT_PY = r'''
+import json, os, sys
+from pathlib import Path
+
+target = Path(sys.argv[1])
+if not target.exists():
+    print(json.dumps({"error": f"目录不存在: {target}"}, ensure_ascii=False))
+    sys.exit(2)
+if not target.is_dir():
+    print(json.dumps({"error": f"路径不是目录: {target}"}, ensure_ascii=False))
+    sys.exit(2)
+
+def load_json(name):
+    p = target / name
+    if not p.exists():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception as e:
+        return {"_parse_error": str(e)}
+
+cfg = load_json("config.json")
+tok = load_json("tokenizer_config.json")
+gen = load_json("generation_config.json")
+idx = load_json("model.safetensors.index.json")
+
+safetensors = sorted(target.glob("*.safetensors"))
+bin_files = sorted(target.glob("*.bin"))
+weight_files = safetensors if safetensors else bin_files
+total_weight_bytes = sum(f.stat().st_size for f in weight_files if f.is_file())
+total_dir_bytes = sum(f.stat().st_size for f in target.iterdir() if f.is_file())
+
+missing_shards = []
+tensor_count = None
+if isinstance(idx, dict) and isinstance(idx.get("weight_map"), dict):
+    wmap = idx["weight_map"]
+    tensor_count = len(wmap)
+    expected_shards = sorted(set(wmap.values()))
+    existing_names = {f.name for f in target.iterdir() if f.is_file()}
+    missing_shards = [s for s in expected_shards if s not in existing_names]
+
+# Extract text_config if multimodal wrapper
+text_cfg = cfg.get("text_config") if isinstance(cfg, dict) and isinstance(cfg.get("text_config"), dict) else (cfg if isinstance(cfg, dict) else {})
+quant_cfg = (cfg or {}).get("quantization_config") or (text_cfg or {}).get("quantization_config")
+
+# Detect precision/quantization
+dtype_raw = (text_cfg or {}).get("torch_dtype") or (cfg or {}).get("torch_dtype") or (text_cfg or {}).get("dtype")
+quant_method = None
+if isinstance(quant_cfg, dict):
+    quant_method = quant_cfg.get("quant_method") or quant_cfg.get("quant_algo") or quant_cfg.get("format")
+
+# Detect multimodal & attention structure
+has_vision = bool(isinstance(cfg, dict) and (cfg.get("vision_config") or cfg.get("visual") or "VL" in " ".join(cfg.get("architectures") or [])))
+layer_types = (text_cfg or {}).get("layer_types") or []
+has_linear_attn = bool(
+    (text_cfg or {}).get("linear_num_key_heads")
+    or any("linear" in str(t).lower() or "gdn" in str(t).lower() for t in layer_types)
+)
+has_mla = bool((text_cfg or {}).get("kv_lora_rank") or (text_cfg or {}).get("q_lora_rank"))
+num_experts = (text_cfg or {}).get("num_experts") or (text_cfg or {}).get("n_routed_experts") or (text_cfg or {}).get("num_local_experts")
+experts_per_tok = (text_cfg or {}).get("num_experts_per_tok")
+
+# Chat template & tool call hints
+chat_tpl = (tok or {}).get("chat_template") if isinstance(tok, dict) else None
+chat_tpl_str = str(chat_tpl) if chat_tpl else ""
+tool_hints = []
+if "<tool_call>" in chat_tpl_str:
+    tool_hints.append("<tool_call>")
+if "<function=" in chat_tpl_str:
+    tool_hints.append("<function=>")
+if "tools" in chat_tpl_str:
+    tool_hints.append("tools_var")
+
+result = {
+    "path": str(target),
+    "hasConfigJson": cfg is not None,
+    "modelType": (cfg or {}).get("model_type") if isinstance(cfg, dict) else None,
+    "textModelType": (text_cfg or {}).get("model_type") if isinstance(text_cfg, dict) else None,
+    "architectures": (cfg or {}).get("architectures") if isinstance(cfg, dict) else [],
+    "torchDtype": dtype_raw,
+    "quantMethod": quant_method,
+    "quantConfig": quant_cfg,
+    "numHiddenLayers": (text_cfg or {}).get("num_hidden_layers"),
+    "hiddenSize": (text_cfg or {}).get("hidden_size"),
+    "numAttentionHeads": (text_cfg or {}).get("num_attention_heads"),
+    "numKeyValueHeads": (text_cfg or {}).get("num_key_value_heads"),
+    "intermediateSize": (text_cfg or {}).get("intermediate_size"),
+    "vocabSize": (text_cfg or {}).get("vocab_size"),
+    "maxPositionEmbeddings": (text_cfg or {}).get("max_position_embeddings"),
+    "numExperts": num_experts,
+    "expertsPerTok": experts_per_tok,
+    "hasVision": has_vision,
+    "hasLinearAttention": has_linear_attn,
+    "hasMla": has_mla,
+    "weightFormat": "safetensors" if safetensors else ("pytorch_bin" if bin_files else "none"),
+    "shardCount": len(weight_files),
+    "tensorCount": tensor_count,
+    "missingShards": missing_shards,
+    "totalWeightGiB": round(total_weight_bytes / (1024 ** 3), 2),
+    "totalDirGiB": round(total_dir_bytes / (1024 ** 3), 2),
+    "tokenizerClass": (tok or {}).get("tokenizer_class") if isinstance(tok, dict) else None,
+    "hasChatTemplate": bool(chat_tpl),
+    "toolCallHints": tool_hints,
+    "generationEos": (gen or {}).get("eos_token_id") if isinstance(gen, dict) else None,
+}
+print(json.dumps(result, ensure_ascii=False))
+'''
+
+
+SCAN_WEIGHTS_PY = r'''
+import json, sys
+from pathlib import Path
+
+base = Path(sys.argv[1])
+if not base.exists() or not base.is_dir():
+    print(json.dumps({"error": f"扫描目录不存在: {base}"}, ensure_ascii=False))
+    sys.exit(2)
+
+found = []
+seen = set()
+
+def inspect_dir(child, rel_name):
+    cfg_path = child / "config.json"
+    if not cfg_path.exists():
+        return False
+    rp = str(child)
+    if rp in seen:
+        return True
+    seen.add(rp)
+    model_type = None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        model_type = cfg.get("model_type")
+    except Exception:
+        pass
+    shards = list(child.glob("*.safetensors")) or list(child.glob("*.bin"))
+    size_gib = round(sum(f.stat().st_size for f in shards if f.is_file()) / (1024 ** 3), 2)
+    found.append({
+        "name": rel_name,
+        "path": rp,
+        "modelType": model_type,
+        "shardCount": len(shards),
+        "sizeGiB": size_gib,
+    })
+    return True
+
+for child in sorted(base.iterdir()):
+    if not child.is_dir():
+        continue
+    if inspect_dir(child, child.name):
+        continue
+    for sub in sorted(child.iterdir()):
+        if sub.is_dir():
+            inspect_dir(sub, f"{child.name}/{sub.name}")
+
+print(json.dumps({"baseDir": str(base), "items": found}, ensure_ascii=False))
+'''
+
+
+def _encoded_python_cmd(script: str, args: list[str] | None = None) -> str:
+    b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    arg_str = " ".join(shlex.quote(a) for a in (args or []))
+    return f'python3 -c \'import base64,sys; exec(base64.b64decode("{b64}"))\' {arg_str}'.strip()
+
+
+def probe_machine(machine: dict[str, Any]) -> tuple[bool, dict[str, Any] | None, str]:
+    if machine.get("auth_status") == "forbidden":
+        return False, None, "该算力机器授权状态为「禁止使用」，平台已拒绝连接与探测。"
+    cmd = _encoded_python_cmd(MACHINE_PROBE_PY)
+    ok, out, err = _run_remote_or_local(machine, cmd, timeout_s=15)
+    if not ok:
+        return False, None, err
+    try:
+        return True, json.loads(out), ""
+    except Exception as exc:
+        return False, None, f"解析探测输出失败：{exc}"
+
+
+def inspect_weight(
+    machine: dict[str, Any],
+    weight_path: str,
+    support_matrix: list[dict[str, Any]],
+) -> tuple[bool, dict[str, Any] | None, str]:
+    if machine.get("auth_status") == "forbidden":
+        return False, None, "目标算力机器授权状态为「禁止使用」，已阻断远端读取。"
+    cmd = _encoded_python_cmd(WEIGHT_INSPECT_PY, [weight_path])
+    ok, out, err = _run_remote_or_local(machine, cmd, timeout_s=20)
+    if not ok:
+        try:
+            parsed_err = json.loads(out)
+            if "error" in parsed_err:
+                return False, None, parsed_err["error"]
+        except Exception:
+            pass
+        return False, None, err
+    try:
+        meta = json.loads(out)
+    except Exception as exc:
+        return False, None, f"解析权重信息 JSON 失败：{exc}"
+
+    # Match against authoritative XEngine support matrix
+    candidate_types = [t for t in (meta.get("modelType"), meta.get("textModelType")) if t]
+    backend = machine.get("backend", "sm120")
+    matched_rows = [
+        row for row in support_matrix
+        if row.get("backend") == backend
+        and any(ct in (row.get("modelTypes") or []) for ct in candidate_types)
+    ]
+    all_backend_matches = [
+        row for row in support_matrix
+        if any(ct in (row.get("modelTypes") or []) for ct in candidate_types)
+    ]
+
+    weight_gib = meta.get("totalWeightGiB") or 0
+    meta["xengineCompatibility"] = {
+        "targetBackend": backend,
+        "matchedOnTargetBackend": len(matched_rows) > 0,
+        "matchedRunners": [r["runner"] for r in matched_rows],
+        "matchedPrecisions": sorted({p for r in matched_rows for p in (r.get("precisions") or [])}),
+        "matchedOtherBackends": sorted({r["backend"] for r in all_backend_matches if r.get("backend") != backend}),
+        "needsDay0Runner": len(matched_rows) == 0,
+        "estimatedMinVramGiB": round(weight_gib * 1.25, 1) if weight_gib > 0 else None,
+    }
+    return True, meta, ""
+
+
+def scan_weights_on_machine(machine: dict[str, Any], base_dir: str) -> tuple[bool, dict[str, Any] | None, str]:
+    if machine.get("auth_status") == "forbidden":
+        return False, None, "目标算力机器授权状态为「禁止使用」，已阻断扫描。"
+    cmd = _encoded_python_cmd(SCAN_WEIGHTS_PY, [base_dir])
+    ok, out, err = _run_remote_or_local(machine, cmd, timeout_s=20)
+    if not ok:
+        try:
+            parsed_err = json.loads(out)
+            if "error" in parsed_err:
+                return False, None, parsed_err["error"]
+        except Exception:
+            pass
+        return False, None, err
+    try:
+        return True, json.loads(out), ""
+    except Exception as exc:
+        return False, None, f"解析目录扫描结果失败：{exc}"

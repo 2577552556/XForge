@@ -1,9 +1,11 @@
-// 核心串联页：优化前准备 / 优化后回归验收流水线 + 受管沙箱生命周期管理
+// 核心串联页：优化前准备 / 优化后回归验收流水线 + 独立新建子页面 (#tasks/new) + 受管沙箱生命周期管理
 import { icon } from '../components/icons.js';
 import {
+  alertBanner,
   emptyState,
   escapeHtml,
   fmtDate,
+  kvGrid,
   neutralTag,
   statusTag,
 } from '../components/primitives.js';
@@ -17,6 +19,33 @@ const MODE_LABELS = {
   evalith_verify: '③ 优化后 · 回归验收',
   evolve_and_verify: '③ 优化后 · 回归验收',
 };
+
+const MODE_CARDS = [
+  {
+    id: 'deploy_preflight',
+    badge: '阶段 ① · 优化前',
+    title: '部署可行性离线预检',
+    desc: '锁 SHA → 同步 XEngine 源码 → 挂载覆写执行 capabilities --json，判定原生支持或需 Day-0 Runner（不占卡、不启容器）。',
+    defaultNameSuffix: '部署预检',
+    defaultKeepSandbox: false,
+  },
+  {
+    id: 'baseline_capture',
+    badge: '阶段 ② · 优化前',
+    title: '建立优化前基线',
+    desc: '预检 → 空闲卡拉受管沙箱 → 跑 Evalith 门控与压测（+ 可选概率指纹）→ 永久入库并自动标记为同硬件×模型基线。',
+    defaultNameSuffix: '优化前基线',
+    defaultKeepSandbox: false,
+  },
+  {
+    id: 'candidate_verify',
+    badge: '阶段 ③ · 优化后',
+    title: '优化后回归验收',
+    desc: '拉全新冷容器 → 下发基线作为 --incumbent 跑同口径 Evalith 对比 → 保留沙箱在线并推入「人工验收台」直测签核。',
+    defaultNameSuffix: '优化后回归验收',
+    defaultKeepSandbox: true,
+  },
+];
 
 function taskStatusTag(st) {
   const map = {
@@ -49,7 +78,393 @@ function sandboxStatusTag(s) {
   return statusTag(lbl, tone, true);
 }
 
+export function initTaskForm(ctx) {
+  const allowedMachines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
+  const weights = ctx.data.weights || [];
+  const images = ctx.data.baseImages || [];
+  const cvs = ctx.data.componentVersions || [];
+  const runningSandboxes = (ctx.data.sandboxes || []).filter((s) => s.status === 'running');
+  const baselines = (ctx.data.receipts || []).filter((r) => r.isAgentBaseline || r.phaseTag === 'baseline');
+  const defComp = (c) => (cvs.find((v) => v.component === c && v.is_default) || cvs.find((v) => v.component === c))?.id || '';
+  const defWeight = weights[0];
+  const defMachine = allowedMachines.find((m) => m.id === defWeight?.machine_id) || allowedMachines[0];
+  const gpus = defMachine?.last_probe?.gpus || [];
+  const firstFreeGpu = gpus.find((g) => (g.memUsedMiB || 0) < 1024);
+
+  const defaultMode = baselines.length > 0 ? 'candidate_verify' : 'baseline_capture';
+  const modeMeta = MODE_CARDS.find((c) => c.id === defaultMode);
+
+  ctx.ui.taskForm = {
+    name: defWeight ? `${defWeight.name} · ${modeMeta.defaultNameSuffix}` : `新建${modeMeta.defaultNameSuffix}任务`,
+    nameTouched: false,
+    task_mode: defaultMode,
+    machine_id: defMachine?.id || '',
+    gpu_indices: firstFreeGpu ? String(firstFreeGpu.index) : '0',
+    weight_id: defWeight?.id || '',
+    base_image_id: (images.find((i) => i.is_default) || images[0])?.id || '',
+    xengine_version_id: defComp('xengine'),
+    evolith_version_id: defComp('evolith'),
+    evalith_version_id: defComp('evalith'),
+    suite_id: 'quick_smoke',
+    baseline_receipt_id: baselines[0]?.id || '',
+    sandbox_source: 'auto',
+    sandbox_id: runningSandboxes[0]?.id || '',
+    sandbox_endpoint: '',
+    keep_sandbox_for_review: modeMeta.defaultKeepSandbox,
+    enable_logprob_probe: false,
+    enable_greedy_probe: false,
+    max_model_len: '32768',
+    kv_cache_dtype: 'auto',
+    auto_stop_hours: '4',
+    extra_args: '',
+  };
+  return ctx.ui.taskForm;
+}
+
+function renderTaskCreateSubpage(ctx) {
+  const f = ctx.ui.taskForm || initTaskForm(ctx);
+  const allowedMachines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
+  const weights = ctx.data.weights || [];
+  const images = ctx.data.baseImages || [];
+  const cvs = ctx.data.componentVersions || [];
+  const suites = ctx.data.evalithSuites || [];
+  const runningSandboxes = (ctx.data.sandboxes || []).filter((s) => s.status === 'running');
+  const receipts = ctx.data.receipts || [];
+
+  const selMachine = allowedMachines.find((m) => m.id === f.machine_id);
+  const gpus = selMachine?.last_probe?.gpus || [];
+  const selectedGpuSet = new Set((f.gpu_indices || '').split(',').map((s) => s.trim()).filter(Boolean));
+  const machineWeights = weights.filter((w) => w.machine_id === f.machine_id);
+  const selWeight = weights.find((w) => w.id === f.weight_id);
+  const selImage = images.find((i) => i.id === f.base_image_id);
+  const selSuite = suites.find((s) => s.id === f.suite_id);
+  const selXe = cvs.find((v) => v.id === f.xengine_version_id);
+  const selEv = cvs.find((v) => v.id === f.evalith_version_id);
+  const selBaseline = receipts.find((r) => r.id === f.baseline_receipt_id);
+  const isEvalMode = f.task_mode !== 'deploy_preflight';
+  const canSubmit = Boolean(f.name?.trim() && f.machine_id && f.weight_id);
+
+  const planSteps = f.task_mode === 'deploy_preflight'
+    ? [
+      '1. 锁定 XEngine / Evalith 精确 Commit SHA',
+      '2. 控制面缓存直传并检出至目标机 /data/xforge-work/runs/<id>',
+      '3. 挂载最新 worker 执行 xengine_worker.capabilities --json',
+      '4. 输出「可直接部署 / 参数超界 / Day-0 需写 Runner」结论',
+    ]
+    : f.task_mode === 'baseline_capture'
+      ? [
+        '1. 锁定三组件 SHA 并隔离检出源码至目标机',
+        '2. 执行 XEngine 离线部署可行性预检',
+        f.sandbox_source === 'auto' ? `3. 在空闲 GPU [${f.gpu_indices}] 拉起受管沙箱并等待 /ready` : '3. 校验所选沙箱端点 /v1/models 就绪',
+        `4. 执行锁定版 evalith run (${f.suite_id}) 生成基线 ReceiptV1`,
+        f.keep_sandbox_for_review ? '5. 自动标记为基线并保留沙箱供人工复核' : '5. 自动标记为基线并销毁沙箱释放 GPU',
+      ]
+      : [
+        '1. 锁定三组件 SHA 并隔离检出优化后源码至目标机',
+        '2. 执行 XEngine 离线部署可行性预检',
+        f.sandbox_source === 'auto' ? `3. 在空闲 GPU [${f.gpu_indices}] 拉起全新冷容器沙箱` : '3. 校验所选沙箱端点 /v1/models 就绪',
+        `4. 下发基线 JSON 执行 evalith run (${f.suite_id}) 对比并输出 Verdict`,
+        '5. 报告入库、保持沙箱在线并推送至「人工验收台」直测签核',
+      ];
+
+  return `
+    <div class="page-subnav">
+      <div class="flex-row flex-wrap">
+        <button type="button" class="btn btn-sm" data-close-task-create="1">← 返回任务列表</button>
+        <span class="text-sm fw-600">新建并启动验证任务</span>
+        ${neutralTag('真实 SSH 隔离执行')}
+      </div>
+      <div class="flex-row">
+        <button type="button" class="btn btn-primary" ${canSubmit ? '' : 'disabled'} data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>
+        <button type="button" class="btn" data-close-task-create="1">取消</button>
+      </div>
+    </div>
+
+    <div class="page-body">
+      ${allowedMachines.length === 0 || weights.length === 0 ? alertBanner({
+        tone: 'warning',
+        title: '资产尚未就绪，暂无法启动任务',
+        fact: '请先在左侧「资产筹备」完成至少 1 台可用算力机器与 1 个模型权重的登记。',
+      }) : ''}
+
+      <div class="grid-bento-12">
+        <!-- 左 8 列：完整结构化配置卡片 -->
+        <div class="span-8 flex-col" style="gap:16px;">
+          <!-- 1. 任务阶段与名称 -->
+          <div class="card-l2-padded flex-col" style="gap:14px;">
+            <div class="flex-between flex-wrap">
+              <div>
+                <h2 class="card-title">1. 选择执行阶段与任务名称</h2>
+                <p class="card-subtitle">先明确本次属于「优化前准备（预检/立基线）」还是「优化后回归验收」</p>
+              </div>
+            </div>
+            <div class="kv-grid cols-3">
+              ${MODE_CARDS.map((mc) => {
+                const active = f.task_mode === mc.id;
+                return `
+                  <button type="button" class="card-l4 ${active ? 'selected' : ''}" style="text-align:left;cursor:pointer;padding:12px;display:flex;flex-direction:column;gap:6px;" data-select-task-mode="${mc.id}">
+                    <div class="flex-between">
+                      <span class="text-xs fw-600">${escapeHtml(mc.badge)}</span>
+                      ${active ? statusTag('已选', 'navy', false) : ''}
+                    </div>
+                    <div class="text-sm fw-600">${escapeHtml(mc.title)}</div>
+                    <div class="text-xs text-muted" style="line-height:1.5;">${escapeHtml(mc.desc)}</div>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+            <div class="field-group">
+              <label class="field-label">任务名称 *</label>
+              <input class="input-field" value="${escapeHtml(f.name)}" data-task-field="name" placeholder="例如：MiMo-9B · 优化前基线" />
+            </div>
+          </div>
+
+          <!-- 2. 算力机器、空闲 GPU 与模型权重 -->
+          <div class="card-l2-padded flex-col" style="gap:14px;">
+            <div>
+              <h2 class="card-title">2. 算力机器、空闲 GPU 与模型权重</h2>
+              <p class="card-subtitle">自动拦截已标记「禁止使用」的机器；启动受管沙箱前将二次核验卡槽空闲显存</p>
+            </div>
+            <div class="kv-grid cols-2">
+              <div class="field-group">
+                <label class="field-label">目标算力机器 *</label>
+                <select class="select-ctrl" style="height:40px;" data-task-field="machine_id">
+                  ${allowedMachines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>${escapeHtml(m.name)} · ${escapeHtml(m.hardware_summary || m.backend)}</option>`).join('')}
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label">指定 GPU 卡号（逗号分隔，自动推导 world_size）*</label>
+                <input class="input-field font-mono" value="${escapeHtml(f.gpu_indices)}" data-task-field="gpu_indices" placeholder="1 或 1,2" />
+              </div>
+            </div>
+
+            ${gpus.length ? `
+              <div class="card-l3 flex-col" style="gap:8px;">
+                <div class="flex-between">
+                  <span class="text-xs fw-600">点击快捷勾选 / 取消 GPU 卡槽（基于最近一次真实探测）</span>
+                  <span class="text-xs text-subtle font-mono">已选：GPU [${escapeHtml(f.gpu_indices || '未选')}] · TP=${Math.max(1, selectedGpuSet.size)}</span>
+                </div>
+                <div class="flex-row flex-wrap" style="gap:8px;">
+                  ${gpus.map((g) => {
+                    const isSelected = selectedGpuSet.has(String(g.index));
+                    const isBusy = (g.memUsedMiB || 0) > 4096;
+                    return `
+                      <button type="button" class="card-l4 ${isSelected ? 'selected' : ''}" style="padding:6px 10px;cursor:pointer;min-width:132px;text-align:left;" data-toggle-task-gpu="${g.index}">
+                        <div class="flex-between">
+                          <span class="font-mono text-xs fw-600">GPU ${g.index}</span>
+                          ${isBusy ? statusTag('占用', 'warning', false) : statusTag('空闲', 'success', false)}
+                        </div>
+                        <div class="font-mono text-xs text-subtle" style="margin-top:2px;">${g.memUsedMiB}/${g.memTotalMiB} MiB · ${g.tempC ?? '—'}°C</div>
+                      </button>
+                    `;
+                  }).join('')}
+                </div>
+              </div>
+            ` : ''}
+
+            <div class="kv-grid cols-2">
+              <div class="field-group">
+                <label class="field-label">模型权重 *</label>
+                <select class="select-ctrl" style="height:40px;" data-task-field="weight_id">
+                  ${(machineWeights.length ? machineWeights : weights).map((w) => `<option value="${escapeHtml(w.id)}" ${f.weight_id === w.id ? 'selected' : ''}>${escapeHtml(w.name)} (${escapeHtml(w.metadata?.modelType || '未解析')})</option>`).join('')}
+                </select>
+                ${selWeight ? `<span class="field-help font-mono">路径：${escapeHtml(selWeight.path)} · 体积：${selWeight.metadata?.totalSizeGiB ?? '—'} GiB</span>` : ''}
+              </div>
+              <div class="field-group">
+                <label class="field-label">基础运行镜像${isEvalMode && f.sandbox_source === 'auto' ? ' *' : ''}</label>
+                <select class="select-ctrl" style="height:40px;" data-task-field="base_image_id">
+                  <option value="">不指定镜像</option>
+                  ${images.map((i) => `<option value="${escapeHtml(i.id)}" ${f.base_image_id === i.id ? 'selected' : ''}>${escapeHtml(i.name)}</option>`).join('')}
+                </select>
+                ${selImage ? `<span class="field-help font-mono truncate">${escapeHtml(selImage.image_uri)}</span>` : ''}
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. 锁定三组件版本 -->
+          <div class="card-l2-padded flex-col" style="gap:12px;">
+            <div>
+              <h2 class="card-title">3. 锁定三组件版本（保证同口径可复现）</h2>
+              <p class="card-subtitle">任务启动瞬间解析最新 Commit SHA，并从控制面直传检出至目标机隔离目录 /data/xforge-work/runs/&lt;task_id&gt;</p>
+            </div>
+            <div class="kv-grid cols-3">
+              <div class="field-group">
+                <label class="field-label">XEngine 版本（被测目标）</label>
+                <select class="select-ctrl" style="height:38px;" data-task-field="xengine_version_id">
+                  ${cvs.filter((v) => v.component === 'xengine').map((v) => `<option value="${escapeHtml(v.id)}" ${f.xengine_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
+                </select>
+                <span class="field-help font-mono">当前解析：${selXe?.resolved_sha ? selXe.resolved_sha.slice(0, 12) : '启动时解析'}</span>
+              </div>
+              <div class="field-group">
+                <label class="field-label">Evalith 版本（独立裁判）</label>
+                <select class="select-ctrl" style="height:38px;" data-task-field="evalith_version_id">
+                  ${cvs.filter((v) => v.component === 'evalith').map((v) => `<option value="${escapeHtml(v.id)}" ${f.evalith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
+                </select>
+                <span class="field-help font-mono">当前解析：${selEv?.resolved_sha ? selEv.resolved_sha.slice(0, 12) : '启动时解析'}</span>
+              </div>
+              <div class="field-group">
+                <label class="field-label">Evolith 版本（快照记录）</label>
+                <select class="select-ctrl" style="height:38px;" data-task-field="evolith_version_id">
+                  ${cvs.filter((v) => v.component === 'evolith').map((v) => `<option value="${escapeHtml(v.id)}" ${f.evolith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          ${isEvalMode ? `
+            <!-- 4. Evalith 评测套件与基线对照 -->
+            <div class="card-l2-padded flex-col" style="gap:12px;">
+              <div>
+                <h2 class="card-title">4. Evalith 评测套件、基线对照与附加探针</h2>
+                <p class="card-subtitle">任一正确性/APC 门控失败均触发 Fail-Stop，但完整报告仍永久落库供排查</p>
+              </div>
+              <div class="kv-grid cols-2">
+                <div class="field-group">
+                  <label class="field-label">评测套件 (Suite) *</label>
+                  <select class="select-ctrl" style="height:40px;" data-task-field="suite_id">
+                    ${suites.map((s) => `<option value="${escapeHtml(s.id)}" ${f.suite_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)} · ${s.gates}G/${s.scenarios}S</option>`).join('')}
+                  </select>
+                  ${selSuite ? `<span class="field-help">${escapeHtml(selSuite.description)}</span>` : ''}
+                </div>
+                ${f.task_mode === 'candidate_verify' ? `
+                  <div class="field-group">
+                    <label class="field-label">对比基线报告 (--incumbent)</label>
+                    <select class="select-ctrl" style="height:40px;" data-task-field="baseline_receipt_id">
+                      <option value="">不对比基线（仅跑单次验收）</option>
+                      ${receipts.map((r) => `<option value="${escapeHtml(r.id)}" ${f.baseline_receipt_id === r.id ? 'selected' : ''}>${r.isAgentBaseline ? '[基线] ' : ''}${escapeHtml(r.id)} · ${escapeHtml(r.model)} (${escapeHtml(r.suiteId || '')})</option>`).join('')}
+                    </select>
+                    <span class="field-help">${selBaseline ? `将下发 ${selBaseline.id} 原始 ReceiptV1 JSON 作为 --incumbent 对标` : '若尚未建立基线，建议先跑一次「② 优化前 · 建立基线」'}</span>
+                  </div>
+                ` : `
+                  <div class="card-l3 flex-col" style="gap:4px;justify-content:center;">
+                    <div class="text-xs fw-600">优化前基线自动归档规则</div>
+                    <div class="text-xs text-muted">本轮 Evalith 门控通过后，原始 ReceiptV1（含可选 logprob 概率指纹）将自动标记为同硬件×模型的基准标尺。</div>
+                  </div>
+                `}
+              </div>
+              <div class="flex-row flex-wrap" style="gap:20px;">
+                <label class="flex-row" style="cursor:pointer;">
+                  <input type="checkbox" class="checkbox-ctrl" ${f.enable_logprob_probe ? 'checked' : ''} data-task-check="enable_logprob_probe" />
+                  <span class="text-sm">附加 <code>logprob-probe</code>（采集 / 对比概率指纹，防精度漂移）</span>
+                </label>
+                <label class="flex-row" style="cursor:pointer;">
+                  <input type="checkbox" class="checkbox-ctrl" ${f.enable_greedy_probe ? 'checked' : ''} data-task-check="enable_greedy_probe" />
+                  <span class="text-sm">附加 <code>greedy-probe</code>（3 轮确定性一致性校验）</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- 5. 受管沙箱容器策略 -->
+            <div class="card-l2-padded flex-col" style="gap:12px;">
+              <div>
+                <h2 class="card-title">5. 受管沙箱容器与引擎启动参数</h2>
+                <p class="card-subtitle">受管沙箱仅绑定目标机 127.0.0.1 隔离端口，由 XForge 经 SSH 代理安全访问，绝不触碰宿主机已有容器</p>
+              </div>
+              <div class="kv-grid cols-2">
+                <div class="field-group">
+                  <label class="field-label">沙箱来源 *</label>
+                  <select class="select-ctrl" style="height:40px;" data-task-field="sandbox_source">
+                    <option value="auto" ${f.sandbox_source === 'auto' ? 'selected' : ''}>自动在选定空闲 GPU 启动全新受管冷容器（推荐）</option>
+                    <option value="existing" ${f.sandbox_source === 'existing' ? 'selected' : ''}>复用已有运行中的受管沙箱 (${runningSandboxes.length})</option>
+                    <option value="external" ${f.sandbox_source === 'external' ? 'selected' : ''}>连接目标机已有外部端点（如 http://127.0.0.1:8236）</option>
+                  </select>
+                </div>
+                ${f.sandbox_source === 'existing' ? `
+                  <div class="field-group">
+                    <label class="field-label">选择运行中的受管沙箱 *</label>
+                    <select class="select-ctrl" style="height:40px;" data-task-field="sandbox_id">
+                      ${runningSandboxes.length ? runningSandboxes.map((s) => `<option value="${escapeHtml(s.id)}" ${f.sandbox_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)} (${escapeHtml(s.endpoint_url)})</option>`).join('') : '<option value="">当前无运行中受管沙箱</option>'}
+                    </select>
+                  </div>
+                ` : f.sandbox_source === 'external' ? `
+                  <div class="field-group">
+                    <label class="field-label">目标机已有外部端点（不含 /v1）*</label>
+                    <input class="input-field font-mono" value="${escapeHtml(f.sandbox_endpoint)}" data-task-field="sandbox_endpoint" placeholder="http://127.0.0.1:8236" />
+                    <span class="field-help">例如 bodesi-102 当前运行的 http://127.0.0.1:8236（Evalith 自动拼接 /v1）</span>
+                  </div>
+                ` : `
+                  <div class="field-group">
+                    <label class="field-label">空闲自动回收超时（小时）</label>
+                    <input class="input-field font-mono" value="${escapeHtml(f.auto_stop_hours)}" data-task-field="auto_stop_hours" placeholder="4" />
+                    <span class="field-help">签核通过后立即释放；未签核时超时自动回收防忘关占卡</span>
+                  </div>
+                `}
+              </div>
+
+              ${f.sandbox_source === 'auto' ? `
+                <div class="kv-grid cols-3">
+                  <div class="field-group">
+                    <label class="field-label">max_model_len</label>
+                    <input class="input-field font-mono" value="${escapeHtml(f.max_model_len)}" data-task-field="max_model_len" placeholder="32768" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">KV Cache 精度 (--kv-cache-dtype)</label>
+                    <select class="select-ctrl" style="height:40px;" data-task-field="kv_cache_dtype">
+                      <option value="auto" ${f.kv_cache_dtype === 'auto' ? 'selected' : ''}>auto（自动识别）</option>
+                      <option value="bf16" ${f.kv_cache_dtype === 'bf16' ? 'selected' : ''}>bf16</option>
+                      <option value="fp8" ${f.kv_cache_dtype === 'fp8' ? 'selected' : ''}>fp8（仅 deepseek_v41）</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">额外 xe-server serve 参数</label>
+                    <input class="input-field font-mono" value="${escapeHtml(f.extra_args)}" data-task-field="extra_args" placeholder="--num-kv-pages 8192 --max-seqs 16" />
+                  </div>
+                </div>
+                <label class="flex-row" style="cursor:pointer;">
+                  <input type="checkbox" class="checkbox-ctrl" ${f.keep_sandbox_for_review ? 'checked' : ''} data-task-check="keep_sandbox_for_review" />
+                  <span class="text-sm">验证完成后保留受管沙箱在线供「人工验收台」直测（签核通过后自动销毁释放 GPU）</span>
+                </label>
+              ` : ''}
+            </div>
+          ` : ''}
+        </div>
+
+        <!-- 右 4 列：实时执行计划与核对卡 -->
+        <div class="span-4 flex-col" style="gap:16px;">
+          <div class="card-l2-padded flex-col" style="gap:14px;position:sticky;top:16px;">
+            <div class="flex-between">
+              <h2 class="card-title">执行计划与配置核对</h2>
+              ${statusTag(MODE_LABELS[f.task_mode] || f.task_mode, 'navy', false)}
+            </div>
+
+            ${kvGrid([
+              { key: '算力机器', val: selMachine ? `${selMachine.name} (${selMachine.backend})` : '未选择', mono: true },
+              { key: 'GPU / TP', val: `GPU [${f.gpu_indices || '—'}] · TP=${Math.max(1, selectedGpuSet.size)}`, mono: true },
+              { key: '模型权重', val: selWeight ? selWeight.name : '未选择' },
+              { key: '模型架构', val: selWeight?.metadata?.modelType ? `${selWeight.metadata.modelType} · ${selWeight.metadata.quantization || selWeight.metadata.torchDtype || 'bf16'}` : '待解析', mono: true },
+              { key: 'XEngine', val: selXe ? `${selXe.name} (${selXe.git_ref})` : '未选择', mono: true },
+              { key: 'Evalith / Suite', val: isEvalMode ? `${selEv?.name || '—'} · ${f.suite_id}` : '仅预检不运行', mono: true },
+            ], 2)}
+
+            <div class="card-l3 flex-col" style="gap:8px;">
+              <div class="text-xs fw-600">本次将真实执行的步骤</div>
+              <div class="flex-col" style="gap:6px;">
+                ${planSteps.map((st) => `<div class="text-xs text-muted" style="line-height:1.5;">${escapeHtml(st)}</div>`).join('')}
+              </div>
+            </div>
+
+            ${selWeight?.metadata?.xengineCompat?.status === 'day0_runner_needed' ? alertBanner({
+              tone: 'warning',
+              title: '权重预检提示：可能需要 Day-0 Runner',
+              fact: selWeight.metadata.xengineCompat.detail || '当前模型架构不在静态支持矩阵中，建议先跑一次「① 部署可行性预检」确认。',
+            }) : ''}
+
+            <div class="flex-row" style="padding-top:4px;border-top:1px solid var(--c-border);">
+              <button type="button" class="btn btn-primary" style="flex:1;" ${canSubmit ? '' : 'disabled'} data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>
+              <button type="button" class="btn" data-close-task-create="1">取消</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 export function renderTasks(ctx) {
+  if (ctx.ui.taskSubpage === 'new') {
+    return renderTaskCreateSubpage(ctx);
+  }
+
   const viewTab = ctx.ui.taskViewTab || 'tasks';
   const tasks = ctx.data.tasks || [];
   const sandboxes = ctx.data.sandboxes || [];
@@ -245,3 +660,5 @@ export function renderTasks(ctx) {
     </div>
   `;
 }
+
+export { MODE_CARDS };

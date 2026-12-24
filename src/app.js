@@ -12,7 +12,7 @@ import { renderMachines } from './pages/machines.js';
 import { renderReleases } from './pages/releases.js';
 import { renderReports } from './pages/reports.js';
 import { PRESET_PROMPTS, renderReview } from './pages/review.js';
-import { renderTasks } from './pages/tasks.js';
+import { initTaskForm, MODE_CARDS, renderTasks } from './pages/tasks.js';
 import { renderWeights } from './pages/weights.js';
 
 const NAV_GROUPS = [
@@ -92,6 +92,8 @@ const ctx = {
     imgCheckMachineId: '',
     imgCheckResults: {},
     taskViewTab: 'tasks',
+    taskSubpage: parseTaskSubpage(),
+    taskForm: null,
     taskFilter: 'all',
     reportFilters: { tab: 'all', schema: 'all', q: '' },
     selectedReportIds: [],
@@ -110,7 +112,13 @@ const ctx = {
 
 function parseHashRoute() {
   const hash = (window.location.hash || '#dashboard').replace(/^#\/?/, '').split('?')[0];
-  return ALL_NAV_ITEMS.some((i) => i.id === hash) ? hash : 'dashboard';
+  const base = hash.split('/')[0];
+  return ALL_NAV_ITEMS.some((i) => i.id === base) ? base : 'dashboard';
+}
+
+function parseTaskSubpage() {
+  const hash = (window.location.hash || '').replace(/^#\/?/, '').split('?')[0];
+  return hash === 'tasks/new' ? 'new' : null;
 }
 
 function applyTheme() {
@@ -178,9 +186,13 @@ function renderSidebar() {
 function renderTopbar() {
   const item = ALL_NAV_ITEMS.find((i) => i.id === ctx.ui.route) || ALL_NAV_ITEMS[0];
   const bc = document.getElementById('topbar-breadcrumb');
-  bc.innerHTML = item.groupTitle === item.label
-    ? `<span class="topbar-breadcrumb-current">${escapeHtml(item.label)}</span>`
-    : `<span>${escapeHtml(item.groupTitle)}</span><span class="topbar-breadcrumb-sep">/</span><span class="topbar-breadcrumb-current">${escapeHtml(item.label)}</span>`;
+  if (ctx.ui.route === 'tasks' && ctx.ui.taskSubpage === 'new') {
+    bc.innerHTML = `<span>${escapeHtml(item.groupTitle)}</span><span class="topbar-breadcrumb-sep">/</span><button type="button" class="cell-primary-link" style="font-size:inherit;" data-close-task-create="1">${escapeHtml(item.label)}</button><span class="topbar-breadcrumb-sep">/</span><span class="topbar-breadcrumb-current">新建验证任务</span>`;
+  } else {
+    bc.innerHTML = item.groupTitle === item.label
+      ? `<span class="topbar-breadcrumb-current">${escapeHtml(item.label)}</span>`
+      : `<span>${escapeHtml(item.groupTitle)}</span><span class="topbar-breadcrumb-sep">/</span><span class="topbar-breadcrumb-current">${escapeHtml(item.label)}</span>`;
+  }
 
   document.getElementById('topbar-theme-btn').innerHTML = `${icon(ctx.ui.theme === 'dark' ? 'sun' : 'moon', 15)} <span>${ctx.ui.theme === 'dark' ? '亮色' : '暗色'}</span>`;
 
@@ -223,11 +235,13 @@ function renderAll() {
   renderOverlays(ctx);
 }
 
-function navigate(routeId) {
+function navigate(routeId, subpage = null) {
   if (!ALL_NAV_ITEMS.some((i) => i.id === routeId)) return;
   ctx.ui.route = routeId;
+  ctx.ui.taskSubpage = routeId === 'tasks' ? subpage : null;
   ctx.ui.mobileMenuOpen = false;
-  if (window.location.hash !== `#${routeId}`) history.replaceState(null, '', `#${routeId}`);
+  const targetHash = routeId === 'tasks' && subpage === 'new' ? '#tasks/new' : `#${routeId}`;
+  if (window.location.hash !== targetHash) history.replaceState(null, '', targetHash);
   renderAll();
 }
 
@@ -266,7 +280,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-submit-provider],[data-test-provider],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-comp-tab],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-task-view],[data-tf-tab],[data-open-task-form],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-submit-provider],[data-test-provider],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-comp-tab],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-task-view],[data-tf-tab],[data-open-task-form],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -536,13 +550,47 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
-    // Pipeline Tasks & Managed Sandboxes
+    // Pipeline Tasks & Create Subpage (#tasks/new)
     if (el.dataset.taskView) { ctx.ui.taskViewTab = el.dataset.taskView; renderPage(); return; }
     if (el.dataset.tfTab) { ctx.ui.taskFilter = el.dataset.tfTab; renderPage(); return; }
-    if (el.dataset.openTaskForm) { ctx.ui.drawer = { type: 'task-form' }; renderOverlays(ctx); return; }
+    if (el.dataset.openTaskForm) {
+      initTaskForm(ctx);
+      navigate('tasks', 'new');
+      return;
+    }
+    if (el.dataset.closeTaskCreate) {
+      navigate('tasks', null);
+      return;
+    }
+    if (el.dataset.selectTaskMode) {
+      const f = ctx.ui.taskForm || initTaskForm(ctx);
+      const modeId = el.dataset.selectTaskMode;
+      const mc = MODE_CARDS.find((c) => c.id === modeId);
+      f.task_mode = modeId;
+      if (mc) {
+        f.keep_sandbox_for_review = mc.defaultKeepSandbox;
+        if (!f.nameTouched) {
+          const w = ctx.data.weights.find((x) => x.id === f.weight_id);
+          f.name = w ? `${w.name} · ${mc.defaultNameSuffix}` : `新建${mc.defaultNameSuffix}任务`;
+        }
+      }
+      renderPage();
+      return;
+    }
+    if (el.dataset.toggleTaskGpu !== undefined) {
+      const f = ctx.ui.taskForm || initTaskForm(ctx);
+      const idx = String(el.dataset.toggleTaskGpu);
+      const list = (f.gpu_indices || '').split(',').map((s) => s.trim()).filter(Boolean);
+      const exists = list.includes(idx);
+      const next = exists ? list.filter((x) => x !== idx) : [...list, idx];
+      next.sort((a, b) => Number(a) - Number(b));
+      f.gpu_indices = next.length ? next.join(',') : idx;
+      renderPage();
+      return;
+    }
     if (el.dataset.openTaskDetail) { ctx.ui.drawer = { type: 'task-detail', id: el.dataset.openTaskDetail }; renderOverlays(ctx); return; }
     if (el.dataset.submitTask) {
-      const f = ctx.ui.drawer?.form;
+      const f = ctx.ui.taskForm;
       if (!f?.name?.trim() || !f?.machine_id || !f?.weight_id) { showToast('请完整填写任务名、算力机与模型权重', 'warning'); return; }
       const sbxSrc = f.sandbox_source || 'auto';
       const created = await api.createTask({
@@ -570,10 +618,12 @@ document.addEventListener('click', async (e) => {
           extra_args: (f.extra_args || '').trim(),
         },
       });
+      ctx.ui.taskForm = null;
       await reloadBootstrap(true);
-      ctx.ui.drawer = { type: 'task-detail', id: created.id };
       ctx.ui.taskViewTab = 'tasks';
-      navigate('tasks');
+      navigate('tasks', null);
+      ctx.ui.drawer = { type: 'task-detail', id: created.id };
+      renderOverlays(ctx);
       showToast(`任务 ${created.id} 已启动，正在实时回传 SSH 日志`, 'success');
       return;
     }
@@ -940,6 +990,10 @@ document.addEventListener('input', (e) => {
   if (t.dataset.formField && ctx.ui.drawer?.form) {
     ctx.ui.drawer.form[t.dataset.formField] = t.value;
   }
+  if (t.dataset.taskField && ctx.ui.taskForm) {
+    ctx.ui.taskForm[t.dataset.taskField] = t.value;
+    if (t.dataset.taskField === 'name') ctx.ui.taskForm.nameTouched = true;
+  }
 });
 
 document.addEventListener('change', async (e) => {
@@ -968,6 +1022,31 @@ document.addEventListener('change', async (e) => {
     }
     if (t.dataset.formCheck && ctx.ui.drawer?.form) {
       ctx.ui.drawer.form[t.dataset.formCheck] = t.checked;
+      return;
+    }
+    if (t.dataset.taskField && ctx.ui.taskForm) {
+      const field = t.dataset.taskField;
+      ctx.ui.taskForm[field] = t.value;
+      if (field === 'machine_id') {
+        const mw = ctx.data.weights.filter((w) => w.machine_id === t.value);
+        if (mw.length && !mw.some((w) => w.id === ctx.ui.taskForm.weight_id)) {
+          ctx.ui.taskForm.weight_id = mw[0].id;
+        }
+        const m = ctx.data.machines.find((x) => x.id === t.value);
+        const freeGpu = (m?.last_probe?.gpus || []).find((g) => (g.memUsedMiB || 0) < 1024);
+        if (freeGpu) ctx.ui.taskForm.gpu_indices = String(freeGpu.index);
+      }
+      if (field === 'weight_id' && !ctx.ui.taskForm.nameTouched) {
+        const w = ctx.data.weights.find((x) => x.id === t.value);
+        const mc = MODE_CARDS.find((c) => c.id === ctx.ui.taskForm.task_mode);
+        if (w && mc) ctx.ui.taskForm.name = `${w.name} · ${mc.defaultNameSuffix}`;
+      }
+      renderPage();
+      return;
+    }
+    if (t.dataset.taskCheck && ctx.ui.taskForm) {
+      ctx.ui.taskForm[t.dataset.taskCheck] = t.checked;
+      renderPage();
       return;
     }
     if (t.dataset.rolePrimary || t.dataset.roleFallback) {
@@ -1025,6 +1104,8 @@ if (resetBtn) {
 
 window.addEventListener('hashchange', () => {
   ctx.ui.route = parseHashRoute();
+  ctx.ui.taskSubpage = parseTaskSubpage();
+  if (ctx.ui.route === 'tasks' && ctx.ui.taskSubpage === 'new' && !ctx.ui.taskForm) initTaskForm(ctx);
   renderAll();
 });
 

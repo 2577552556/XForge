@@ -15,7 +15,7 @@ from typing import Any
 
 from .db import get_conn, utc_now
 from .prober import _run_remote_or_local
-from .sandbox import get_work_root, sanitize_slug, sync_component_worktree
+from .sandbox import get_work_root, sanitize_slug, sync_component_version, sync_component_worktree
 
 
 def map_publish_backend(machine_backend: str) -> str:
@@ -139,20 +139,30 @@ def _run_release_job(release_id: str, push_mode: bool) -> None:
 
         locked = json.loads(rel.get("locked_versions_json") or "{}")
         xe_info = locked.get("xengine") or {}
-        repo_url = xe_info.get("repo") or (xe_comp_dict["repo_url"] if xe_comp_dict else "https://github.com/EeroEternal/XEngine.git")
-        git_ref = xe_info.get("ref") or (xe_comp_dict["git_ref"] if xe_comp_dict else "main")
-        locked_sha = xe_info.get("sha") or (xe_comp_dict["resolved_sha"] if xe_comp_dict else "")
-
         run_dir = f"{get_work_root(machine)}/releases/{release_id}"
-        ok_sync, xe_dir, err_sync = sync_component_worktree(
-            machine,
-            "XEngine",
-            repo_url,
-            git_ref,
-            locked_sha,
-            run_dir,
-            log_cb=lambda m: _update_release_log(release_id, m),
-        )
+        if xe_comp_dict:
+            ok_sync, xe_dir, err_sync = sync_component_version(
+                machine,
+                xe_comp_dict,
+                run_dir,
+                locked_sha=xe_info.get("sha") or xe_comp_dict.get("resolved_sha") or "",
+                log_cb=lambda m: _update_release_log(release_id, m),
+            )
+        else:
+            repo_url = xe_info.get("repo") or ""
+            git_ref = xe_info.get("ref") or "main"
+            locked_sha = xe_info.get("sha") or ""
+            if not repo_url:
+                raise RuntimeError("未找到已登记的 XEngine 本地源码/离线包版本，请先在「组件与环境」导入。")
+            ok_sync, xe_dir, err_sync = sync_component_worktree(
+                machine,
+                "XEngine",
+                repo_url,
+                git_ref,
+                locked_sha,
+                run_dir,
+                log_cb=lambda m: _update_release_log(release_id, m),
+            )
         if not ok_sync:
             raise RuntimeError(err_sync)
 

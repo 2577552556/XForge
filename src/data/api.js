@@ -131,4 +131,10 @@ export const api = {
   createRelease: (payload) => request('POST', '/api/releases', payload),
   publishReleaseNow: (id) => request('POST', `/api/releases/${encodeURIComponent(id)}/publish`),
   deleteRelease: (id) => request('DELETE', `/api/releases/${encodeURIComponent(id)}`),
+
+  // Local-Git Evolution Workspaces, Air-Gapped Export Bundles & Online Push
+  inspectEvolutionRepo: (payload) => request('POST', '/api/evolution/inspect-repo', payload),
+  initEvolutionWorkspace: (payload) => request('POST', '/api/evolution/init-workspace', payload),
+  createEvolutionExport: (payload) => request('POST', '/api/evolution/exports', payload),
+  deleteEvolutionExport: (id) => request('DELETE', `/api/evolution/exports/${encodeURIComponent(id)}`),
 };

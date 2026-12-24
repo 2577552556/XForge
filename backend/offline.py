@@ -120,8 +120,10 @@ def inspect_local_component_artifact(component: str, raw_path: str) -> dict[str,
             "size_bytes": total_size,
             "sha256": pseudo_sha,
             "resolved_sha": git_sha or pseudo_sha[:40],
+            "has_git_history": bool(git_sha),
+            "base_commit": git_sha,
             "detected_version": detected_ver or "local-dir",
-            "detail": f"{detail}（目录共 {file_count} 个文件）",
+            "detail": f"{detail}（目录共 {file_count} 个文件{' · 含完整 Git 历史' if git_sha else ''}）",
         }
 
     # Archive or git bundle file
@@ -147,8 +149,10 @@ def inspect_local_component_artifact(component: str, raw_path: str) -> dict[str,
                 "size_bytes": size_bytes,
                 "sha256": digest,
                 "resolved_sha": first_sha,
+                "has_git_history": True,
+                "base_commit": first_sha,
                 "detected_version": first_sha[:12],
-                "detail": f"Git Bundle 校验通过（含 {len(heads)} 个引用，HEAD={first_sha[:12]}）",
+                "detail": f"Git Bundle 校验通过（含完整 Git 历史与 {len(heads)} 个引用，HEAD={first_sha[:12]}）",
             }
         except Exception as exc:
             return {"ok": False, "size_bytes": size_bytes, "sha256": digest, "detected_version": "", "detail": str(exc)}
@@ -192,13 +196,16 @@ def inspect_local_component_artifact(component: str, raw_path: str) -> dict[str,
         }
 
     ok_m, detail = _detect_component_markers(component, members)
+    has_git = any("/.git/" in f"/{m.strip('./')}" or m.strip("./").startswith(".git/") for m in members)
     return {
         "ok": ok_m,
         "size_bytes": size_bytes,
         "sha256": digest,
         "resolved_sha": digest[:40],
+        "has_git_history": has_git,
+        "base_commit": "",
         "detected_version": detected_ver or p.stem,
-        "detail": f"{detail}（归档共 {len(members)} 项）",
+        "detail": f"{detail}（归档共 {len(members)} 项{' · 含 .git 历史' if has_git else ' · 纯源码包'}）",
     }
 
 
@@ -277,8 +284,10 @@ else:
         "size_bytes": int(data.get("size_bytes") or 0),
         "sha256": sha,
         "resolved_sha": gsha or sha[:40],
+        "has_git_history": bool(gsha),
+        "base_commit": gsha,
         "detected_version": gsha[:12] if gsha else Path(remote_path).name,
-        "detail": f"{detail}（位于 {machine['name']} · {'目录' if data.get('kind') == 'dir' else '离线包'}）",
+        "detail": f"{detail}（位于 {machine['name']} · {'目录' if data.get('kind') == 'dir' else '离线包'}{' · 含 Git 历史' if gsha else ''}）",
     }
 
 

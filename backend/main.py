@@ -16,7 +16,15 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .ai_tester import BUILTIN_PROVIDER_PRESETS, discover_provider_models, test_ai_model, test_ai_provider
-from .db import REPO_ROOT, get_conn, get_db_path, init_db, load_static_real_data, mask_secret, utc_now
+from .db import REPO_ROOT, get_conn, get_db_path, init_db, mask_secret, utc_now
+from .local_catalog import load_cached_local_catalog, refresh_local_catalog
+from .evolution import (
+    create_offline_export_bundle,
+    get_exports_root,
+    init_evolution_workspace,
+    inspect_git_repo,
+    push_evolution_branch_online,
+)
 from .offline import (
     check_machine_offline_readiness,
     deploy_offline_env_to_machine,
@@ -203,6 +211,13 @@ def _row_to_release(row: sqlite3.Row) -> dict[str, Any]:
 def _row_to_offline_env(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["is_default"] = bool(d.get("is_default", 0))
+    return d
+
+
+def _row_to_evolution_export(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["commits"] = json.loads(d.pop("commits_json", None) or "[]")
+    d["privacy_ok"] = None if d.get("privacy_ok") is None else bool(d["privacy_ok"])
     return d
 
 
@@ -485,6 +500,33 @@ class DeployOfflineEnvRequest(BaseModel):
     machine_id: str = Field(..., min_length=1)
 
 
+class InspectRepoRequest(BaseModel):
+    repo_path: str = Field(..., min_length=1)
+    machine_id: str = ""
+    base_commit: str = ""
+
+
+class InitEvolutionWorkspaceRequest(BaseModel):
+    component_version_id: str = Field(..., min_length=1)
+    branch_name: str = Field(..., min_length=1, max_length=80)
+    machine_id: str = ""
+
+
+class EvolutionExportCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=140)
+    component: str = Field("xengine", pattern="^(xengine|evolith|evalith)$")
+    component_version_id: str = ""
+    machine_id: str = ""
+    repo_path: str = Field(..., min_length=1)
+    base_commit: str = ""
+    export_mode: str = Field("offline_bundle", pattern="^(offline_bundle|squash_patch|online_push)$")
+    receipt_id: str = ""
+    remote_url: str = ""
+    target_branch: str = ""
+    force_ignore_privacy: bool = False
+    created_by: str = "杨家玮"
+
+
 class PipelineTaskCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=180)
     task_mode: str = Field(
@@ -518,9 +560,10 @@ def api_health() -> dict[str, Any]:
 
 @app.get("/api/bootstrap")
 def api_bootstrap() -> dict[str, Any]:
-    static_data = load_static_real_data()
     conn = get_conn()
     try:
+        catalog = load_cached_local_catalog(conn)
+        conn.commit()
         machines = [_row_to_machine(r) for r in conn.execute("SELECT * FROM machines ORDER BY created_at DESC").fetchall()]
         weights = [
             _row_to_weight(r)
@@ -564,6 +607,17 @@ def api_bootstrap() -> dict[str, Any]:
                 FROM offline_envs oe
                 LEFT JOIN machines m ON m.id = oe.machine_id
                 ORDER BY oe.is_default DESC, oe.updated_at DESC
+                """
+            ).fetchall()
+        ]
+        evolution_exports = [
+            _row_to_evolution_export(r)
+            for r in conn.execute(
+                """
+                SELECT ex.*, m.name AS machine_name
+                FROM evolution_exports ex
+                LEFT JOIN machines m ON m.id = ex.machine_id
+                ORDER BY ex.created_at DESC
                 """
             ).fetchall()
         ]
@@ -624,15 +678,36 @@ def api_bootstrap() -> dict[str, Any]:
         "componentVersions": component_versions,
         "baseImages": base_images,
         "offlineEnvs": offline_envs,
+        "evolutionExports": evolution_exports,
         "tasks": tasks,
         "sandboxes": sandboxes,
         "releases": releases,
-        "evalithSuites": BUILTIN_EVALITH_SUITES,
+        "evalithSuites": catalog.get("evalithSuites", []),
         "receipts": receipts,
         "issues": issues,
-        "supportMatrix": static_data.get("supportMatrix", []),
-        "profiles": static_data.get("profiles", []),
-        "dockerfiles": static_data.get("dockerfiles", []),
+        "supportMatrix": catalog.get("supportMatrix", []),
+        "profiles": catalog.get("profiles", []),
+        "dockerfiles": catalog.get("dockerfiles", []),
+        "catalogMeta": catalog.get("meta", {}),
+        "catalogUpdatedAt": catalog.get("updatedAt"),
+    }
+
+
+@app.post("/api/local-catalog/refresh")
+def api_refresh_local_catalog(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    comp = str((body or {}).get("component") or "all").strip().lower()
+    if comp not in ("all", "xengine", "evolith", "evalith"):
+        raise HTTPException(status_code=400, detail=f"无效组件：{comp}")
+    catalog = refresh_local_catalog(component=comp)
+    return {
+        "ok": True,
+        "component": comp,
+        "supportMatrixCount": len(catalog.get("supportMatrix", [])),
+        "dockerfilesCount": len(catalog.get("dockerfiles", [])),
+        "profilesCount": len(catalog.get("profiles", [])),
+        "evalithSuitesCount": len(catalog.get("evalithSuites", [])),
+        "catalogMeta": catalog.get("meta", {}),
+        "catalogUpdatedAt": catalog.get("updatedAt"),
     }
 
 
@@ -870,16 +945,16 @@ def delete_weight(weight_id: str) -> dict[str, Any]:
 
 @app.post("/api/weights/{weight_id}/inspect")
 def api_inspect_weight(weight_id: str) -> dict[str, Any]:
-    static_data = load_static_real_data()
     conn = get_conn()
     try:
+        catalog = load_cached_local_catalog(conn)
         w = conn.execute("SELECT * FROM model_weights WHERE id = ?", (weight_id,)).fetchone()
         if not w:
             raise HTTPException(status_code=404, detail="未找到目标模型权重记录")
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (w["machine_id"],)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="关联算力机器不存在")
-        ok, meta, err = inspect_weight(dict(m), w["path"], static_data.get("supportMatrix", []))
+        ok, meta, err = inspect_weight(dict(m), w["path"], catalog.get("supportMatrix", []))
         now = utc_now()
         conn.execute(
             """
@@ -1954,11 +2029,11 @@ def _verify_component_row(conn: sqlite3.Connection, row: dict[str, Any]) -> dict
             conn.execute(
                 """
                 UPDATE component_versions
-                SET resolved_sha = ?, resolved_at = ?, verify_status = 'ok',
-                    verify_detail = ?, verified_at = ?, updated_at = ?
+                SET resolved_sha = ?, resolved_at = ?, has_git_history = 1, base_commit = ?,
+                    verify_status = 'ok', verify_detail = ?, verified_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (sha, now, f"内网/远端 Git 引用校验通过 ({sha[:12]})", now, now, row["id"]),
+                (sha, now, sha, f"内网/远端 Git 引用校验通过 ({sha[:12]})", now, now, row["id"]),
             )
             conn.commit()
             return {"ok": True, "sha": sha, "detail": f"Git 引用解析成功：{sha[:12]}"}
@@ -1986,7 +2061,8 @@ def _verify_component_row(conn: sqlite3.Connection, row: dict[str, Any]) -> dict
         """
         UPDATE component_versions
         SET sha256 = ?, size_bytes = ?, detected_version = ?, resolved_sha = ?,
-            resolved_at = ?, verify_status = ?, verify_detail = ?, verified_at = ?, updated_at = ?
+            resolved_at = ?, has_git_history = ?, base_commit = ?,
+            verify_status = ?, verify_detail = ?, verified_at = ?, updated_at = ?
         WHERE id = ?
         """,
         (
@@ -1995,6 +2071,8 @@ def _verify_component_row(conn: sqlite3.Connection, row: dict[str, Any]) -> dict
             res.get("detected_version") or "",
             rsha,
             now if res.get("ok") else row.get("resolved_at"),
+            1 if res.get("has_git_history") else 0,
+            res.get("base_commit") or "",
             status,
             res.get("detail") or "",
             now,
@@ -2038,6 +2116,8 @@ def create_component_version(body: ComponentVersionCreate) -> dict[str, Any]:
         if body.auto_resolve:
             _verify_component_row(conn, dict(row))
             row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (cid,)).fetchone()
+        refresh_local_catalog(body.component, conn=conn)
+        conn.commit()
         return _row_to_component_version(row)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail=f"同组件下已存在相同版本别名：{body.name}") from exc
@@ -2108,6 +2188,8 @@ async def upload_component_archive(
         conn.commit()
         row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (cid,)).fetchone()
         verify_res = _verify_component_row(conn, dict(row))
+        refresh_local_catalog(component, conn=conn)
+        conn.commit()
         updated = conn.execute("SELECT * FROM component_versions WHERE id = ?", (cid,)).fetchone()
         return {"ok": verify_res.get("ok", False), "detail": verify_res.get("detail", ""), "version": _row_to_component_version(updated)}
     except sqlite3.IntegrityError as exc:
@@ -2134,6 +2216,7 @@ def update_component_version(ver_id: str, body: ComponentVersionUpdate) -> dict[
         updates["updated_at"] = utc_now()
         cols = ", ".join(f"{k} = ?" for k in updates.keys())
         conn.execute(f"UPDATE component_versions SET {cols} WHERE id = ?", (*updates.values(), ver_id))
+        refresh_local_catalog(existing["component"], conn=conn)
         conn.commit()
         return _row_to_component_version(conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone())
     except sqlite3.IntegrityError as exc:
@@ -2157,6 +2240,7 @@ def delete_component_version(ver_id: str) -> dict[str, Any]:
             except OSError:
                 pass
         conn.execute("DELETE FROM component_versions WHERE id = ?", (ver_id,))
+        refresh_local_catalog(row["component"], conn=conn)
         conn.commit()
         return {"deleted": True, "id": ver_id}
     finally:
@@ -2172,6 +2256,8 @@ def api_verify_component(ver_id: str) -> dict[str, Any]:
         if not row:
             raise HTTPException(status_code=404, detail="未找到组件版本")
         res = _verify_component_row(conn, dict(row))
+        refresh_local_catalog(row["component"], conn=conn)
+        conn.commit()
         updated = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
         return {**res, "version": _row_to_component_version(updated)}
     finally:
@@ -2617,6 +2703,172 @@ def api_machine_offline_readiness(machine_id: str) -> dict[str, Any]:
     finally:
         conn.close()
     return check_machine_offline_readiness(m_d, comps, imgs, oenvs, weights, ai_models)
+
+
+# ── Local-Git Evolution Workspaces, Air-Gapped Export Bundles & Online Upstream Push ──
+
+@app.post("/api/evolution/inspect-repo")
+def api_inspect_evolution_repo(body: InspectRepoRequest) -> dict[str, Any]:
+    m_dict = None
+    if body.machine_id.strip():
+        conn = get_conn()
+        try:
+            m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id.strip(),)).fetchone()
+            if not m:
+                raise HTTPException(status_code=404, detail="目标算力机不存在")
+            m_dict = dict(m)
+        finally:
+            conn.close()
+    res = inspect_git_repo(body.repo_path, machine=m_dict, base_commit=body.base_commit)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error") or "仓库检查失败")
+    return res
+
+
+@app.post("/api/evolution/init-workspace")
+def api_init_evolution_workspace(body: InitEvolutionWorkspaceRequest) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        cv = conn.execute("SELECT * FROM component_versions WHERE id = ?", (body.component_version_id,)).fetchone()
+        if not cv:
+            raise HTTPException(status_code=404, detail="组件版本不存在")
+        m_dict = None
+        if body.machine_id.strip():
+            m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id.strip(),)).fetchone()
+            if not m:
+                raise HTTPException(status_code=404, detail="目标算力机不存在")
+            m_dict = dict(m)
+        cv_d = dict(cv)
+    finally:
+        conn.close()
+
+    ok, info, err = init_evolution_workspace(cv_d, body.branch_name, target_machine=m_dict)
+    if not ok:
+        raise HTTPException(status_code=400, detail=err)
+    return {"ok": True, **info}
+
+
+@app.post("/api/evolution/exports")
+def api_create_evolution_export(body: EvolutionExportCreate) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        m_dict = None
+        if body.machine_id.strip():
+            m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id.strip(),)).fetchone()
+            if not m:
+                raise HTTPException(status_code=404, detail="目标算力机不存在")
+            m_dict = dict(m)
+        rcp_dict = None
+        if body.receipt_id.strip():
+            r = conn.execute("SELECT * FROM receipts WHERE id = ?", (body.receipt_id.strip(),)).fetchone()
+            if r:
+                rcp_dict = dict(r)
+    finally:
+        conn.close()
+
+    ex_id = _new_id("exp")
+    if body.export_mode == "online_push":
+        ok, res, err = push_evolution_branch_online(
+            export_id=ex_id,
+            component=body.component,
+            repo_path=body.repo_path,
+            base_commit=body.base_commit,
+            remote_url=body.remote_url,
+            target_branch=body.target_branch,
+            machine=m_dict,
+            force_ignore_privacy=body.force_ignore_privacy,
+        )
+    else:
+        ok, res, err = create_offline_export_bundle(
+            export_id=ex_id,
+            component=body.component,
+            repo_path=body.repo_path,
+            base_commit=body.base_commit,
+            export_mode=body.export_mode,
+            machine=m_dict,
+            receipt_row=rcp_dict,
+            force_ignore_privacy=body.force_ignore_privacy,
+        )
+
+    if not ok:
+        raise HTTPException(status_code=400, detail=err)
+
+    now = utc_now()
+    status = "pushed" if body.export_mode == "online_push" else "ready"
+    conn = get_conn()
+    try:
+        conn.execute(
+            """
+            INSERT INTO evolution_exports
+            (id, name, component, component_version_id, machine_id, repo_path,
+             base_commit, head_commit, branch_name, commit_count, export_mode,
+             receipt_id, privacy_ok, privacy_report, bundle_path, bundle_size_bytes,
+             bundle_sha256, remote_url, pushed_ref, status, diff_stat, commits_json,
+             merge_guide, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ex_id, body.name.strip(), body.component, body.component_version_id.strip(),
+                body.machine_id.strip(), body.repo_path.strip(),
+                res.get("baseCommit") or "", res.get("headCommit") or "", res.get("branch") or "",
+                int(res.get("commitCount") or 0), body.export_mode,
+                body.receipt_id.strip(), 1 if res.get("privacy_ok") else 0, res.get("privacy_report") or "",
+                res.get("bundle_path") or "", int(res.get("bundle_size_bytes") or 0),
+                res.get("bundle_sha256") or "", res.get("remote_url") or body.remote_url.strip(),
+                res.get("pushed_ref") or "", status, res.get("diffStat") or "",
+                json.dumps(res.get("commits") or [], ensure_ascii=False),
+                res.get("merge_guide") or "", body.created_by.strip(), now, now,
+            ),
+        )
+        conn.commit()
+        row = conn.execute(
+            """
+            SELECT ex.*, m.name AS machine_name
+            FROM evolution_exports ex
+            LEFT JOIN machines m ON m.id = ex.machine_id
+            WHERE ex.id = ?
+            """,
+            (ex_id,),
+        ).fetchone()
+        return _row_to_evolution_export(row)
+    finally:
+        conn.close()
+
+
+@app.get("/api/evolution/exports/{export_id}/download")
+def api_download_evolution_export(export_id: str):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM evolution_exports WHERE id = ?", (export_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到代码成果导出记录")
+        bp = Path(row["bundle_path"] or "")
+        if not bp.exists() or not bp.is_file():
+            raise HTTPException(status_code=404, detail="导出归档文件不存在或已被清理")
+        return FileResponse(bp, media_type="application/gzip", filename=bp.name)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/evolution/exports/{export_id}")
+def api_delete_evolution_export(export_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM evolution_exports WHERE id = ?", (export_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到代码成果导出记录")
+        if row["bundle_path"]:
+            p = Path(row["bundle_path"])
+            try:
+                if str(p.resolve()).startswith(str(get_exports_root().resolve())):
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        conn.execute("DELETE FROM evolution_exports WHERE id = ?", (export_id,))
+        conn.commit()
+        return {"deleted": True, "id": export_id}
+    finally:
+        conn.close()
 
 
 # ── Pipeline Tasks Execution & Live Logs ──

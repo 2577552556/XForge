@@ -298,6 +298,35 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS evolution_exports (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                component TEXT NOT NULL DEFAULT 'xengine',
+                component_version_id TEXT NOT NULL DEFAULT '',
+                machine_id TEXT NOT NULL DEFAULT '',
+                repo_path TEXT NOT NULL,
+                base_commit TEXT NOT NULL DEFAULT '',
+                head_commit TEXT NOT NULL DEFAULT '',
+                branch_name TEXT NOT NULL DEFAULT '',
+                commit_count INTEGER NOT NULL DEFAULT 0,
+                export_mode TEXT NOT NULL DEFAULT 'offline_bundle',
+                receipt_id TEXT NOT NULL DEFAULT '',
+                privacy_ok INTEGER,
+                privacy_report TEXT NOT NULL DEFAULT '',
+                bundle_path TEXT NOT NULL DEFAULT '',
+                bundle_size_bytes INTEGER NOT NULL DEFAULT 0,
+                bundle_sha256 TEXT NOT NULL DEFAULT '',
+                remote_url TEXT NOT NULL DEFAULT '',
+                pushed_ref TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'ready',
+                diff_stat TEXT NOT NULL DEFAULT '',
+                commits_json TEXT NOT NULL DEFAULT '[]',
+                merge_guide TEXT NOT NULL DEFAULT '',
+                created_by TEXT NOT NULL DEFAULT '杨家玮',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS pipeline_tasks (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -378,6 +407,8 @@ def init_db() -> None:
             ("verify_status", "TEXT NOT NULL DEFAULT 'pending'"),
             ("verify_detail", "TEXT NOT NULL DEFAULT ''"),
             ("verified_at", "TEXT"),
+            ("has_git_history", "INTEGER NOT NULL DEFAULT 0"),
+            ("base_commit", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col_name not in cv_cols:
                 conn.execute(f"ALTER TABLE component_versions ADD COLUMN {col_name} {col_def}")

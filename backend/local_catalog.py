@@ -1,0 +1,673 @@
+"""Local-first code catalog scanner for XForge (air-gapped first, zero external network calls).
+
+Extracts live metadata directly from the actual local XEngine / Evolith / Evalith
+source directories, offline archives (.tar.gz/.tgz/.tar/.zip), remote-machine local paths,
+or existing controller-local git caches — never from static realData.json snapshots and
+never by contacting remote GitHub.
+
+Extracted artifacts:
+  - XEngine  -> supportMatrix (parsed via AST from worker/xengine_worker/capabilities.py,
+                               with fallback to docs/guides/support-matrix.md)
+             -> dockerfiles   (scanned from deploy/docker/Dockerfile.*)
+  - Evolith  -> profiles      (scanned from profiles/*.json)
+  - Evalith  -> evalithSuites (scanned from src/evalith/builtin_suites/*.json)
+"""
+from __future__ import annotations
+
+import ast
+import json
+import shlex
+import tarfile
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from .db import get_conn, get_db_path, utc_now
+from .prober import _run_remote_or_local
+
+CATALOG_META_KEY = "local_code_catalog_v1"
+
+_COMP_CACHE_DIRNAME = {
+    "xengine": "XEngine",
+    "evolith": "evolith",
+    "evalith": "evalith",
+}
+
+# Friendly display titles for well-known built-in suites (still strictly discovered from local JSON)
+_SUITE_TITLE_HINTS = {
+    "quick_smoke": "快速冒烟",
+    "mimo_9b_sm120_tp1": "MiMo-9B SM120 单卡矩阵",
+    "qwen4_plan1_plan2": "Qwen4 标准双计划",
+    "dsv41_sm120_tp8": "DeepSeek-V4.1 SM120 8卡",
+    "dsv41_ascend_950pr_h2h": "DeepSeek-V4.1 昇腾对标",
+    "agent_trace_slo": "编码 Agent 轨迹 SLO",
+}
+
+
+# ---------------------------------------------------------------------------
+# Pure text parsers (used identically for local dir, archive bytes, remote SSH)
+# ---------------------------------------------------------------------------
+
+def _ast_const(node: ast.AST) -> Any:
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return [_ast_const(e) for e in node.elts]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+        return -node.operand.value
+    return None
+
+
+def parse_capabilities_py(text: str) -> list[dict[str, Any]]:
+    """Safely parse CAPABILITY_MATRIX from worker/xengine_worker/capabilities.py via AST."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+
+    matrix_node: ast.AST | None = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "CAPABILITY_MATRIX":
+            matrix_node = stmt.value
+            break
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "CAPABILITY_MATRIX":
+                    matrix_node = stmt.value
+                    break
+            if matrix_node is not None:
+                break
+
+    if not isinstance(matrix_node, (ast.Tuple, ast.List)):
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for elem in matrix_node.elts:
+        if not isinstance(elem, ast.Call):
+            continue
+        kw: dict[str, Any] = {}
+        for k in elem.keywords:
+            if k.arg:
+                kw[k.arg] = _ast_const(k.value)
+        backend = str(kw.get("backend") or "").strip()
+        runner = str(kw.get("runner_class") or "").strip()
+        if not backend or not runner:
+            continue
+        world_sizes = kw.get("supported_world_sizes") or []
+        pp_sizes = kw.get("supported_pp_sizes") or [1]
+        ws_str = ",".join(str(x) for x in world_sizes) if world_sizes else "—"
+        pp_str = ",".join(str(x) for x in pp_sizes) if pp_sizes else "1"
+        mm = kw.get("supports_multimodal") or []
+        pbt = kw.get("required_page_block_tokens")
+        rows.append({
+            "backend": backend,
+            "hardware": str(kw.get("hardware_target") or ""),
+            "modelTypes": [str(x) for x in (kw.get("model_types") or [])],
+            "runner": runner,
+            "precisions": [str(x) for x in (kw.get("supported_precisions") or [])],
+            "world": f"{ws_str} / PP={pp_str}",
+            "pageBlock": str(pbt) if pbt is not None else "runner-defined",
+            "cudaGraph": "Yes" if kw.get("supports_cuda_graph") else "No",
+            "apc": "Yes" if kw.get("supports_apc") else "No",
+            "spec": [str(x) for x in (kw.get("supports_spec_methods") or [])],
+            "multimodal": ", ".join(str(x) for x in mm) if mm else "text-only",
+            "toolCalling": "Yes" if kw.get("supports_tool_calling") else "No",
+            "requiresVllm": "Yes" if kw.get("requires_vllm") else "No",
+            "evidence": str(kw.get("verified_evidence") or ""),
+        })
+    return rows
+
+
+def parse_support_matrix_md(text: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    in_table = False
+    for line in text.splitlines():
+        if "<!-- BEGIN GENERATED SUPPORT MATRIX -->" in line:
+            in_table = True
+            continue
+        if "<!-- END GENERATED SUPPORT MATRIX -->" in line:
+            break
+        if not in_table or not line.startswith("|"):
+            continue
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        if len(cols) < 14 or cols[0] == "Backend" or cols[0].startswith("---"):
+            continue
+        clean = lambda s: s.replace("`", "").replace("**", "").strip()
+        rows.append({
+            "backend": clean(cols[0]),
+            "hardware": clean(cols[1]),
+            "modelTypes": [x.strip() for x in clean(cols[2]).split(",") if x.strip()],
+            "runner": clean(cols[3]),
+            "precisions": [x.strip() for x in clean(cols[4]).split(",") if x.strip()],
+            "world": clean(cols[5]),
+            "pageBlock": clean(cols[6]),
+            "cudaGraph": clean(cols[7]),
+            "apc": clean(cols[8]),
+            "spec": [x.strip() for x in clean(cols[9]).split(",") if x.strip()],
+            "multimodal": clean(cols[10]),
+            "toolCalling": clean(cols[12]),
+            "requiresVllm": clean(cols[13]),
+            "evidence": clean(cols[14]) if len(cols) > 14 else "",
+        })
+    return rows
+
+
+def parse_dockerfile_entry(name: str, rel_path: str, text: str) -> dict[str, Any]:
+    lines = text.splitlines()
+    from_lines = [ln.strip() for ln in lines if ln.strip().upper().startswith("FROM ")]
+    return {
+        "name": name,
+        "path": rel_path,
+        "backend": name.replace("Dockerfile.", "", 1),
+        "baseFrom": from_lines[0] if from_lines else None,
+        "lineCount": len(lines),
+    }
+
+
+def parse_profile_entry(filename: str, text: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    stem = filename[:-5] if filename.endswith(".json") else filename
+    return {
+        "file": f"profiles/{filename}",
+        "name": str(data.get("name") or stem),
+        "engine": data.get("engine"),
+        "hardware": data.get("hardware"),
+        "modelFamily": data.get("model_family"),
+        "backend": (data.get("docker") or {}).get("backend"),
+        "dockerfile": (data.get("docker") or {}).get("dockerfile"),
+        "specMethod": (data.get("nebula") or {}).get("speculative_method"),
+        "specTokens": (data.get("nebula") or {}).get("num_speculative_tokens"),
+        "approvedPolicyPath": data.get("approved_policy_path"),
+    }
+
+
+def parse_suite_entry(filename: str, text: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    stem = filename[:-5] if filename.endswith(".json") else filename
+    sid = str(data.get("suite_id") or stem).strip()
+    if not sid:
+        return None
+    gates = data.get("gates")
+    scenarios = data.get("scenarios")
+    hint = _SUITE_TITLE_HINTS.get(sid)
+    display_name = f"{hint} ({sid})" if hint else sid
+    return {
+        "id": sid,
+        "name": display_name,
+        "gates": len(gates) if isinstance(gates, list) else 0,
+        "scenarios": len(scenarios) if isinstance(scenarios, list) else 0,
+        "description": str(data.get("description") or "").strip(),
+        "file": f"src/evalith/builtin_suites/{filename}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Readers for (1) local directory, (2) local archive, (3) remote machine dir
+# ---------------------------------------------------------------------------
+
+def _scan_xengine_dir(root: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    cap_path = root / "worker" / "xengine_worker" / "capabilities.py"
+    md_path = root / "docs" / "guides" / "support-matrix.md"
+    matrix: list[dict[str, Any]] = []
+    source_file = ""
+    if cap_path.is_file():
+        matrix = parse_capabilities_py(cap_path.read_text(encoding="utf-8", errors="ignore"))
+        if matrix:
+            source_file = "worker/xengine_worker/capabilities.py"
+    if not matrix and md_path.is_file():
+        matrix = parse_support_matrix_md(md_path.read_text(encoding="utf-8", errors="ignore"))
+        if matrix:
+            source_file = "docs/guides/support-matrix.md"
+
+    dockerfiles: list[dict[str, Any]] = []
+    docker_dir = root / "deploy" / "docker"
+    if docker_dir.is_dir():
+        for f in sorted(docker_dir.glob("Dockerfile.*")):
+            if f.is_file():
+                dockerfiles.append(
+                    parse_dockerfile_entry(
+                        f.name,
+                        f"deploy/docker/{f.name}",
+                        f.read_text(encoding="utf-8", errors="ignore"),
+                    )
+                )
+    return matrix, dockerfiles, source_file
+
+
+def _scan_evolith_dir(root: Path) -> list[dict[str, Any]]:
+    prof_dir = root / "profiles"
+    if not prof_dir.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for p in sorted(prof_dir.glob("*.json")):
+        if not p.is_file():
+            continue
+        entry = parse_profile_entry(p.name, p.read_text(encoding="utf-8", errors="ignore"))
+        if entry:
+            out.append(entry)
+    return out
+
+
+def _scan_evalith_dir(root: Path) -> list[dict[str, Any]]:
+    for cand in (root / "src" / "evalith" / "builtin_suites", root / "evalith" / "builtin_suites"):
+        if cand.is_dir():
+            out: list[dict[str, Any]] = []
+            for p in sorted(cand.glob("*.json")):
+                if not p.is_file():
+                    continue
+                entry = parse_suite_entry(p.name, p.read_text(encoding="utf-8", errors="ignore"))
+                if entry:
+                    out.append(entry)
+            return out
+    return []
+
+
+def _iter_archive_files(archive_path: Path) -> list[tuple[str, bytes]]:
+    """Read only the small metadata files we care about from a tar/zip archive."""
+    wanted_suffixes = (
+        "worker/xengine_worker/capabilities.py",
+        "docs/guides/support-matrix.md",
+    )
+    results: list[tuple[str, bytes]] = []
+
+    def _is_wanted(norm: str) -> bool:
+        if any(norm == s or norm.endswith("/" + s) for s in wanted_suffixes):
+            return True
+        if "/deploy/docker/Dockerfile." in ("/" + norm):
+            return True
+        if "/profiles/" in ("/" + norm) and norm.endswith(".json"):
+            return True
+        if "/builtin_suites/" in ("/" + norm) and norm.endswith(".json"):
+            return True
+        return False
+
+    name_lower = archive_path.name.lower()
+    if name_lower.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                norm = info.filename.lstrip("./")
+                if _is_wanted(norm):
+                    results.append((norm, zf.read(info.filename)))
+    elif tarfile.is_tarfile(archive_path):
+        with tarfile.open(archive_path, "r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                norm = member.name.lstrip("./")
+                if _is_wanted(norm):
+                    f = tf.extractfile(member)
+                    if f is not None:
+                        results.append((norm, f.read()))
+    return results
+
+
+def _scan_archive(component: str, archive_path: Path) -> dict[str, Any]:
+    files = _iter_archive_files(archive_path)
+    if component == "xengine":
+        cap_text = ""
+        md_text = ""
+        dockerfiles: list[dict[str, Any]] = []
+        for norm, raw in sorted(files, key=lambda x: x[0]):
+            text = raw.decode("utf-8", errors="ignore")
+            if norm.endswith("worker/xengine_worker/capabilities.py"):
+                cap_text = text
+            elif norm.endswith("docs/guides/support-matrix.md"):
+                md_text = text
+            elif "/deploy/docker/Dockerfile." in ("/" + norm):
+                fname = norm.rsplit("/", 1)[-1]
+                dockerfiles.append(parse_dockerfile_entry(fname, f"deploy/docker/{fname}", text))
+        matrix = parse_capabilities_py(cap_text) if cap_text else []
+        source_file = "worker/xengine_worker/capabilities.py" if matrix else ""
+        if not matrix and md_text:
+            matrix = parse_support_matrix_md(md_text)
+            source_file = "docs/guides/support-matrix.md" if matrix else ""
+        return {"supportMatrix": matrix, "dockerfiles": dockerfiles, "sourceFile": source_file}
+    if component == "evolith":
+        profiles: list[dict[str, Any]] = []
+        for norm, raw in sorted(files, key=lambda x: x[0]):
+            if "/profiles/" in ("/" + norm) and norm.endswith(".json"):
+                fname = norm.rsplit("/", 1)[-1]
+                entry = parse_profile_entry(fname, raw.decode("utf-8", errors="ignore"))
+                if entry:
+                    profiles.append(entry)
+        return {"profiles": profiles, "sourceFile": "profiles/*.json"}
+    if component == "evalith":
+        suites: list[dict[str, Any]] = []
+        for norm, raw in sorted(files, key=lambda x: x[0]):
+            if "/builtin_suites/" in ("/" + norm) and norm.endswith(".json"):
+                fname = norm.rsplit("/", 1)[-1]
+                entry = parse_suite_entry(fname, raw.decode("utf-8", errors="ignore"))
+                if entry:
+                    suites.append(entry)
+        return {"evalithSuites": suites, "sourceFile": "src/evalith/builtin_suites/*.json"}
+    return {}
+
+
+def _scan_remote_dir(machine: dict[str, Any], component: str, remote_path: str) -> tuple[bool, dict[str, Any], str]:
+    """Read target metadata files directly from a local directory on a remote compute machine over SSH."""
+    if machine.get("auth_status") == "forbidden":
+        return False, {}, f"算力机 {machine.get('name')} 处于禁止使用状态"
+
+    py_script = r"""
+import json, sys
+from pathlib import Path
+
+comp = sys.argv[1]
+root = Path(sys.argv[2]).expanduser()
+if not root.is_dir():
+    print(json.dumps({"ok": False, "error": f"远端本地目录不存在: {root}"}))
+    sys.exit(0)
+
+files = {}
+if comp == "xengine":
+    for rel in ("worker/xengine_worker/capabilities.py", "docs/guides/support-matrix.md"):
+        p = root / rel
+        if p.is_file():
+            files[rel] = p.read_text(encoding="utf-8", errors="ignore")
+    dd = root / "deploy" / "docker"
+    if dd.is_dir():
+        for f in sorted(dd.glob("Dockerfile.*")):
+            if f.is_file():
+                files[f"deploy/docker/{f.name}"] = f.read_text(encoding="utf-8", errors="ignore")
+elif comp == "evolith":
+    pd = root / "profiles"
+    if pd.is_dir():
+        for f in sorted(pd.glob("*.json")):
+            if f.is_file():
+                files[f"profiles/{f.name}"] = f.read_text(encoding="utf-8", errors="ignore")
+elif comp == "evalith":
+    for cand in (root / "src" / "evalith" / "builtin_suites", root / "evalith" / "builtin_suites"):
+        if cand.is_dir():
+            for f in sorted(cand.glob("*.json")):
+                if f.is_file():
+                    files[f"src/evalith/builtin_suites/{f.name}"] = f.read_text(encoding="utf-8", errors="ignore")
+            break
+
+print(json.dumps({"ok": True, "files": files}))
+"""
+    cmd = f"python3 -c {shlex.quote(py_script)} {shlex.quote(component)} {shlex.quote(remote_path)}"
+    ok, out, err = _run_remote_or_local(machine, cmd, timeout_s=20)
+    if not ok:
+        return False, {}, f"SSH 读取远端目录失败：{err}"
+    try:
+        payload = json.loads(out.strip().splitlines()[-1])
+    except Exception:
+        return False, {}, "远端目录扫描输出解析失败"
+    if not payload.get("ok"):
+        return False, {}, str(payload.get("error") or "远端目录扫描失败")
+
+    files: dict[str, str] = payload.get("files") or {}
+    if component == "xengine":
+        cap_text = files.get("worker/xengine_worker/capabilities.py", "")
+        md_text = files.get("docs/guides/support-matrix.md", "")
+        matrix = parse_capabilities_py(cap_text) if cap_text else []
+        source_file = "worker/xengine_worker/capabilities.py" if matrix else ""
+        if not matrix and md_text:
+            matrix = parse_support_matrix_md(md_text)
+            source_file = "docs/guides/support-matrix.md" if matrix else ""
+        dockerfiles = [
+            parse_dockerfile_entry(k.rsplit("/", 1)[-1], k, v)
+            for k, v in sorted(files.items())
+            if k.startswith("deploy/docker/Dockerfile.")
+        ]
+        return True, {"supportMatrix": matrix, "dockerfiles": dockerfiles, "sourceFile": source_file}, ""
+    if component == "evolith":
+        profiles = []
+        for k, v in sorted(files.items()):
+            if k.startswith("profiles/") and k.endswith(".json"):
+                entry = parse_profile_entry(k.rsplit("/", 1)[-1], v)
+                if entry:
+                    profiles.append(entry)
+        return True, {"profiles": profiles, "sourceFile": "profiles/*.json"}, ""
+    if component == "evalith":
+        suites = []
+        for k, v in sorted(files.items()):
+            if k.endswith(".json"):
+                entry = parse_suite_entry(k.rsplit("/", 1)[-1], v)
+                if entry:
+                    suites.append(entry)
+        return True, {"evalithSuites": suites, "sourceFile": "src/evalith/builtin_suites/*.json"}, ""
+    return True, {}, ""
+
+
+# ---------------------------------------------------------------------------
+# Locate active local component source & refresh persisted SQLite catalog
+# ---------------------------------------------------------------------------
+
+def _default_controller_cache(component: str) -> Path:
+    return get_db_path().parent / "repos" / _COMP_CACHE_DIRNAME[component]
+
+
+def _scan_one_component(conn, component: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Scan local source for a single component. Returns (extracted_data, source_meta)."""
+    now = utc_now()
+    row = conn.execute(
+        """
+        SELECT * FROM component_versions
+        WHERE component = ?
+        ORDER BY is_default DESC, updated_at DESC
+        LIMIT 1
+        """,
+        (component,),
+    ).fetchone()
+
+    meta: dict[str, Any] = {
+        "component": component,
+        "status": "not_found",
+        "versionId": row["id"] if row else None,
+        "versionName": row["name"] if row else None,
+        "sourceType": (row["source_type"] or "git") if row else None,
+        "localPath": "",
+        "sourceFile": "",
+        "detectedAt": now,
+        "message": "",
+    }
+    empty_data: dict[str, Any] = {
+        "xengine": {"supportMatrix": [], "dockerfiles": []},
+        "evolith": {"profiles": []},
+        "evalith": {"evalithSuites": []},
+    }[component]
+
+    # Candidate resolution strictly from local paths/archives/controller cache (zero network!)
+    if row is not None:
+        st = (row["source_type"] or "git").strip()
+        art_path = (row["artifact_path"] or "").strip()
+        art_mid = (row["artifact_machine_id"] or "").strip()
+        repo_url = (row["repo_url"] or "").strip()
+
+        # Case 1: local_path on a specific compute machine
+        if st == "local_path" and art_mid and art_path:
+            m = conn.execute("SELECT * FROM machines WHERE id = ?", (art_mid,)).fetchone()
+            if not m:
+                meta["status"] = "error"
+                meta["message"] = f"关联算力机不存在（{art_mid}）"
+                return empty_data, meta
+            meta["localPath"] = f"[{m['name']}] {art_path}"
+            ok, data, err = _scan_remote_dir(dict(m), component, art_path)
+            if not ok:
+                meta["status"] = "error"
+                meta["message"] = err
+                return empty_data, meta
+            meta["status"] = "ok"
+            meta["sourceFile"] = data.pop("sourceFile", "")
+            meta["message"] = f"已从节点本地目录实时检测（{meta['localPath']}）"
+            return data, meta
+
+        # Case 2: local_path or offline_archive on controller host
+        if st in ("local_path", "offline_archive") and art_path:
+            p = Path(art_path).expanduser()
+            meta["localPath"] = str(p)
+            if not p.exists():
+                meta["status"] = "error"
+                meta["message"] = f"控制面本地路径不存在：{p}"
+                return empty_data, meta
+            if p.is_dir():
+                if component == "xengine":
+                    matrix, dockerfiles, src_f = _scan_xengine_dir(p)
+                    meta["status"] = "ok"
+                    meta["sourceFile"] = src_f
+                    meta["message"] = f"已从控制面本地目录实时检测（{p}）"
+                    return {"supportMatrix": matrix, "dockerfiles": dockerfiles}, meta
+                if component == "evolith":
+                    profiles = _scan_evolith_dir(p)
+                    meta["status"] = "ok"
+                    meta["sourceFile"] = "profiles/*.json"
+                    meta["message"] = f"已从控制面本地目录实时检测（{p}）"
+                    return {"profiles": profiles}, meta
+                if component == "evalith":
+                    suites = _scan_evalith_dir(p)
+                    meta["status"] = "ok"
+                    meta["sourceFile"] = "src/evalith/builtin_suites/*.json"
+                    meta["message"] = f"已从控制面本地目录实时检测（{p}）"
+                    return {"evalithSuites": suites}, meta
+            else:
+                try:
+                    data = _scan_archive(component, p)
+                    meta["status"] = "ok"
+                    meta["sourceFile"] = data.pop("sourceFile", "")
+                    meta["message"] = f"已从本地离线归档包实时检测（{p.name}）"
+                    return data, meta
+                except Exception as exc:
+                    meta["status"] = "error"
+                    meta["message"] = f"解析本地离线归档包失败：{exc}"
+                    return empty_data, meta
+
+        # Case 3: source_type == 'git' -> check if repo_url itself is a local path, else controller local cache
+        local_candidates: list[Path] = []
+        if repo_url and not repo_url.startswith(("http://", "https://", "git@", "ssh://")):
+            local_candidates.append(Path(repo_url).expanduser())
+        local_candidates.append(_default_controller_cache(component))
+
+        for cand in local_candidates:
+            if cand.is_dir():
+                meta["localPath"] = str(cand)
+                if component == "xengine":
+                    matrix, dockerfiles, src_f = _scan_xengine_dir(cand)
+                    meta["status"] = "ok"
+                    meta["sourceFile"] = src_f
+                    meta["message"] = f"已从控制面本地源码缓存实时检测（{cand}）"
+                    return {"supportMatrix": matrix, "dockerfiles": dockerfiles}, meta
+                if component == "evolith":
+                    profiles = _scan_evolith_dir(cand)
+                    meta["status"] = "ok"
+                    meta["sourceFile"] = "profiles/*.json"
+                    meta["message"] = f"已从控制面本地源码缓存实时检测（{cand}）"
+                    return {"profiles": profiles}, meta
+                if component == "evalith":
+                    suites = _scan_evalith_dir(cand)
+                    meta["status"] = "ok"
+                    meta["sourceFile"] = "src/evalith/builtin_suites/*.json"
+                    meta["message"] = f"已从控制面本地源码缓存实时检测（{cand}）"
+                    return {"evalithSuites": suites}, meta
+
+        meta["status"] = "not_found"
+        meta["message"] = (
+            f"未检测到 {component} 的本地源码目录或离线包（控制面缓存 {_default_controller_cache(component)} 不存在）。"
+            f"请在「组件与环境」登记本地目录或上传离线归档包。"
+        )
+        return empty_data, meta
+
+    # No component version registered at all -> still check controller local cache if present
+    cache_dir = _default_controller_cache(component)
+    if cache_dir.is_dir():
+        meta["localPath"] = str(cache_dir)
+        if component == "xengine":
+            matrix, dockerfiles, src_f = _scan_xengine_dir(cache_dir)
+            meta["status"] = "ok"
+            meta["sourceFile"] = src_f
+            meta["message"] = f"已从控制面本地目录检测（{cache_dir}）"
+            return {"supportMatrix": matrix, "dockerfiles": dockerfiles}, meta
+        if component == "evolith":
+            profiles = _scan_evolith_dir(cache_dir)
+            meta["status"] = "ok"
+            meta["sourceFile"] = "profiles/*.json"
+            meta["message"] = f"已从控制面本地目录检测（{cache_dir}）"
+            return {"profiles": profiles}, meta
+        if component == "evalith":
+            suites = _scan_evalith_dir(cache_dir)
+            meta["status"] = "ok"
+            meta["sourceFile"] = "src/evalith/builtin_suites/*.json"
+            meta["message"] = f"已从控制面本地目录检测（{cache_dir}）"
+            return {"evalithSuites": suites}, meta
+
+    meta["status"] = "not_found"
+    meta["message"] = f"尚未在「组件与环境」导入或登记本地 {component} 代码。"
+    return empty_data, meta
+
+
+def load_cached_local_catalog(conn=None) -> dict[str, Any]:
+    """Read last locally-scanned catalog from SQLite meta table (auto-scans once if missing)."""
+    own = conn is None
+    if own:
+        conn = get_conn()
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (CATALOG_META_KEY,)).fetchone()
+        if row and row["value"]:
+            try:
+                data = json.loads(row["value"])
+                if isinstance(data, dict) and "supportMatrix" in data and "meta" in data:
+                    return data
+            except Exception:
+                pass
+        return refresh_local_catalog(component="all", conn=conn)
+    finally:
+        if own:
+            conn.close()
+
+
+def refresh_local_catalog(component: str = "all", conn=None) -> dict[str, Any]:
+    """Re-scan local source code for one or all components and persist to SQLite meta table."""
+    own = conn is None
+    if own:
+        conn = get_conn()
+    try:
+        current: dict[str, Any] = {
+            "supportMatrix": [],
+            "dockerfiles": [],
+            "profiles": [],
+            "evalithSuites": [],
+            "meta": {},
+            "updatedAt": utc_now(),
+        }
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (CATALOG_META_KEY,)).fetchone()
+        if row and row["value"]:
+            try:
+                parsed = json.loads(row["value"])
+                if isinstance(parsed, dict):
+                    current.update(parsed)
+            except Exception:
+                pass
+
+        targets = ["xengine", "evolith", "evalith"] if component == "all" else [component]
+        meta_map = dict(current.get("meta") or {})
+        for comp in targets:
+            if comp not in _COMP_CACHE_DIRNAME:
+                continue
+            data, m = _scan_one_component(conn, comp)
+            current.update(data)
+            meta_map[comp] = m
+
+        current["meta"] = meta_map
+        current["updatedAt"] = utc_now()
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+            (CATALOG_META_KEY, json.dumps(current, ensure_ascii=False)),
+        )
+        if own:
+            conn.commit()
+        return current
+    finally:
+        if own:
+            conn.close()

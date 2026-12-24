@@ -22,7 +22,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from .db import get_conn, load_static_real_data, utc_now
+from .db import get_conn, utc_now
+from .local_catalog import load_cached_local_catalog
 from .prober import _run_remote_or_local
 from .sandbox import (
     compute_expiry_utc,
@@ -468,7 +469,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             meta = json.loads(weight["metadata_json"]) if weight.get("metadata_json") else {}
             mt = meta.get("modelType") or meta.get("textModelType")
             matched = [
-                r for r in load_static_real_data().get("supportMatrix", [])
+                r for r in load_cached_local_catalog().get("supportMatrix", [])
                 if r.get("backend") == machine["backend"] and mt in (r.get("modelTypes") or [])
             ]
             if matched:

@@ -1,7 +1,7 @@
-"""Real git ls-remote version resolver and remote Docker image checker."""
+"""Local-first git version resolver and Docker image checker."""
 from __future__ import annotations
 
-import shlex
+from pathlib import Path
 import subprocess
 from typing import Any
 
@@ -13,6 +13,23 @@ def resolve_git_ref(repo_url: str, git_ref: str, timeout_s: int = 15) -> tuple[b
     ref = (git_ref or "HEAD").strip()
     if not repo:
         return False, None, "Git 仓库地址为空"
+    # Local directory git repo first (air-gapped safe)
+    local_dir = Path(repo).expanduser()
+    if local_dir.is_dir():
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(local_dir), "rev-parse", f"{ref}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return True, proc.stdout.strip(), ""
+            err = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+            return False, None, f"本地 Git 仓库解析失败：{err}"
+        except Exception as exc:
+            return False, None, str(exc)
+
     # If user already entered a full 40-char hex SHA, keep as-is after verifying repo reachability
     is_full_sha = len(ref) == 40 and all(c in "0123456789abcdefABCDEF" for c in ref)
     target_ref = "HEAD" if is_full_sha else ref
@@ -25,7 +42,7 @@ def resolve_git_ref(repo_url: str, git_ref: str, timeout_s: int = 15) -> tuple[b
         )
         if proc.returncode != 0:
             err = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
-            return False, None, f"git ls-remote 失败：{err}"
+            return False, None, f"git ls-remote 失败（离线环境请改用本地路径或离线包）：{err}"
         if is_full_sha:
             return True, ref.lower(), ""
         lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]

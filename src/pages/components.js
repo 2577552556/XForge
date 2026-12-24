@@ -135,8 +135,9 @@ function renderPackagesTab(ctx) {
                       ${v.notes ? `<div class="cell-sub truncate" style="max-width:260px;" title="${escapeHtml(v.notes)}">${escapeHtml(v.notes)}</div>` : ''}
                     </td>
                     <td>
-                      <div class="flex-row" style="gap:6px;">
+                      <div class="flex-row flex-wrap" style="gap:6px;">
                         ${statusTag(sm.label, sm.tone, false)}
+                        ${v.has_git_history ? statusTag('含 Git 历史', 'success', false) : ''}
                         ${v.detected_version ? `<span class="font-mono text-xs text-muted">${escapeHtml(v.detected_version)}</span>` : ''}
                       </div>
                       <div class="cell-sub font-mono truncate" style="max-width:300px;" title="${escapeHtml(locText)}">${escapeHtml(locText)}</div>
@@ -156,6 +157,7 @@ function renderPackagesTab(ctx) {
                     </td>
                     <td class="col-actions">
                       <div class="row-actions">
+                        <button type="button" class="btn btn-sm" data-open-init-evo-ws="${escapeHtml(v.id)}" title="基于该版本拉出本地 Git 演化分支">拉出演化分支</button>
                         <button type="button" class="btn btn-sm" ${busy ? 'disabled' : ''} data-verify-comp="${escapeHtml(v.id)}">${busy ? '校验中…' : (st === 'git' ? '解析 SHA' : '完整性校验')}</button>
                         <button type="button" class="btn btn-sm" data-open-comp-form="${escapeHtml(v.id)}" data-comp-kind="${v.component}">编辑</button>
                         <button type="button" class="btn btn-sm" data-confirm-delete="component" data-target-id="${escapeHtml(v.id)}" data-target-name="${escapeHtml(v.name)}">删除</button>

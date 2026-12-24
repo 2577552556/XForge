@@ -67,6 +67,9 @@ export function renderOverlays(ctx) {
     else if (d.type === 'sandbox-logs') c = buildSandboxLogs(ctx, d);
     else if (d.type === 'release-form') c = buildReleaseForm(ctx, d);
     else if (d.type === 'release-detail') c = buildReleaseDetail(ctx, d);
+    else if (d.type === 'init-evo-ws') c = buildInitEvoWsDrawer(ctx, d);
+    else if (d.type === 'evo-export-form') c = buildEvoExportForm(ctx, d);
+    else if (d.type === 'evo-export-detail') c = buildEvoExportDetail(ctx, d);
 
     drawerRoot.innerHTML = `
       <div class="overlay-backdrop open" data-backdrop-close="drawer" role="dialog" aria-modal="true">
@@ -1640,6 +1643,217 @@ function buildReleaseDetail(ctx, d) {
     footerHtml: `
       ${rel.status === 'dry_run_ok' ? `<button type="button" class="btn btn-primary" data-confirm-publish-release="${escapeHtml(rel.id)}" data-target-name="${escapeHtml(rel.tag)}">确认正式构建并推送镜像</button>` : ''}
       ${rel.compose_yaml ? `<button type="button" class="btn" data-download-compose="${escapeHtml(rel.id)}">${icon('download', 14)} 下载 docker-compose.yaml</button>` : ''}
+      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
+    `,
+  };
+}
+
+// ── Local-Git Evolution Workspace & Air-Gapped Export / Online Push Drawers ──
+
+function buildInitEvoWsDrawer(ctx, d) {
+  const cv = (ctx.data.componentVersions || []).find((x) => x.id === d.compId);
+  const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
+  const f = d.form || {
+    component_version_id: cv?.id || '',
+    branch_name: `${cv?.component || 'xengine'}-opt-${new Date().toISOString().slice(5, 10).replace('-', '')}`,
+    machine_id: '',
+  };
+  d.form = f;
+  const busy = ctx.ui.busyKey === 'init-evo-ws';
+
+  return {
+    size: 'md',
+    titleHtml: `<span>基于「${escapeHtml(cv?.name || '组件')}」初始化本地 Git 演化分支</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="card-l3 text-xs text-muted">
+        将在所选节点创建独立的本地 Git 演化工作区，自动打上 <code>xforge-base</code> 基线标签并切出新分支 <code>xforge/evolve/&lt;name&gt;</code>。无论来源是离线压缩包、本地目录还是在线 Git，优化完成后均可在「镜像交付中心 → 代码演化成果带出」中一键打包带出或推送回合。
+      </div>
+      <div class="field-group">
+        <label class="field-label">演化分支简称 *</label>
+        <input class="input-field font-mono" value="${escapeHtml(f.branch_name)}" data-form-field="branch_name" placeholder="例如：mimo9b-sm120-kv-opt" />
+      </div>
+      <div class="field-group">
+        <label class="field-label">工作区所在节点</label>
+        <select class="select-ctrl" style="height:40px;" data-form-field="machine_id">
+          <option value="" ${!f.machine_id ? 'selected' : ''}>XForge 控制面本机</option>
+          ${machines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>算力机：${escapeHtml(m.name)} (${escapeHtml(m.backend)})</option>`).join('')}
+        </select>
+      </div>
+      ${d.createdResult ? alertBanner({
+        tone: 'success',
+        title: '本地 Git 演化工作区已就绪',
+        fact: `路径：${d.createdResult.repoPath} · 分支：${d.createdResult.branchName} · 基线 SHA：${(d.createdResult.baseCommit || '').slice(0, 12)}`,
+      }) : ''}
+    `,
+    footerHtml: `
+      ${d.createdResult
+        ? `<button type="button" class="btn btn-primary" data-copy="${escapeHtml(d.createdResult.repoPath)}">${icon('copy', 14)} 复制工作区路径</button>`
+        : `<button type="button" class="btn btn-primary" ${busy ? 'disabled' : ''} data-submit-init-evo-ws="1">${icon('check', 14)} ${busy ? '初始化中…' : '创建演化工作区'}</button>`}
+      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
+    `,
+  };
+}
+
+function buildEvoExportForm(ctx, d) {
+  const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
+  const receipts = ctx.data.receipts || [];
+  const f = d.form || {
+    name: `XEngine 离线优化成果-${new Date().toISOString().slice(0, 10)}`,
+    component: 'xengine',
+    machine_id: '',
+    repo_path: '',
+    base_commit: '',
+    export_mode: 'offline_bundle',
+    receipt_id: receipts[0]?.id || '',
+    remote_url: '',
+    target_branch: '',
+    force_ignore_privacy: false,
+    created_by: '杨家玮',
+  };
+  d.form = f;
+  const inspectBusy = ctx.ui.busyKey === 'inspect-evo-repo';
+  const submitBusy = ctx.ui.busyKey === 'submit-evo-export';
+  const info = d.inspected;
+
+  return {
+    size: 'lg',
+    titleHtml: `<span>导出本地 Git 演化成果 / 在线推送回合</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">成果名称 *</label>
+          <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">所属组件 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="component">
+            <option value="xengine" ${f.component === 'xengine' ? 'selected' : ''}>XEngine</option>
+            <option value="evalith" ${f.component === 'evalith' ? 'selected' : ''}>Evalith</option>
+            <option value="evolith" ${f.component === 'evolith' ? 'selected' : ''}>Evolith</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">本地 Git 演化仓所在节点</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="machine_id">
+            <option value="" ${!f.machine_id ? 'selected' : ''}>XForge 控制面本机</option>
+            ${machines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>算力机：${escapeHtml(m.name)} (${escapeHtml(m.backend)})</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">基线 Commit / Tag（留空自动识别 xforge-base）</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.base_commit)}" data-form-field="base_commit" placeholder="留空自动识别 xforge-base 或 origin/main" />
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label">演化 Git 仓库绝对路径 *</label>
+        <div class="flex-row" style="gap:8px;">
+          <input class="input-field font-mono" style="flex:1;" value="${escapeHtml(f.repo_path)}" data-form-field="repo_path" placeholder="/data/xforge-work/evolution/mimo9b-opt/XEngine" />
+          <button type="button" class="btn" ${inspectBusy ? 'disabled' : ''} data-exec-inspect-evo-repo="1">${inspectBusy ? '检查中…' : '预览提交与 Diff'}</button>
+        </div>
+      </div>
+
+      ${info ? `
+        <div class="card-l3">
+          <div class="flex-row" style="justify-content:space-between;margin-bottom:8px;">
+            <span class="text-xs fw-600">仓库预览：<code>${escapeHtml(info.branch)}</code> · ${info.commitCount} 个新增提交</span>
+            <span class="font-mono text-xs text-muted">${escapeHtml((info.baseCommit || '').slice(0, 10))} → ${escapeHtml((info.headCommit || '').slice(0, 10))}${info.dirtyCount ? ` · 未提交改动 ${info.dirtyCount} 项` : ''}</span>
+          </div>
+          ${info.commits?.length ? `
+            <div class="text-xs font-mono" style="max-height:110px;overflow:auto;display:flex;flex-direction:column;gap:4px;">
+              ${info.commits.slice(0, 10).map((c) => `<div><strong>${escapeHtml(c.short)}</strong> ${escapeHtml(c.subject)} <span class="text-subtle">(${escapeHtml(c.author)})</span></div>`).join('')}
+            </div>
+          ` : `<div class="text-xs text-muted">基线与当前 HEAD 之间暂无新增提交。</div>`}
+          ${info.diffStat ? `<pre class="font-mono text-xs" style="margin-top:8px;white-space:pre-wrap;opacity:0.85;">${escapeHtml(info.diffStat)}</pre>` : ''}
+        </div>
+      ` : ''}
+
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">出口模式 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="export_mode" data-rerender-drawer="1">
+            <option value="offline_bundle" ${f.export_mode === 'offline_bundle' ? 'selected' : ''}>离线成果带出包（git bundle + format-patch，保留完整历史）</option>
+            <option value="squash_patch" ${f.export_mode === 'squash_patch' ? 'selected' : ''}>离线单补丁包（Squashed .patch，适合精简评审）</option>
+            <option value="online_push" ${f.export_mode === 'online_push' ? 'selected' : ''}>在线环境直接推送分支（git push 回上游远端）</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">附带脱敏验收报告（可选）</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="receipt_id">
+            <option value="">不附带</option>
+            ${receipts.map((r) => `<option value="${escapeHtml(r.id)}" ${f.receipt_id === r.id ? 'selected' : ''}>${escapeHtml(r.id)} · ${escapeHtml(r.model || '')}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+
+      ${f.export_mode === 'online_push' ? `
+        <div class="kv-grid cols-2">
+          <div class="field-group">
+            <label class="field-label">上游远端仓库 URL（留空使用 origin）</label>
+            <input class="input-field font-mono" value="${escapeHtml(f.remote_url)}" data-form-field="remote_url" placeholder="git@github.com:org/XEngine.git" />
+          </div>
+          <div class="field-group">
+            <label class="field-label">目标推送分支名（留空自动生成）</label>
+            <input class="input-field font-mono" value="${escapeHtml(f.target_branch)}" data-form-field="target_branch" placeholder="xforge/evolve/mimo9b-opt" />
+          </div>
+        </div>
+      ` : ''}
+
+      <label class="flex-row" style="cursor:pointer;">
+        <input type="checkbox" class="checkbox-ctrl" ${f.force_ignore_privacy ? 'checked' : ''} data-form-check="force_ignore_privacy" />
+        <span class="text-xs text-muted">若命中隐私告警（内网 IP / 宿主机路径），经人工复核确认为误报后允许强制导出</span>
+      </label>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" ${submitBusy ? 'disabled' : ''} data-submit-evo-export="1">
+        ${icon('upload', 14)} ${submitBusy ? '正在扫描并处理…' : (f.export_mode === 'online_push' ? '扫描隐私并推送分支' : '扫描隐私并生成带出包')}
+      </button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildEvoExportDetail(ctx, d) {
+  const ex = (ctx.data.evolutionExports || []).find((x) => x.id === d.id);
+  if (!ex) return { titleHtml: '演化成果详情', size: 'lg', tabs: [], bodyHtml: '', footerHtml: '' };
+
+  return {
+    size: 'lg',
+    titleHtml: `<span>${escapeHtml(ex.name)}</span> ${neutralTag(ex.component.toUpperCase())}`,
+    tabs: [],
+    bodyHtml: `
+      ${kvGrid([
+        { key: '导出 ID', val: ex.id, mono: true, copy: ex.id },
+        { key: '演化分支', val: ex.branch_name || '—', mono: true },
+        { key: '提交范围', val: `${(ex.base_commit || '').slice(0, 12)} → ${(ex.head_commit || '').slice(0, 12)} (${ex.commit_count} commits)`, mono: true },
+        { key: '来源节点 / 仓库', val: `${ex.machine_name || '控制面'} · ${ex.repo_path}`, mono: true },
+        { key: '隐私脱敏门禁', val: ex.privacy_ok ? '通过（零敏感信息）' : '含豁免项' },
+        { key: '产物指纹 / 远端', val: ex.export_mode === 'online_push' ? `${ex.remote_url} (${ex.pushed_ref})` : (ex.bundle_sha256 ? `sha256:${ex.bundle_sha256.slice(0, 16)}` : '—'), mono: true },
+      ], 3)}
+      ${ex.privacy_report ? alertBanner({ tone: ex.privacy_ok ? 'info' : 'warning', title: '隐私脱敏扫描结果', fact: ex.privacy_report }) : ''}
+      ${ex.merge_guide ? codeBlock({ title: '合并回上游原版本指引 (MERGE_GUIDE.md)', lang: 'markdown', content: ex.merge_guide }) : ''}
+      ${ex.diff_stat ? codeBlock({ title: '变更文件统计 (git diff --stat)', lang: 'text', content: ex.diff_stat }) : ''}
+      ${ex.commits?.length ? `
+        <div class="card-l2">
+          <div class="card-header"><span class="card-title">包含的本地 Git 提交 (${ex.commits.length})</span></div>
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead><tr><th>SHA</th><th>提交说明</th><th>作者</th><th>时间</th></tr></thead>
+              <tbody>
+                ${ex.commits.map((c) => `<tr><td class="font-mono text-xs">${escapeHtml(c.short)}</td><td class="text-sm">${escapeHtml(c.subject)}</td><td class="text-xs text-muted">${escapeHtml(c.author)}</td><td class="font-mono text-xs text-subtle">${escapeHtml((c.date || '').slice(0, 19))}</td></tr>`).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      ` : ''}
+    `,
+    footerHtml: `
+      ${ex.export_mode !== 'online_push' && ex.bundle_path ? `<a class="btn btn-primary" href="/api/evolution/exports/${encodeURIComponent(ex.id)}/download" download>${icon('download', 14)} 下载离线成果带出包 (.tar.gz)</a>` : ''}
       <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
     `,
   };

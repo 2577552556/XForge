@@ -63,6 +63,7 @@ const ctx = {
     componentVersions: [],
     baseImages: [],
     offlineEnvs: [],
+    evolutionExports: [],
     tasks: [],
     sandboxes: [],
     releases: [],
@@ -98,6 +99,7 @@ const ctx = {
     envDeployMachineId: '',
     readinessMachineId: '',
     readinessResults: {},
+    releaseTab: 'evolution',
     taskViewTab: 'tasks',
     taskSubpage: parseTaskSubpage(),
     taskForm: null,
@@ -986,6 +988,76 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
+    // Releases & Local-Git Evolution Exports (Air-Gapped Bundle + Online Push)
+    if (el.dataset.releaseTab) { ctx.ui.releaseTab = el.dataset.releaseTab; renderPage(); return; }
+    if (el.dataset.openInitEvoWs) { ctx.ui.drawer = { type: 'init-evo-ws', compId: el.dataset.openInitEvoWs }; renderOverlays(ctx); return; }
+    if (el.dataset.submitInitEvoWs) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.component_version_id || !f?.branch_name?.trim()) { showToast('请填写演化分支简称', 'warning'); return; }
+      ctx.ui.busyKey = 'init-evo-ws';
+      renderOverlays(ctx);
+      const res = await api.initEvolutionWorkspace({
+        component_version_id: f.component_version_id,
+        branch_name: f.branch_name.trim(),
+        machine_id: f.machine_id || '',
+      });
+      ctx.ui.busyKey = null;
+      if (ctx.ui.drawer?.type === 'init-evo-ws') {
+        ctx.ui.drawer.createdResult = res;
+        renderOverlays(ctx);
+      }
+      showToast(`本地 Git 演化分支 ${res.branchName} 已就绪`, 'success');
+      return;
+    }
+    if (el.dataset.openEvoExportForm) { ctx.ui.drawer = { type: 'evo-export-form' }; renderOverlays(ctx); return; }
+    if (el.dataset.openEvoExportDetail) { ctx.ui.drawer = { type: 'evo-export-detail', id: el.dataset.openEvoExportDetail }; renderOverlays(ctx); return; }
+    if (el.dataset.execInspectEvoRepo) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.repo_path?.trim()) { showToast('请先填写演化 Git 仓库绝对路径', 'warning'); return; }
+      ctx.ui.busyKey = 'inspect-evo-repo';
+      renderOverlays(ctx);
+      const info = await api.inspectEvolutionRepo({
+        repo_path: f.repo_path.trim(),
+        machine_id: f.machine_id || '',
+        base_commit: (f.base_commit || '').trim(),
+      });
+      ctx.ui.busyKey = null;
+      if (ctx.ui.drawer?.type === 'evo-export-form') {
+        ctx.ui.drawer.inspected = info;
+        if (!f.base_commit && info.baseCommit) f.base_commit = info.baseCommit;
+        if (!f.remote_url && info.remoteUrl) f.remote_url = info.remoteUrl;
+        renderOverlays(ctx);
+      }
+      showToast(`识别到 ${info.commitCount} 个新增提交（${info.branch}）`, 'success');
+      return;
+    }
+    if (el.dataset.submitEvoExport) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.name?.trim() || !f?.repo_path?.trim()) { showToast('请填写成果名称与演化 Git 仓库路径', 'warning'); return; }
+      ctx.ui.busyKey = 'submit-evo-export';
+      renderOverlays(ctx);
+      const created = await api.createEvolutionExport({
+        name: f.name.trim(),
+        component: f.component || 'xengine',
+        machine_id: f.machine_id || '',
+        repo_path: f.repo_path.trim(),
+        base_commit: (f.base_commit || '').trim(),
+        export_mode: f.export_mode || 'offline_bundle',
+        receipt_id: f.receipt_id || '',
+        remote_url: (f.remote_url || '').trim(),
+        target_branch: (f.target_branch || '').trim(),
+        force_ignore_privacy: Boolean(f.force_ignore_privacy),
+        created_by: (f.created_by || '杨家玮').trim(),
+      });
+      ctx.ui.busyKey = null;
+      await reloadBootstrap(true);
+      ctx.ui.releaseTab = 'evolution';
+      ctx.ui.drawer = { type: 'evo-export-detail', id: created.id };
+      renderAll();
+      showToast(created.export_mode === 'online_push' ? `已推送分支 ${created.pushed_ref} 至上游仓库` : `离线演化成果带出包已生成，可立即下载`, 'success');
+      return;
+    }
+
     // Releases (Fail-Closed Publish & Compose Export)
     if (el.dataset.openReleaseForm) { ctx.ui.drawer = { type: 'release-form' }; renderOverlays(ctx); return; }
     if (el.dataset.openReleaseDetail) { ctx.ui.drawer = { type: 'release-detail', id: el.dataset.openReleaseDetail }; renderOverlays(ctx); return; }
@@ -1231,6 +1303,7 @@ document.addEventListener('click', async (e) => {
       else if (kind === 'task') await api.deleteTask(id);
       else if (kind === 'sandbox') await api.deleteSandbox(id);
       else if (kind === 'release') await api.deleteRelease(id);
+      else if (kind === 'evolution_export') await api.deleteEvolutionExport(id);
       ctx.ui.modal = null;
       ctx.ui.drawer = null;
       await reloadBootstrap(true);
@@ -1334,7 +1407,7 @@ document.addEventListener('change', async (e) => {
     if (t.dataset.reviewSandboxSelect) { ctx.ui.reviewSandboxId = t.value; renderPage(); return; }
     if (t.dataset.formField && ctx.ui.drawer?.form) {
       ctx.ui.drawer.form[t.dataset.formField] = t.value;
-      if (t.dataset.rerenderDrawer || ['connection_mode', 'ssh_auth_type', 'task_mode', 'machine_id', 'sandbox_source', 'source_type', 'env_kind'].includes(t.dataset.formField)) renderOverlays(ctx);
+      if (t.dataset.rerenderDrawer || ['connection_mode', 'ssh_auth_type', 'task_mode', 'machine_id', 'sandbox_source', 'source_type', 'env_kind', 'export_mode'].includes(t.dataset.formField)) renderOverlays(ctx);
       return;
     }
     if (t.dataset.formCheck && ctx.ui.drawer?.form) {

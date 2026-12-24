@@ -166,10 +166,15 @@ export function initTaskForm(ctx, opts = {}) {
   const mode = opts.task_mode || 'onboarding_baseline';
   const modeCard = MODE_CARDS.find((c) => c.id === mode) || MODE_CARDS[0];
 
-  let defaultGpu = boundCamp?.gpu_indices || '0';
-  if (!boundCamp?.gpu_indices && defaultMachine?.lastProbe?.gpus?.length) {
-    const freeGpu = defaultMachine.lastProbe.gpus.find((g) => (g.memUsedMiB || 0) < 4096);
-    if (freeGpu !== undefined) defaultGpu = String(freeGpu.index);
+  const reqCount = Math.max(1, Number(boundCamp?.target_gpu_count || 1));
+  let defaultGpu = '0';
+  if (defaultMachine?.lastProbe?.gpus?.length) {
+    const freeGpus = defaultMachine.lastProbe.gpus.filter((g) => (g.memUsedMiB || 0) < 4096);
+    if (freeGpus.length >= reqCount) {
+      defaultGpu = freeGpus.slice(0, reqCount).map((g) => g.index).join(',');
+    } else if (freeGpus.length > 0) {
+      defaultGpu = freeGpus.map((g) => g.index).join(',');
+    }
   }
 
   const defBase = boundCamp?.baseline_receipt_id
@@ -462,44 +467,26 @@ function renderCampaignOverview(ctx) {
         </div>
 
         <div class="card-body">
-          <!-- 约束任务书核心参数条 -->
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(175px,1fr));gap:10px;margin-bottom:12px;">
+          <!-- 静态起始条件卡片 -->
+          <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:10px;">
             <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
               <div class="text-xs text-muted">部署卡数与并行拓扑</div>
               <div class="font-mono" style="font-size:15px;font-weight:700;margin-top:3px;">${camp.target_gpu_count} 卡 · ${escapeHtml(camp.parallel_strategy || 'TP')}</div>
-              <div class="text-xs text-subtle">GPU 卡槽：${escapeHtml(camp.gpu_indices || '0')}</div>
+              <div class="text-xs text-subtle">执行时按实时空闲 GPU 动态分配卡槽</div>
             </div>
             <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
-              <div class="text-xs text-muted">目标上下文与并发</div>
-              <div class="font-mono" style="font-size:15px;font-weight:700;margin-top:3px;">${Math.round((camp.target_context_len || 32768) / 1024)}K · C=${camp.target_concurrency || 16}</div>
-              <div class="text-xs text-subtle">KV 精度：${escapeHtml((camp.kv_cache_dtype || 'bf16').toUpperCase())} · 池 ${camp.kv_pool_gb ? `${camp.kv_pool_gb} GB` : '自动推导'}</div>
+              <div class="text-xs text-muted">目标上下文、并发与 KV 精度</div>
+              <div class="font-mono" style="font-size:15px;font-weight:700;margin-top:3px;">${Math.round((camp.target_context_len || 32768) / 1024)}K · C=${camp.target_concurrency || 16} · ${escapeHtml((camp.kv_cache_dtype || 'bf16').toUpperCase())}</div>
+              <div class="text-xs text-subtle">HBM KV 池容量由显存余量动态推导</div>
             </div>
             <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
-              <div class="text-xs text-muted">外置 KV Cache 存储期望</div>
+              <div class="text-xs text-muted">外置 KV Cache 管理方式</div>
               <div style="font-size:13px;font-weight:700;margin-top:3px;">${escapeHtml(EXT_CACHE_LABELS[camp.external_cache_type] || '仅 HBM')}</div>
               <div class="text-xs text-subtle truncate" title="${escapeHtml(camp.external_cache_path || '')}">
                 ${camp.external_cache_type !== 'none' ? `${camp.external_cache_gb || 0} GB @ ${camp.external_cache_bw_gbps || 25} GB/s · ${escapeHtml(camp.external_cache_path || '未填挂载路径')}` : '纯 GPU 显存模式'}
               </div>
             </div>
-            <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
-              <div class="text-xs text-muted">SLO 验收红线</div>
-              <div class="font-mono" style="font-size:13px;font-weight:600;margin-top:4px;">
-                TTFT ${camp.slo_ttft_ms ? `≤${camp.slo_ttft_ms}ms` : '未设'} · TPOT ${camp.slo_tpot_ms ? `≤${camp.slo_tpot_ms}ms` : '未设'}
-              </div>
-              <div class="text-xs text-subtle">吞吐 ${camp.slo_throughput_tps ? `≥${camp.slo_throughput_tps} tok/s` : '未设'}</div>
-            </div>
           </div>
-
-          ${sloChecks.length ? `
-            <div class="flex-row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px;">
-              <span class="text-xs text-muted">当前最佳 vs SLO 红线：</span>
-              ${sloChecks.map((sc) => statusTag(
-                `${sc.key} ${sc.actual} (要求 ${sc.target})`,
-                sc.passed === true ? 'success' : sc.passed === false ? 'error' : 'neutral',
-                false,
-              )).join('')}
-            </div>
-          ` : ''}
 
           ${camp.charter_notes ? `<div class="text-xs text-muted" style="padding:8px 10px;border-left:3px solid var(--c-accent);background:var(--c-surface-2);border-radius:4px;">工程期望备注：${escapeHtml(camp.charter_notes)}</div>` : ''}
         </div>
@@ -1263,19 +1250,14 @@ export function initCampaignForm(ctx, id = 'new', trigger = 'initial_onboarding'
     evalith_version_id: cvs.find((c) => c.component === 'evalith' && c.is_default)?.id || '',
     evolith_version_id: cvs.find((c) => c.component === 'evolith' && c.is_default)?.id || '',
     target_gpu_count: 1,
-    gpu_indices: '0',
     parallel_strategy: 'TP',
     target_context_len: 32768,
-    kv_pool_gb: '',
     kv_cache_dtype: 'bf16',
     external_cache_type: 'none',
     external_cache_path: '/mnt/yrcloudfile/kvcache',
     external_cache_gb: 512,
     external_cache_bw_gbps: 25,
     target_concurrency: 16,
-    slo_ttft_ms: 1500,
-    slo_tpot_ms: 40,
-    slo_throughput_tps: '',
     charter_notes: '',
     evo_repo_path: '',
     evo_branch: '',
@@ -1471,23 +1453,14 @@ function renderCampaignFormSubpage(ctx) {
               </div>
             </div>
 
-            <div class="form-grid-3">
-              <div class="field-group">
-                <label class="field-label">KV Cache 精度</label>
-                <div class="choice-pills">
-                  ${['bf16', 'fp16', 'fp8', 'int8', 'auto'].map((k) => `
-                    <button type="button" class="choice-pill ${f.kv_cache_dtype === k ? 'is-selected' : ''}" data-pick-subform="campaign:kv_cache_dtype:${k}">${k.toUpperCase()}</button>
-                  `).join('')}
-                </div>
+            <div class="field-group">
+              <label class="field-label">KV Cache 精度</label>
+              <div class="choice-pills">
+                ${['bf16', 'fp16', 'fp8', 'int8', 'auto'].map((k) => `
+                  <button type="button" class="choice-pill ${f.kv_cache_dtype === k ? 'is-selected' : ''}" data-pick-subform="campaign:kv_cache_dtype:${k}">${k.toUpperCase()}</button>
+                `).join('')}
               </div>
-              <div class="field-group">
-                <label class="field-label">默认 GPU 卡槽</label>
-                <input class="input-field font-mono" type="text" value="${escapeHtml(f.gpu_indices || '0')}" placeholder="0 或 0,1" data-subform="campaign" data-sub-field="gpu_indices" />
-              </div>
-              <div class="field-group">
-                <label class="field-label">HBM KV 池大小 (GB)</label>
-                <input class="input-field font-mono" type="number" step="0.5" value="${escapeHtml(String(f.kv_pool_gb ?? ''))}" placeholder="留空按显存自动推导" data-subform="campaign" data-sub-field="kv_pool_gb" />
-              </div>
+              <span class="field-help">GPU 空闲卡槽与 HBM KV 池容量将在每次实际执行时按显存余量动态分配</span>
             </div>
 
             <div class="field-group">
@@ -1520,32 +1493,10 @@ function renderCampaignFormSubpage(ctx) {
             ` : ''}
           </div>
 
-          <!-- 3. SLO 验收目标 -->
-          <div class="form-section-card">
-            <div class="form-section-head">
-              <div class="form-section-title"><span class="form-section-num">3</span> SLO 性能验收目标</div>
-              <span class="form-section-sub">项目总览与人工验收台自动逐项核验</span>
-            </div>
-            <div class="form-grid-3">
-              <div class="field-group">
-                <label class="field-label">TTFT P50 上限 (ms)</label>
-                <input class="input-field font-mono" type="number" value="${escapeHtml(String(f.slo_ttft_ms ?? ''))}" placeholder="如 1500" data-subform="campaign" data-sub-field="slo_ttft_ms" />
-              </div>
-              <div class="field-group">
-                <label class="field-label">TPOT P50 上限 (ms)</label>
-                <input class="input-field font-mono" type="number" step="0.5" value="${escapeHtml(String(f.slo_tpot_ms ?? ''))}" placeholder="如 35" data-subform="campaign" data-sub-field="slo_tpot_ms" />
-              </div>
-              <div class="field-group">
-                <label class="field-label">峰值吞吐下限 (tok/s)</label>
-                <input class="input-field font-mono" type="number" value="${escapeHtml(String(f.slo_throughput_tps ?? ''))}" placeholder="如 1200" data-subform="campaign" data-sub-field="slo_throughput_tps" />
-              </div>
-            </div>
-          </div>
-
           ${!isEdit && f.trigger_source === 'tester_report' ? `
             <div class="form-section-card">
               <div class="form-section-head">
-                <div class="form-section-title"><span class="form-section-num">4</span> 测试人员初始测试报告</div>
+                <div class="form-section-title"><span class="form-section-num">3</span> 测试人员初始测试报告</div>
                 <span class="form-section-sub">粘贴后创建时自动解析 TTFT / TPOT / 吞吐 / 并发</span>
               </div>
               <div class="form-grid-2">
@@ -1586,14 +1537,14 @@ function renderCampaignFormSubpage(ctx) {
 
         <!-- 右侧粘性配置摘要 -->
         <div class="card-l2" style="position:sticky;top:16px;">
-          <div class="card-header"><h3 class="card-title">当前约束配置核对</h3></div>
+          <div class="card-header"><h3 class="card-title">起始条件核对</h3></div>
           <div class="card-body flex-col" style="gap:10px;font-size:12.5px;">
             <div><span class="text-muted">算力机：</span><strong>${escapeHtml(selMachine?.name || '未选')}</strong> (${escapeHtml(selMachine?.backend || '')})</div>
             <div><span class="text-muted">模型权重：</span><strong>${escapeHtml(selWeight?.name || '未选')}</strong></div>
             <div><span class="text-muted">卡数与拓扑：</span><strong class="font-mono">${f.target_gpu_count} 卡 · ${escapeHtml(f.parallel_strategy)}</strong></div>
             <div><span class="text-muted">上下文与并发：</span><strong class="font-mono">${Math.round((f.target_context_len || 32768) / 1024)}K · C=${f.target_concurrency} · ${escapeHtml((f.kv_cache_dtype || 'bf16').toUpperCase())}</strong></div>
             <div><span class="text-muted">外置 Cache：</span><strong>${escapeHtml(EXT_CACHE_LABELS[f.external_cache_type] || '纯 HBM')}</strong></div>
-            <div><span class="text-muted">SLO 红线：</span><span class="font-mono">TTFT ${f.slo_ttft_ms ? `≤${f.slo_ttft_ms}ms` : '未设'} · TPOT ${f.slo_tpot_ms ? `≤${f.slo_tpot_ms}ms` : '未设'}</span></div>
+            <div class="text-xs text-subtle">GPU 卡槽、HBM KV 池容量及性能对标目标均在运行与迭代阶段动态计算。</div>
             <div style="border-top:1px solid var(--c-border);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
               <button type="button" class="btn btn-primary" style="width:100%;justify-content:center;" data-submit-campaign="${isEdit ? escapeHtml(f.editId) : 'new'}">${isEdit ? '保存并重算物理极限' : '创建优化项目并测算物理极限'}</button>
               <button type="button" class="btn" style="width:100%;justify-content:center;" data-task-view="campaigns">取消返回</button>

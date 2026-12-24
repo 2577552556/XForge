@@ -499,7 +499,10 @@ def parse_tester_report_text(raw_text: str) -> dict[str, Any]:
     if m_tps:
         out["throughput_tps"] = round(float(m_tps.group(1)), 1)
 
-    m_ctx = re.search(r"(?:context|上下文|ctx|prompt)[^\d]{0,16}(\d+)\s*(k)?\b", txt, re.I)
+    m_ctx = (
+        re.search(r"(\d+)\s*(k)\s*(?:context|上下文|ctx|prompt)", txt, re.I)
+        or re.search(r"(?:context|上下文|ctx|prompt)[^\d]{0,16}(\d+)\s*(k)?\b", txt, re.I)
+    )
     if m_ctx:
         v = int(m_ctx.group(1))
         out["context_len"] = v * 1024 if (m_ctx.group(2) or v <= 512) else v

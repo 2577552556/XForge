@@ -1492,8 +1492,9 @@ function buildTaskDetail(ctx, d) {
           ` : ''}
         </div>
         <div class="flex-row flex-wrap" style="gap:6px;">
+          ${activeRun?.validation_ok && activeRun?.apply_dir ? `<button type="button" class="btn btn-sm btn-primary" data-promote-day0-run="${escapeHtml(activeRun.id)}">${icon('play', 13)} 使用此 Runner 继续部署立基线</button>` : ''}
           <button type="button" class="btn btn-sm" data-open-day0-prompt="1">修改默认提示词</button>
-          <button type="button" class="btn btn-sm btn-primary" data-open-day0-retry="${escapeHtml(t.id)}" ${anyDay0Running ? 'disabled' : ''}>
+          <button type="button" class="btn btn-sm ${activeRun?.validation_ok ? '' : 'btn-primary'}" data-open-day0-retry="${escapeHtml(t.id)}" ${anyDay0Running ? 'disabled' : ''}>
             ${icon('sparkles', 13)} ${day0Runs.length ? '效果不达标 · 再次触发 AI' : '手动触发 AI 编写'}
           </button>
         </div>

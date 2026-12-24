@@ -166,4 +166,6 @@ export const api = {
     request('POST', `/api/tasks/${encodeURIComponent(taskId)}/day0-runs/preview-prompt`, { user_feedback: userFeedback }),
   triggerDay0Run: (taskId, payload) =>
     request('POST', `/api/tasks/${encodeURIComponent(taskId)}/day0-runs`, payload),
+  promoteDay0Run: (runId) =>
+    request('POST', `/api/day0-runs/${encodeURIComponent(runId)}/promote`),
 };

@@ -3918,6 +3918,74 @@ def api_trigger_task_day0_run(task_id: str, body: Day0TriggerIn) -> dict[str, An
         raise HTTPException(status_code=404, detail=str(exc))
 
 
+@app.post("/api/day0-runs/{run_id}/promote")
+def api_promote_day0_run(run_id: str) -> dict[str, Any]:
+    """Register an AI-generated Day-0 XEngine workspace as a verified component_version and bind to campaign."""
+    now = utc_now()
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"未找到 Day-0 记录：{run_id}")
+        r = row_to_day0_run(row)
+        apply_dir = (r.get("apply_dir") or "").strip()
+        if not apply_dir:
+            raise HTTPException(status_code=400, detail="该次 Day-0 记录尚未写入目标机工作目录，请先开启自动落盘重试")
+        task = conn.execute("SELECT * FROM pipeline_tasks WHERE id = ?", (r["task_id"],)).fetchone()
+        task_d = dict(task) if task else {}
+
+        ver_id = f"ver-day0-{run_id[-6:]}"
+        ver_name = f"XEngine Day-0 AI ({r.get('model_type') or 'custom'} · #{r.get('attempt_no') or 1})"
+        notes = f"由 Day-0 多 Agent ({run_id}) 自动生成并通过校验：{r.get('validation_summary') or ''}"
+        conn.execute(
+            """
+            INSERT INTO component_versions
+            (id, component, name, repo_url, git_ref, resolved_sha, resolved_at, is_default, notes,
+             source_type, artifact_path, artifact_machine_id, verify_status, verify_detail, verified_at,
+             created_at, updated_at)
+            VALUES (?, 'xengine', ?, '', ?, ?, ?, 0, ?, 'remote_path', ?, ?, 'verified', ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                artifact_path = excluded.artifact_path,
+                verify_status = 'verified',
+                verify_detail = excluded.verify_detail,
+                verified_at = excluded.verified_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                ver_id, ver_name, f"day0/{r.get('model_type') or 'custom'}",
+                f"day0-{run_id[-8:]}", now, notes,
+                apply_dir, r.get("machine_id") or "",
+                r.get("validation_summary") or "py_compile + capabilities 通过", now,
+                now, now,
+            ),
+        )
+        if r.get("campaign_id"):
+            conn.execute(
+                "UPDATE optimization_campaigns SET xengine_version_id = ?, updated_at = ? WHERE id = ?",
+                (ver_id, now, r["campaign_id"]),
+            )
+        conn.commit()
+        ver_row = dict(conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone())
+        return {
+            "ok": True,
+            "version": ver_row,
+            "taskPreset": {
+                "campaign_id": r.get("campaign_id") or "",
+                "task_mode": "onboarding_baseline",
+                "machine_id": r.get("machine_id") or task_d.get("machine_id") or "",
+                "gpu_indices": task_d.get("gpu_indices") or "0",
+                "weight_id": r.get("weight_id") or task_d.get("weight_id") or "",
+                "base_image_id": task_d.get("base_image_id") or "",
+                "xengine_version_id": ver_id,
+                "suite_id": task_d.get("suite_id") or "quick_smoke",
+                "only_preflight": False,
+            },
+        }
+    finally:
+        conn.close()
+
+
 # ── Static Frontend Hosting ──
 
 app.mount("/src", StaticFiles(directory=str(REPO_ROOT / "src")), name="src")

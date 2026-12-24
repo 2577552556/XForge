@@ -267,7 +267,7 @@ export function renderReview(ctx) {
                 </div>
                 <div class="flex-row" style="gap:6px;">
                   ${runningSandboxes.length ? `
-                    <select class="select" style="width:auto;min-width:220px;" data-review-sandbox-select="1">
+                    <select class="select-ctrl" style="width:auto;min-width:220px;" data-review-sandbox-select="1">
                       ${runningSandboxes.map((s) => `<option value="${escapeHtml(s.id)}" ${s.id === selectedSbxId ? 'selected' : ''}>${escapeHtml(s.name)} (${escapeHtml(s.machine_name || '')} · GPU ${escapeHtml(s.gpu_indices)})</option>`).join('')}
                     </select>
                   ` : statusTag('当前无运行中受管沙箱', 'neutral', false)}
@@ -294,19 +294,19 @@ export function renderReview(ctx) {
                 </div>
 
                 <div class="flex-row" style="gap:8px;">
-                  <input id="review-chat-input" class="input" type="text" placeholder="${selectedSbx ? `向 ${selectedSbx.name} 发送真实测试 Prompt…` : '可输入自定义 Prompt（若无运行中沙箱请先在任务页拉起）'}" />
+                  <input id="review-chat-input" class="input-field" style="flex:1;" type="text" placeholder="${selectedSbx ? `向 ${selectedSbx.name} 发送真实测试 Prompt…` : '可输入自定义 Prompt（若无运行中沙箱请先在任务页拉起）'}" />
                   <button type="button" class="btn btn-primary" data-send-real-chat="${escapeHtml(active.id)}" ${!selectedSbx && !machines.length ? 'disabled' : ''}>发送实测</button>
                 </div>
               </div>
             </div>
 
-            <!-- 3. 签核拍板与下一轮优化闭环 -->
+            <!-- 3. 人工签核与持续优化闭环 -->
             <div class="card-l2">
-              <div class="card-header"><h3 class="card-title">人工签核拍板与持续优化闭环</h3></div>
+              <div class="card-header"><h3 class="card-title">人工签核与持续优化闭环</h3></div>
               <div class="card-body">
-                <div class="field" style="margin-bottom:10px;">
+                <div class="field-group" style="margin-bottom:12px;">
                   <label class="field-label">签核意见 / 退回原因（退回时自动附带上方失败试测对话写入问题库）</label>
-                  <textarea id="review-signoff-note" class="textarea" rows="2" placeholder="如：32K 上下文精度与吞吐均达到 SLO 且超越 vLLM 18%，准予签核发布；或：长文本提取出现幻觉，退回进入下一轮优化。">${escapeHtml(active.signoff?.note || '')}</textarea>
+                  <textarea id="review-signoff-note" class="textarea-field" rows="2" placeholder="如：32K 上下文精度与吞吐均达到 SLO 且超越 vLLM 18%，准予签核发布；或：长文本提取出现幻觉，退回进入下一轮优化。">${escapeHtml(active.signoff?.note || '')}</textarea>
                 </div>
                 <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
                   <button type="button" class="btn btn-primary" data-signoff-approve="${escapeHtml(active.id)}">

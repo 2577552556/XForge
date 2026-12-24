@@ -392,31 +392,31 @@ function renderCampaignOverview(ctx) {
           </div>
         </div>
         <div class="card-body">
-          <div style="display:flex;align-items:stretch;gap:6px;overflow-x:auto;padding-bottom:4px;">
+          <div class="flow-strip">
             ${flowNodes.map((n, idx) => {
               const p = statePalette[n.state] || statePalette.todo;
               return `
-                <div style="flex:1;min-width:162px;display:flex;flex-direction:column;justify-content:space-between;padding:11px 12px;border-radius:var(--r-md);border:1.5px solid ${p.border};background:${p.bg};">
+                <div class="flow-node is-${n.state}">
                   <div>
                     <div class="flex-between" style="gap:4px;">
-                      <span class="font-mono text-xs" style="font-weight:700;color:var(--c-muted);">STEP ${n.step}</span>
+                      <span class="font-mono text-xs" style="font-weight:700;color:var(--c-ink-3);">STEP ${n.step}</span>
                       ${statusTag(p.badge, p.tone, n.state === 'active')}
                     </div>
-                    <div style="font-size:13.5px;font-weight:700;margin-top:6px;color:var(--c-ink);">${escapeHtml(n.title)}</div>
+                    <div style="font-size:14px;font-weight:700;margin-top:6px;color:var(--c-ink);">${escapeHtml(n.title)}</div>
                     <div class="font-mono text-xs" style="font-weight:600;margin-top:5px;color:var(--c-ink);">${escapeHtml(n.metric)}</div>
-                    <div class="text-xs text-muted" style="margin-top:2px;line-height:1.4;">${escapeHtml(n.sub)}</div>
+                    <div class="text-xs text-muted" style="margin-top:3px;line-height:1.45;">${escapeHtml(n.sub)}</div>
                   </div>
-                  <div style="margin-top:10px;">${n.actionHtml}</div>
+                  <div style="margin-top:12px;">${n.actionHtml}</div>
                 </div>
                 ${idx < flowNodes.length - 1 ? `
-                  <div style="display:flex;align-items:center;color:var(--c-subtle);flex-shrink:0;" aria-hidden="true">
+                  <div class="flow-arrow" aria-hidden="true">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 5 7 7-7 7"/></svg>
                   </div>
                 ` : ''}
               `;
             }).join('')}
           </div>
-          <div class="flex-between" style="margin-top:10px;padding:7px 12px;border-radius:var(--r-md);background:var(--c-surface-2);border:1px dashed var(--c-border);font-size:12px;color:var(--c-muted);flex-wrap:wrap;gap:8px;">
+          <div class="flow-loop-bar">
             <span>↺ <strong>多轮优化回环</strong>：人工验收退回、或阶段交付后测试人员提交新报告，均可基于当前里程碑继续开启 <strong>第 ${nextRoundNo} 轮</strong>（保留完整本地 Git 提交历史与回滚经验）。</span>
             <span class="font-mono">本地分支：${escapeHtml(camp.evo_branch || '未绑定')}</span>
           </div>
@@ -807,22 +807,22 @@ function renderTaskCreateSubpage(ctx) {
             <div class="card-header"><h3 class="card-title">1. 选择执行阶段与关联优化项目</h3></div>
             <div class="card-body">
               ${campaigns.length ? `
-                <div class="field" style="margin-bottom:12px;">
+                <div class="field-group" style="margin-bottom:14px;">
                   <label class="field-label">关联优化项目（自动注入部署约束、基线与轮次记录）</label>
-                  <select class="select" data-task-field="campaign_id">
+                  <select class="select-ctrl" data-task-field="campaign_id">
                     <option value="">不关联项目（独立任务）</option>
                     ${campaigns.map((c) => `<option value="${escapeHtml(c.id)}" ${f.campaign_id === c.id ? 'selected' : ''}>${escapeHtml(c.name)} (${escapeHtml(c.machine_name || '')} · ${c.target_gpu_count}卡 · ${Math.round((c.target_context_len || 32768) / 1024)}K)</option>`).join('')}
                   </select>
                 </div>
               ` : ''}
 
-              <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;">
+              <div class="form-grid-3">
                 ${MODE_CARDS.map((mc) => {
                   const active = f.task_mode === mc.id;
                   return `
-                    <button type="button" data-select-task-mode="${mc.id}" style="text-align:left;padding:12px;border-radius:var(--r-md);border:2px solid ${active ? 'var(--c-accent)' : 'var(--c-border)'};background:${active ? 'rgba(37,99,235,0.06)' : 'var(--c-surface)'};cursor:pointer;">
-                      <div class="text-xs font-mono" style="color:var(--c-accent);font-weight:700;">${mc.badge}</div>
-                      <div style="font-size:13.5px;font-weight:700;margin:4px 0;color:var(--c-ink);">${mc.title}</div>
+                    <button type="button" class="mode-select-card ${active ? 'is-selected' : ''}" data-select-task-mode="${mc.id}">
+                      <div class="text-xs font-mono" style="color:var(--c-primary);font-weight:700;">${mc.badge}</div>
+                      <div style="font-size:13.5px;font-weight:700;margin:5px 0;color:var(--c-ink);">${mc.title}</div>
                       <div class="text-xs text-muted" style="line-height:1.5;">${mc.desc}</div>
                     </button>
                   `;
@@ -830,15 +830,15 @@ function renderTaskCreateSubpage(ctx) {
               </div>
 
               ${f.task_mode === 'onboarding_baseline' ? `
-                <label class="flex-row" style="gap:8px;margin-top:10px;font-size:12.5px;color:var(--c-muted);cursor:pointer;">
+                <label class="flex-row" style="gap:8px;margin-top:12px;font-size:12.5px;color:var(--c-ink-2);cursor:pointer;">
                   <input type="checkbox" data-task-field="only_preflight" ${f.only_preflight ? 'checked' : ''} />
                   <span>仅执行离线能力预检（不启动容器、不占用 GPU，用于快速排查 Day-0 支持情况）</span>
                 </label>
               ` : ''}
 
-              <div class="field" style="margin-top:12px;">
+              <div class="field-group" style="margin-top:14px;">
                 <label class="field-label">任务名称</label>
-                <input class="input" type="text" value="${escapeHtml(f.name || '')}" data-task-field="name" />
+                <input class="input-field" type="text" value="${escapeHtml(f.name || '')}" data-task-field="name" />
               </div>
             </div>
           </div>
@@ -847,33 +847,33 @@ function renderTaskCreateSubpage(ctx) {
           <div class="card-l2">
             <div class="card-header"><h3 class="card-title">2. 目标算力机、GPU 卡槽与本地权重</h3></div>
             <div class="card-body">
-              <div class="form-grid">
-                <div class="field">
+              <div class="form-grid-2">
+                <div class="field-group">
                   <label class="field-label">算力机器</label>
-                  <select class="select" data-task-field="machine_id">
+                  <select class="select-ctrl" data-task-field="machine_id">
                     ${allowedMachines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>${escapeHtml(m.name)} (${escapeHtml(m.backend)})</option>`).join('')}
                   </select>
                 </div>
-                <div class="field">
+                <div class="field-group">
                   <label class="field-label">本地模型权重</label>
-                  <select class="select" data-task-field="weight_id">
+                  <select class="select-ctrl" data-task-field="weight_id">
                     ${weightOpts.map((w) => `<option value="${escapeHtml(w.id)}" ${f.weight_id === w.id ? 'selected' : ''}>${escapeHtml(w.name)} (${escapeHtml(w.path)})</option>`).join('')}
                   </select>
                 </div>
-                <div class="field">
+                <div class="field-group">
                   <label class="field-label">基础运行镜像</label>
-                  <select class="select" data-task-field="base_image_id">
+                  <select class="select-ctrl" data-task-field="base_image_id">
                     ${images.map((i) => `<option value="${escapeHtml(i.id)}" ${f.base_image_id === i.id ? 'selected' : ''}>${escapeHtml(i.name)}</option>`).join('')}
                   </select>
                 </div>
-                <div class="field">
+                <div class="field-group">
                   <label class="field-label">GPU 卡号（逗号分隔，自动推导 TP）</label>
-                  <input class="input font-mono" type="text" value="${escapeHtml(f.gpu_indices || '0')}" data-task-field="gpu_indices" />
+                  <input class="input-field font-mono" type="text" value="${escapeHtml(f.gpu_indices || '0')}" data-task-field="gpu_indices" />
                 </div>
               </div>
 
               ${probedGpus.length ? `
-                <div style="margin-top:10px;">
+                <div style="margin-top:12px;">
                   <div class="text-xs text-muted" style="margin-bottom:6px;">点选空闲卡槽（绿=空闲可安全拉起沙箱）：</div>
                   <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
                     ${probedGpus.map((g) => {
@@ -897,41 +897,41 @@ function renderTaskCreateSubpage(ctx) {
             <div class="card-l2">
               <div class="card-header"><h3 class="card-title">3. Evalith 门控套件、对标基线与沙箱/外置 Cache 参数</h3></div>
               <div class="card-body">
-                <div class="form-grid">
-                  <div class="field">
+                <div class="form-grid-2">
+                  <div class="field-group">
                     <label class="field-label">Evalith 内置 Suite</label>
-                    <select class="select" data-task-field="suite_id">
+                    <select class="select-ctrl" data-task-field="suite_id">
                       ${suites.map((s) => `<option value="${escapeHtml(s.id)}" ${f.suite_id === s.id ? 'selected' : ''}>${escapeHtml(s.name || s.id)} (${s.gates || 0}门控/${s.scenarios || 0}场景)</option>`).join('')}
                     </select>
                   </div>
-                  <div class="field">
+                  <div class="field-group">
                     <label class="field-label">对比基线报告 (--incumbent)</label>
-                    <select class="select" data-task-field="baseline_receipt_id">
+                    <select class="select-ctrl" data-task-field="baseline_receipt_id">
                       <option value="">无基线（首次实测）</option>
                       ${receipts.map((r) => `<option value="${escapeHtml(r.id)}" ${f.baseline_receipt_id === r.id ? 'selected' : ''}>${r.isAgentBaseline ? '★ ' : ''}${escapeHtml(r.id)} · ${escapeHtml(r.model)} (${escapeHtml(r.version)})</option>`).join('')}
                     </select>
                   </div>
-                  <div class="field">
+                  <div class="field-group">
                     <label class="field-label">最大上下文长度 (max_model_len)</label>
-                    <input class="input font-mono" type="number" value="${escapeHtml(String(f.max_model_len || 32768))}" data-task-field="max_model_len" />
+                    <input class="input-field font-mono" type="number" value="${escapeHtml(String(f.max_model_len || 32768))}" data-task-field="max_model_len" />
                   </div>
-                  <div class="field">
+                  <div class="field-group">
                     <label class="field-label">目标并发 / max_seqs</label>
-                    <input class="input font-mono" type="number" value="${escapeHtml(String(f.max_seqs || 16))}" data-task-field="max_seqs" />
+                    <input class="input-field font-mono" type="number" value="${escapeHtml(String(f.max_seqs || 16))}" data-task-field="max_seqs" />
                   </div>
-                  <div class="field">
+                  <div class="field-group">
                     <label class="field-label">外置 KV Cache 池类型</label>
-                    <select class="select" data-task-field="external_cache_type">
+                    <select class="select-ctrl" data-task-field="external_cache_type">
                       ${Object.entries(EXT_CACHE_LABELS).map(([k, v]) => `<option value="${k}" ${f.external_cache_type === k ? 'selected' : ''}>${escapeHtml(v)}</option>`).join('')}
                     </select>
                   </div>
-                  <div class="field">
-                    <label class="field-label">外置 Cache 宿主机挂载路径（如焱融 /mnt/yrcloudfile/kv）</label>
-                    <input class="input font-mono" type="text" value="${escapeHtml(f.external_cache_path || '')}" placeholder="/mnt/yrcloudfile/kvcache" data-task-field="external_cache_path" />
+                  <div class="field-group">
+                    <label class="field-label">外置 Cache 宿主机挂载路径</label>
+                    <input class="input-field font-mono" type="text" value="${escapeHtml(f.external_cache_path || '')}" placeholder="/mnt/yrcloudfile/kvcache" data-task-field="external_cache_path" />
                   </div>
                 </div>
 
-                <div class="flex-row" style="gap:16px;flex-wrap:wrap;margin-top:12px;">
+                <div class="flex-row" style="gap:16px;flex-wrap:wrap;margin-top:14px;">
                   <label class="flex-row" style="gap:6px;font-size:12.5px;cursor:pointer;">
                     <input type="checkbox" data-task-field="keep_sandbox_for_review" ${f.keep_sandbox_for_review ? 'checked' : ''} />
                     <span>跑完后保留受管沙箱供「人工验收台」直连实测</span>
@@ -947,9 +947,9 @@ function renderTaskCreateSubpage(ctx) {
                 </div>
 
                 ${activeSandboxes.length ? `
-                  <div class="field" style="margin-top:12px;">
+                  <div class="field-group" style="margin-top:14px;">
                     <label class="field-label">复用已有运行中沙箱（可选；留空则自动拉全新隔离容器）</label>
-                    <select class="select" data-task-field="sandbox_id">
+                    <select class="select-ctrl" data-task-field="sandbox_id">
                       <option value="">自动拉起全新隔离受管沙箱（推荐）</option>
                       ${activeSandboxes.map((s) => `<option value="${escapeHtml(s.id)}" ${f.sandbox_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)} (${escapeHtml(s.endpoint_url)} · GPU ${escapeHtml(s.gpu_indices)})</option>`).join('')}
                     </select>
@@ -963,22 +963,22 @@ function renderTaskCreateSubpage(ctx) {
           <div class="card-l2">
             <div class="card-header"><h3 class="card-title">${showEval ? '4' : '3'}. 组件版本锁定（离线制品优先）</h3></div>
             <div class="card-body">
-              <div class="form-grid" style="grid-template-columns:repeat(3,minmax(0,1fr));">
-                <div class="field">
+              <div class="form-grid-3">
+                <div class="field-group">
                   <label class="field-label">XEngine 版本</label>
-                  <select class="select" data-task-field="xengine_version_id">
+                  <select class="select-ctrl" data-task-field="xengine_version_id">
                     ${xengineVers.map((v) => `<option value="${escapeHtml(v.id)}" ${f.xengine_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.source_type || 'git')})</option>`).join('')}
                   </select>
                 </div>
-                <div class="field">
+                <div class="field-group">
                   <label class="field-label">Evalith 裁判版本</label>
-                  <select class="select" data-task-field="evalith_version_id">
+                  <select class="select-ctrl" data-task-field="evalith_version_id">
                     ${evalithVers.map((v) => `<option value="${escapeHtml(v.id)}" ${f.evalith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('')}
                   </select>
                 </div>
-                <div class="field">
+                <div class="field-group">
                   <label class="field-label">Evolith 版本</label>
-                  <select class="select" data-task-field="evolith_version_id">
+                  <select class="select-ctrl" data-task-field="evolith_version_id">
                     ${evolithVers.map((v) => `<option value="${escapeHtml(v.id)}" ${f.evolith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('')}
                   </select>
                 </div>

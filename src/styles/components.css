@@ -1453,3 +1453,195 @@
 .fw-600 { font-weight: 600; }
 .fw-500 { font-weight: 500; }
 .truncate { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ── Structured Form Sections, Grids & Wide Drawer (v4.0) ── */
+.drawer-panel.drawer-xl {
+  width: min(780px, 94vw);
+}
+
+.field-group .select-ctrl {
+  width: 100%;
+  height: 40px;
+}
+
+.form-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 16px;
+}
+
+.form-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px 14px;
+}
+
+@media (max-width: 720px) {
+  .form-grid-2,
+  .form-grid-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.form-section-card {
+  background: var(--c-surface-tray);
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-lg, 12px);
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.form-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--c-border-subtle, var(--c-border));
+}
+
+.form-section-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--c-ink);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.form-section-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--c-primary-light);
+  color: var(--c-primary);
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--f-mono);
+}
+
+.form-section-sub {
+  font-size: 12px;
+  color: var(--c-ink-3);
+}
+
+.form-details-box {
+  border: 1px dashed var(--c-border);
+  border-radius: var(--r-md, 10px);
+  padding: 12px 16px;
+  background: var(--c-surface);
+}
+
+.form-details-box summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--c-ink-2);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.form-details-box[open] summary {
+  margin-bottom: 14px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--c-border);
+  color: var(--c-ink);
+}
+
+/* ── Visual 6-Stage Optimization Pipeline Flow ── */
+.flow-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 2px 6px;
+}
+
+.flow-node {
+  flex: 1;
+  min-width: 168px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 14px;
+  border-radius: var(--r-lg, 12px);
+  border: 1px solid var(--c-border);
+  background: var(--c-surface);
+  transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+}
+
+.flow-node:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
+}
+
+.flow-node.is-done {
+  border-color: var(--c-success-border, rgba(16, 185, 129, 0.35));
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.06) 0%, var(--c-surface) 100%);
+}
+
+.flow-node.is-current,
+.flow-node.is-active {
+  border-color: var(--c-primary);
+  box-shadow: 0 0 0 1px var(--c-primary-20);
+  background: linear-gradient(180deg, var(--c-primary-light) 0%, var(--c-surface) 100%);
+}
+
+.flow-node.is-warning {
+  border-color: var(--c-warning-border, rgba(245, 158, 11, 0.4));
+  background: linear-gradient(180deg, rgba(245, 158, 11, 0.08) 0%, var(--c-surface) 100%);
+}
+
+.flow-node.is-todo {
+  background: var(--c-surface-tray);
+}
+
+.flow-arrow {
+  display: flex;
+  align-items: center;
+  color: var(--c-ink-3);
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+
+.flow-loop-bar {
+  margin-top: 10px;
+  padding: 9px 14px;
+  border-radius: var(--r-md, 10px);
+  background: var(--c-surface-tray);
+  border: 1px dashed var(--c-border);
+  font-size: 12px;
+  color: var(--c-ink-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.mode-select-card {
+  text-align: left;
+  padding: 14px 16px;
+  border-radius: var(--r-lg, 12px);
+  border: 1.5px solid var(--c-border);
+  background: var(--c-surface);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.mode-select-card:hover {
+  border-color: var(--c-primary);
+}
+
+.mode-select-card.is-selected {
+  border-color: var(--c-primary);
+  background: var(--c-primary-light);
+  box-shadow: 0 0 0 2px var(--c-primary-20);
+}

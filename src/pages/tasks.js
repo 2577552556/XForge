@@ -168,7 +168,7 @@ function renderTaskCreateSubpage(ctx) {
       ];
 
   const tasks = ctx.data.tasks || [];
-  const runningSandboxes = (ctx.data.sandboxes || []).filter((s) => s.status === 'running' || s.status === 'starting');
+  const activeSandboxes = (ctx.data.sandboxes || []).filter((s) => s.status === 'running' || s.status === 'starting');
   const totalSandboxes = (ctx.data.sandboxes || []).length;
 
   return `
@@ -178,7 +178,7 @@ function renderTaskCreateSubpage(ctx) {
           验证与基线任务 <span class="tab-count">${tasks.length}</span>
         </button>
         <button type="button" class="pill-tab" data-close-task-create="1" data-task-view="sandboxes">
-          受管沙箱容器 <span class="tab-count">${runningSandboxes.length}/${totalSandboxes}</span>
+          受管沙箱容器 <span class="tab-count">${activeSandboxes.length}/${totalSandboxes}</span>
         </button>
         <button type="button" class="pill-tab active" data-open-task-form="1">
           ${icon('play', 13)} 新建并启动任务

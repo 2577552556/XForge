@@ -276,17 +276,20 @@ elif [ -f "$SRC" ]; then
   case "$SRC" in
     *.zip) python3 -c "import zipfile; zipfile.ZipFile('$SRC').extractall('$TMP')" ;;
     *.bundle) git clone "$SRC" "$DST" ;;
+    *.tar.gz|*.tgz) tar -xzf "$SRC" -C "$TMP" ;;
+    *.tar.bz2|*.tbz2) tar -xjf "$SRC" -C "$TMP" ;;
+    *.tar.xz|*.txz) tar -xJf "$SRC" -C "$TMP" ;;
     *) tar -xf "$SRC" -C "$TMP" ;;
   esac
   if [ -d "$TMP" ] && [ "$(ls -A "$TMP" | wc -l)" -eq 1 ]; then
     ONLY=$(ls -A "$TMP")
     if [ -d "$TMP/$ONLY" ]; then
-      mv "$TMP/$ONLY"/* "$TMP/$ONLY"/.[!.]* "$DST"/ 2>/dev/null || mv "$TMP/$ONLY"/* "$DST"/
+      cp -a "$TMP/$ONLY/." "$DST/"
     else
-      mv "$TMP"/* "$DST"/
+      cp -a "$TMP/." "$DST/"
     fi
   elif [ -d "$TMP" ] && [ "$(ls -A "$TMP" | wc -l)" -gt 1 ]; then
-    mv "$TMP"/* "$DST"/
+    cp -a "$TMP/." "$DST/"
   fi
   rm -rf "$TMP"
 else
@@ -356,20 +359,28 @@ echo __OFFLINE_SYNC_OK__
 """
     else:
         payload_bytes = src.read_bytes()
+        if payload_bytes[:2] == b"\x1f\x8b" or low.endswith((".tar.gz", ".tgz")):
+            tar_flags = "-xzf"
+        elif payload_bytes[:3] == b"BZh" or low.endswith((".tar.bz2", ".tbz2")):
+            tar_flags = "-xjf"
+        elif payload_bytes[:6] == b"\xfd7zXZ\x00" or low.endswith((".tar.xz", ".txz")):
+            tar_flags = "-xJf"
+        else:
+            tar_flags = "-xf"
         remote_cmd = f"""set -e
 TMP={shlex.quote(target_dir + '.__tmp')}
 DST={shlex.quote(target_dir)}
 rm -rf "$DST" "$TMP" && mkdir -p "$DST" "$TMP"
-tar -xf - -C "$TMP"
+tar {tar_flags} - -C "$TMP"
 if [ "$(ls -A "$TMP" | wc -l)" -eq 1 ]; then
   ONLY=$(ls -A "$TMP")
   if [ -d "$TMP/$ONLY" ]; then
-    mv "$TMP/$ONLY"/* "$TMP/$ONLY"/.[!.]* "$DST"/ 2>/dev/null || mv "$TMP/$ONLY"/* "$DST"/
+    cp -a "$TMP/$ONLY/." "$DST/"
   else
-    mv "$TMP"/* "$DST"/
+    cp -a "$TMP/." "$DST/"
   fi
 else
-  mv "$TMP"/* "$DST"/
+  cp -a "$TMP/." "$DST/"
 fi
 rm -rf "$TMP"
 echo __OFFLINE_SYNC_OK__

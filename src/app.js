@@ -51,6 +51,40 @@ const NAV_GROUPS = [
 
 const ALL_NAV_ITEMS = NAV_GROUPS.flatMap((g) => g.items);
 
+async function copyTextToClipboard(text, anchorEl = null) {
+  const val = String(text ?? '');
+  if (!val) return false;
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(val);
+      return true;
+    } catch {
+      // Fallback to execCommand below
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = val;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  ta.style.left = '-9999px';
+  ta.style.opacity = '0';
+  const mount = anchorEl?.closest?.('.modal, .drawer') || document.body;
+  mount.appendChild(ta);
+  let ok = false;
+  try {
+    ta.focus({ preventScroll: true });
+    ta.select();
+    ta.setSelectionRange(0, val.length);
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  } finally {
+    ta.remove();
+  }
+  return ok;
+}
+
 const ctx = {
   data: {
     serverTimeUtc: '',
@@ -336,7 +370,16 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (el.dataset.drawerTab && ctx.ui.drawer) { ctx.ui.drawer.tab = el.dataset.drawerTab; renderOverlays(ctx); return; }
-    if (el.dataset.copy) { navigator.clipboard?.writeText(el.dataset.copy).catch(() => {}); showToast('已复制到剪贴板', 'success'); return; }
+    if (el.dataset.copy !== undefined) {
+      const text = el.dataset.copy === '__pre__'
+        ? (el.closest('.code-block')?.querySelector('pre')?.textContent ?? '')
+        : el.dataset.copy;
+      if (!text) { showToast('没有可复制的内容', 'warning'); return; }
+      copyTextToClipboard(text, el).then((ok) => {
+        showToast(ok ? '已复制到剪贴板' : '复制失败，请手动选中复制', ok ? 'success' : 'warning');
+      });
+      return;
+    }
 
     // 1. Machines CRUD + Probe
     if (el.dataset.computeTab) { ctx.ui.computeTab = el.dataset.computeTab; renderPage(); return; }

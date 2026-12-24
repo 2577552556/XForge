@@ -89,7 +89,7 @@ export function codeBlock({ title, lang = 'text', content }) {
     <div class="code-block">
       <div class="code-block-header">
         <span class="font-mono">${escapeHtml(title)} <span class="text-subtle">· ${escapeHtml(lang)}</span></span>
-        <button type="button" class="btn btn-sm" data-copy="${escapeHtml(content)}">
+        <button type="button" class="btn btn-sm" data-copy="__pre__">
           ${icon('copy', 13)} 复制
         </button>
       </div>

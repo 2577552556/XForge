@@ -791,6 +791,43 @@ function renderCampaignOverview(ctx) {
   const signedRcp = campReceipts.find((r) => r.signoff?.status === 'approved');
   const optRounds = rounds.filter((r) => r.round_type !== 'onboarding_baseline');
   const hasRunningRound = rounds.some((r) => r.decision === 'running') || tasks.some((t) => t.campaign_id === camp.id && (t.status === 'running' || t.status === 'queued'));
+  const campDay0Runs = (ctx.data.day0Runs || [])
+    .filter((r) => r.campaign_id === camp.id)
+    .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+  const latestCampD0 = campDay0Runs[0] || null;
+  const d0Running = latestCampD0 && ['queued', 'running'].includes(latestCampD0.status);
+  const d0Ready = latestCampD0 && latestCampD0.status === 'completed' && latestCampD0.validation_ok === true;
+  const d0NeedsRetry = latestCampD0 && !d0Running && !d0Ready;
+  const d0ActiveStep = d0Running ? (latestCampD0.agent_trace || []).slice(-1)[0]?.title || '多 Agent 协同编写中' : '';
+
+  const stage2State = hasBaseline ? 'done' : (d0Running ? 'active' : (d0Ready || d0NeedsRetry ? 'warning' : (hasRunningRound ? 'active' : 'current')));
+  const stage2Metric = hasBaseline
+    ? `TPOT ${baseM.tpotMs ?? '—'}ms`
+    : d0Running
+      ? `AI 编写中 #${latestCampD0.attempt_no}`
+      : d0Ready
+        ? `Day-0 Runner 已就绪`
+        : d0NeedsRetry
+          ? `Day-0 待重试 #${latestCampD0.attempt_no}`
+          : (hasRunningRound ? '执行中…' : '待首次部署');
+  const stage2Sub = hasBaseline
+    ? `TTFT ${baseM.ttftMs ?? '—'}ms · 已锁基线`
+    : d0Running
+      ? `${d0ActiveStep}…`
+      : d0Ready
+        ? (latestCampD0.validation_summary || '校验通过 · 可直接部署立基线')
+        : d0NeedsRetry
+          ? (latestCampD0.validation_summary || latestCampD0.error_message || '效果未达标，可改提示词重试')
+          : '能力预检→自动部署立基线';
+  const stage2ActionHtml = hasBaseline
+    ? `<button type="button" class="btn btn-sm" style="width:100%;justify-content:center;" data-open-receipt="${escapeHtml(camp.baseline_receipt_id)}">查看基线</button>`
+    : d0Running
+      ? `<button type="button" class="btn btn-sm btn-primary" style="width:100%;justify-content:center;" data-open-task-detail="${escapeHtml(latestCampD0.task_id)}">查看 AI 进度</button>`
+      : d0Ready && latestCampD0.apply_dir
+        ? `<div class="flex-row" style="gap:4px;width:100%;"><button type="button" class="btn btn-sm btn-primary" style="flex:1;justify-content:center;" data-promote-day0-run="${escapeHtml(latestCampD0.id)}">继续部署</button><button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(latestCampD0.task_id)}">结果</button></div>`
+        : d0NeedsRetry
+          ? `<button type="button" class="btn btn-sm btn-primary" style="width:100%;justify-content:center;" data-open-task-detail="${escapeHtml(latestCampD0.task_id)}">查看并重试 AI</button>`
+          : `<button type="button" class="btn btn-sm btn-primary" style="width:100%;justify-content:center;" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-mode="onboarding_baseline">立即执行</button>`;
 
   const flowNodes = [
     {
@@ -804,12 +841,10 @@ function renderCampaignOverview(ctx) {
     {
       step: '02',
       title: '校验与首次基线',
-      state: hasBaseline ? 'done' : (hasRunningRound ? 'active' : 'current'),
-      metric: hasBaseline ? `TPOT ${baseM.tpotMs ?? '—'}ms` : (hasRunningRound ? '执行中…' : '待首次部署'),
-      sub: hasBaseline ? `TTFT ${baseM.ttftMs ?? '—'}ms · 已锁基线` : '能力预检→自动部署立基线',
-      actionHtml: hasBaseline
-        ? `<button type="button" class="btn btn-sm" style="width:100%;justify-content:center;" data-open-receipt="${escapeHtml(camp.baseline_receipt_id)}">查看基线</button>`
-        : `<button type="button" class="btn btn-sm btn-primary" style="width:100%;justify-content:center;" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-mode="onboarding_baseline">立即执行</button>`,
+      state: stage2State,
+      metric: stage2Metric,
+      sub: stage2Sub,
+      actionHtml: stage2ActionHtml,
     },
     {
       step: '03',
@@ -1530,22 +1565,24 @@ function renderTaskQueue(ctx) {
             ${liveTask.error_message ? (() => {
               const isDay0 = /Day-0|capabilities ERROR|does not support model_type|runner=NONE/i.test(`${liveTask.error_message || ''}\n${liveTask.log_text || ''}`);
               const latestD0 = (ctx.data.day0Runs || []).find((r) => r.task_id === liveTask.id);
+              const d0Act = latestD0 && ['queued', 'running'].includes(latestD0.status);
+              const d0Step = d0Act ? ((latestD0.agent_trace || []).slice(-1)[0]?.title || '多 Agent 编写中') : '';
               return `
-                <div class="flex-between flex-wrap" style="gap:10px;margin-top:12px;padding:10px 12px;border-radius:var(--r-md);background:var(--c-error-bg);border:1px solid var(--c-error-border);">
+                <div class="flex-between flex-wrap" style="gap:10px;margin-top:12px;padding:10px 12px;border-radius:var(--r-md);background:${latestD0?.validation_ok ? 'rgba(16,185,129,0.08)' : 'var(--c-error-bg)'};border:1px solid ${latestD0?.validation_ok ? 'rgba(16,185,129,0.35)' : 'var(--c-error-border)'};">
                   <div class="flex-row flex-wrap" style="gap:8px;">
-                    <span class="text-xs" style="color:var(--c-error-ink);font-weight:500;">当前阻断：${escapeHtml(liveTask.error_message)}</span>
+                    <span class="text-xs" style="color:${latestD0?.validation_ok ? 'var(--c-ink)' : 'var(--c-error-ink)'};font-weight:500;">
+                      ${latestD0?.validation_ok ? `Day-0 AI 已完成：${escapeHtml(latestD0.validation_summary || '校验通过')}` : `当前阻断：${escapeHtml(liveTask.error_message)}`}
+                    </span>
                     ${latestD0 ? statusTag(
-                      ['queued', 'running'].includes(latestD0.status) ? `AI 编写中 #${latestD0.attempt_no}` : (latestD0.validation_ok ? `AI 已生成 #${latestD0.attempt_no}` : `AI #${latestD0.attempt_no} 待重试`),
-                      ['queued', 'running'].includes(latestD0.status) ? 'navy' : (latestD0.validation_ok ? 'success' : 'warning'),
-                      ['queued', 'running'].includes(latestD0.status),
+                      d0Act ? `AI 编写中 #${latestD0.attempt_no} · ${d0Step}` : (latestD0.validation_ok ? `AI 已完成 #${latestD0.attempt_no} · 校验通过` : `AI #${latestD0.attempt_no} 待重试`),
+                      d0Act ? 'navy' : (latestD0.validation_ok ? 'success' : 'warning'),
+                      d0Act,
                     ) : ''}
                   </div>
                   <div class="flex-row flex-wrap" style="gap:6px;">
-                    ${isDay0 ? `<button type="button" class="btn btn-sm btn-primary" data-open-day0-retry="${escapeHtml(liveTask.id)}">${icon('sparkles', 12)} ${latestD0 ? '再次触发 AI / 改提示词' : '触发 AI 编写 Runner'}</button>` : ''}
-                    ${isDay0 && liveTask.campaign_id ? `<button type="button" class="btn btn-sm" data-jump-day0-round="${escapeHtml(liveTask.id)}">${icon('plus', 12)} 发起 Day-0 轮次</button>` : ''}
-                    ${isDay0 ? `<button type="button" class="btn btn-sm" data-jump-components="xengine">切换 XEngine 版本</button>` : ''}
-                    <button type="button" class="btn btn-sm" data-retry-task="${escapeHtml(liveTask.id)}">调整参数重跑</button>
-                    <button type="button" class="btn btn-sm" data-jump-task-issue="${escapeHtml(liveTask.id)}">建档问题单</button>
+                    ${latestD0?.validation_ok && latestD0?.apply_dir ? `<button type="button" class="btn btn-sm btn-primary" data-promote-day0-run="${escapeHtml(latestD0.id)}">${icon('play', 12)} 使用此 Runner 继续部署立基线</button>` : ''}
+                    ${isDay0 ? `<button type="button" class="btn btn-sm ${latestD0?.validation_ok ? '' : 'btn-primary'}" data-open-day0-retry="${escapeHtml(liveTask.id)}">${icon('sparkles', 12)} ${latestD0 ? '再次触发 AI / 改提示词' : '触发 AI 编写 Runner'}</button>` : ''}
+                    ${latestD0 ? `<button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(liveTask.id)}">查看 Day-0 结果</button>` : ''}
                     ${liveTask.campaign_id ? `<button type="button" class="btn btn-sm" data-jump-campaign="${escapeHtml(liveTask.campaign_id)}">所属项目</button>` : ''}
                   </div>
                 </div>

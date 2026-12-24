@@ -1,47 +1,45 @@
-// 核心串联页：优化前准备 / 优化后回归验收流水线 + 独立新建子页面 (#tasks/new) + 受管沙箱生命周期管理
+// 任务流水线 — 3 步极简发起 (#tasks/new) + 顶部实时 5 步执行进度卡 + 占卡沙箱状态条
 import { icon } from '../components/icons.js';
 import {
-  alertBanner,
   emptyState,
   escapeHtml,
   fmtDate,
-  kvGrid,
   neutralTag,
   statusTag,
 } from '../components/primitives.js';
 
 const MODE_LABELS = {
-  deploy_preflight: '① 优化前 · 部署预检',
-  preflight_only: '① 优化前 · 部署预检',
-  day0_bringup: '① 优化前 · Day-0 预检',
-  baseline_capture: '② 优化前 · 建立基线',
-  candidate_verify: '③ 优化后 · 回归验收',
-  evalith_verify: '③ 优化后 · 回归验收',
-  evolve_and_verify: '③ 优化后 · 回归验收',
+  deploy_preflight: '① 部署预检',
+  preflight_only: '① 部署预检',
+  day0_bringup: '① Day-0 预检',
+  baseline_capture: '② 建立优化前基线',
+  candidate_verify: '③ 优化后回归验收',
+  evalith_verify: '③ 优化后回归验收',
+  evolve_and_verify: '③ 优化后回归验收',
 };
 
 const MODE_CARDS = [
   {
     id: 'deploy_preflight',
-    badge: '阶段 ① · 优化前',
-    title: '部署可行性离线预检',
-    desc: '锁 SHA → 同步 XEngine 源码 → 挂载覆写执行 capabilities --json，判定原生支持或需 Day-0 Runner（不占卡、不启容器）。',
+    badge: '步骤 ①',
+    title: '部署可行性预检',
+    desc: '检查本地 XEngine 是否原生支持该模型（不占卡、不启容器，几秒出结果）。',
     defaultNameSuffix: '部署预检',
     defaultKeepSandbox: false,
   },
   {
     id: 'baseline_capture',
-    badge: '阶段 ② · 优化前',
+    badge: '步骤 ②',
     title: '建立优化前基线',
-    desc: '预检 → 空闲卡拉受管沙箱 → 跑 Evalith 门控与压测（+ 可选概率指纹）→ 永久入库并自动标记为同硬件×模型基线。',
+    desc: '自动起沙箱 → 跑 Evalith 门控与压测 → 归档为同「硬件×模型」基准标尺。',
     defaultNameSuffix: '优化前基线',
     defaultKeepSandbox: false,
   },
   {
     id: 'candidate_verify',
-    badge: '阶段 ③ · 优化后',
+    badge: '步骤 ③',
     title: '优化后回归验收',
-    desc: '拉全新冷容器 → 下发基线作为 --incumbent 跑同口径 Evalith 对比 → 保留沙箱在线并推入「人工验收台」直测签核。',
+    desc: '拉新冷容器 → 对比基线跑同口径 Evalith → 保留沙箱直通「人工验收台」。',
     defaultNameSuffix: '优化后回归验收',
     defaultKeepSandbox: true,
   },
@@ -51,7 +49,7 @@ function taskStatusTag(st) {
   const map = {
     queued: ['排队中', 'info'],
     running: ['执行中', 'navy'],
-    awaiting_review: ['待人工确认', 'warning'],
+    awaiting_review: ['待人工验收', 'warning'],
     completed: ['已完成', 'success'],
     failed: ['执行失败', 'error'],
     cancelled: ['已取消', 'neutral'],
@@ -78,21 +76,66 @@ function sandboxStatusTag(s) {
   return statusTag(lbl, tone, true);
 }
 
-export function initTaskForm(ctx) {
+function deriveTaskSteps(t) {
+  const isPreflight = t.task_mode === 'deploy_preflight' || t.task_mode === 'preflight_only';
+  const stepNames = isPreflight
+    ? ['锁定本地代码', '离线 capabilities 预检', '输出预检结论']
+    : ['锁定本地代码', '离线预检', '拉起受管沙箱', 'Evalith 门控与压测', '入库推送验收'];
+
+  const cur = (t.current_step || '').toLowerCase();
+  const logs = (t.logs || '').toLowerCase();
+  const combined = `${cur}\n${logs}`;
+  let activeIdx = 0;
+
+  if (isPreflight) {
+    if (t.status === 'completed') activeIdx = 3;
+    else if (combined.includes('capabilities') || combined.includes('预检')) activeIdx = 1;
+    else activeIdx = 0;
+  } else {
+    if (t.status === 'completed' || t.status === 'awaiting_review') activeIdx = 5;
+    else if (combined.includes('receipt') || combined.includes('入库') || combined.includes('验收')) activeIdx = 4;
+    else if (combined.includes('evalith') || combined.includes('门控') || combined.includes('压测')) activeIdx = 3;
+    else if (combined.includes('沙箱') || combined.includes('sandbox') || combined.includes('/ready') || combined.includes('容器')) activeIdx = 2;
+    else if (combined.includes('capabilities') || combined.includes('预检')) activeIdx = 1;
+    else activeIdx = 0;
+  }
+
+  return stepNames.map((label, idx) => {
+    let state = 'todo';
+    if (idx < activeIdx) state = 'done';
+    else if (idx === activeIdx) {
+      if (t.status === 'failed') state = 'error';
+      else if (t.status === 'cancelled') state = 'todo';
+      else if (t.status === 'completed' || t.status === 'awaiting_review') state = 'done';
+      else state = 'active';
+    }
+    return { label, state };
+  });
+}
+
+export function initTaskForm(ctx, opts = {}) {
   const allowedMachines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
   const weights = ctx.data.weights || [];
   const images = ctx.data.baseImages || [];
   const cvs = ctx.data.componentVersions || [];
+  const suites = ctx.data.evalithSuites || [];
   const runningSandboxes = (ctx.data.sandboxes || []).filter((s) => s.status === 'running');
   const baselines = (ctx.data.receipts || []).filter((r) => r.isAgentBaseline || r.phaseTag === 'baseline');
   const defComp = (c) => (cvs.find((v) => v.component === c && v.is_default) || cvs.find((v) => v.component === c))?.id || '';
-  const defWeight = weights[0];
+
+  const defWeight = (opts.weightId && weights.find((w) => w.id === opts.weightId)) || weights[0];
   const defMachine = allowedMachines.find((m) => m.id === defWeight?.machine_id) || allowedMachines[0];
   const gpus = defMachine?.last_probe?.gpus || [];
   const firstFreeGpu = gpus.find((g) => (g.memUsedMiB || 0) < 1024);
 
-  const defaultMode = baselines.length > 0 ? 'candidate_verify' : 'baseline_capture';
-  const modeMeta = MODE_CARDS.find((c) => c.id === defaultMode);
+  const weightBaselines = defWeight
+    ? baselines.filter((r) => (r.model || '').toLowerCase().includes((defWeight.name || '').toLowerCase()))
+    : baselines;
+  const matchedBaseline = weightBaselines[0] || baselines[0];
+
+  const defaultMode = opts.mode || (matchedBaseline ? 'candidate_verify' : 'baseline_capture');
+  const modeMeta = MODE_CARDS.find((c) => c.id === defaultMode) || MODE_CARDS[1];
+  const defSuite = suites.find((s) => s.id === 'quick_smoke')?.id || suites[0]?.id || 'quick_smoke';
 
   ctx.ui.taskForm = {
     name: defWeight ? `${defWeight.name} · ${modeMeta.defaultNameSuffix}` : `新建${modeMeta.defaultNameSuffix}任务`,
@@ -105,8 +148,8 @@ export function initTaskForm(ctx) {
     xengine_version_id: defComp('xengine'),
     evolith_version_id: defComp('evolith'),
     evalith_version_id: defComp('evalith'),
-    suite_id: 'quick_smoke',
-    baseline_receipt_id: baselines[0]?.id || '',
+    suite_id: defSuite,
+    baseline_receipt_id: matchedBaseline?.id || '',
     sandbox_source: 'auto',
     sandbox_id: runningSandboxes[0]?.id || '',
     sandbox_endpoint: '',
@@ -131,344 +174,359 @@ function renderTaskCreateSubpage(ctx) {
   const runningSandboxes = (ctx.data.sandboxes || []).filter((s) => s.status === 'running');
   const receipts = ctx.data.receipts || [];
 
-  const selMachine = allowedMachines.find((m) => m.id === f.machine_id);
-  const gpus = selMachine?.last_probe?.gpus || [];
-  const selectedGpuSet = new Set((f.gpu_indices || '').split(',').map((s) => s.trim()).filter(Boolean));
-  const machineWeights = weights.filter((w) => w.machine_id === f.machine_id);
+  const selMachine = allowedMachines.find((m) => m.id === f.machine_id) || allowedMachines[0];
   const selWeight = weights.find((w) => w.id === f.weight_id);
   const selImage = images.find((i) => i.id === f.base_image_id);
   const selSuite = suites.find((s) => s.id === f.suite_id);
+  const selBaseline = receipts.find((r) => r.id === f.baseline_receipt_id);
+  const gpus = selMachine?.last_probe?.gpus || [];
+  const selectedGpuList = String(f.gpu_indices || '0').split(',').map((s) => s.trim()).filter(Boolean);
+  const tpCount = Math.max(1, selectedGpuList.length);
+  const byComp = (c) => cvs.filter((v) => v.component === c);
   const selXe = cvs.find((v) => v.id === f.xengine_version_id);
   const selEv = cvs.find((v) => v.id === f.evalith_version_id);
-  const selBaseline = receipts.find((r) => r.id === f.baseline_receipt_id);
-  const isEvalMode = f.task_mode !== 'deploy_preflight';
-  const canSubmit = Boolean(f.name?.trim() && f.machine_id && f.weight_id);
 
-  const planSteps = f.task_mode === 'deploy_preflight'
-    ? [
-      '1. 锁定 XEngine / Evalith 精确 Commit SHA',
-      '2. 控制面缓存直传并检出至目标机 /data/xforge-work/runs/<id>',
-      '3. 挂载最新 worker 执行 xengine_worker.capabilities --json',
-      '4. 输出「可直接部署 / 参数超界 / Day-0 需写 Runner」结论',
-    ]
-    : f.task_mode === 'baseline_capture'
-      ? [
-        '1. 锁定三组件 SHA 并隔离检出源码至目标机',
-        '2. 执行 XEngine 离线部署可行性预检',
-        f.sandbox_source === 'auto' ? `3. 在空闲 GPU [${f.gpu_indices}] 拉起受管沙箱并等待 /ready` : '3. 校验所选沙箱端点 /v1/models 就绪',
-        `4. 执行锁定版 evalith run (${f.suite_id}) 生成基线 ReceiptV1`,
-        f.keep_sandbox_for_review ? '5. 自动标记为基线并保留沙箱供人工复核' : '5. 自动标记为基线并销毁沙箱释放 GPU',
-      ]
-      : [
-        '1. 锁定三组件 SHA 并隔离检出优化后源码至目标机',
-        '2. 执行 XEngine 离线部署可行性预检',
-        f.sandbox_source === 'auto' ? `3. 在空闲 GPU [${f.gpu_indices}] 拉起全新冷容器沙箱` : '3. 校验所选沙箱端点 /v1/models 就绪',
-        `4. 下发基线 JSON 执行 evalith run (${f.suite_id}) 对比并输出 Verdict`,
-        '5. 报告入库、保持沙箱在线并推送至「人工验收台」直测签核',
-      ];
+  const isPreflight = f.task_mode === 'deploy_preflight';
+  const canSubmit = Boolean(allowedMachines.length && weights.length && f.machine_id && f.weight_id);
 
   const tasks = ctx.data.tasks || [];
   const activeSandboxes = (ctx.data.sandboxes || []).filter((s) => s.status === 'running' || s.status === 'starting');
   const totalSandboxes = (ctx.data.sandboxes || []).length;
 
+  const defaultSummaryText = [
+    selXe ? selXe.name : '未选 XEngine',
+    selEv ? selEv.name : '未选 Evalith',
+    selImage ? selImage.name : '未选镜像',
+    f.sandbox_source === 'auto' ? `自动冷容器 · ${f.auto_stop_hours}h 自动释卡` : (f.sandbox_source === 'existing' ? '复用已有沙箱' : '外部端点'),
+  ].join(' · ');
+
   return `
     <div class="page-subnav">
       <div class="pill-tabs" role="tablist">
         <button type="button" class="pill-tab" data-close-task-create="1" data-task-view="tasks">
-          验证与基线任务 <span class="tab-count">${tasks.length}</span>
-        </button>
-        <button type="button" class="pill-tab" data-close-task-create="1" data-task-view="sandboxes">
-          受管沙箱容器 <span class="tab-count">${activeSandboxes.length}/${totalSandboxes}</span>
+          任务流水线 <span class="tab-count">${tasks.length}</span>
         </button>
         <button type="button" class="pill-tab active" data-open-task-form="1">
-          ${icon('play', 13)} 新建并启动任务
+          ${icon('play', 13)} 新建验证任务
+        </button>
+        <button type="button" class="pill-tab" data-close-task-create="1" data-task-view="sandboxes">
+          受管沙箱 <span class="tab-count">${activeSandboxes.length}/${totalSandboxes}</span>
         </button>
       </div>
       <div class="flex-row">
-        <button type="button" class="btn btn-primary" ${canSubmit ? '' : 'disabled'} data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>
         <button type="button" class="btn" data-close-task-create="1">取消</button>
+        <button type="button" class="btn btn-primary" ${canSubmit ? '' : 'disabled'} data-submit-task="1">${icon('play', 14)} 立即启动执行</button>
       </div>
     </div>
 
     <div class="page-body">
-      ${allowedMachines.length === 0 || weights.length === 0 ? alertBanner({
-        tone: 'warning',
-        title: '资产尚未就绪，暂无法启动任务',
-        fact: '请先在左侧「资产筹备」完成至少 1 台可用算力机器与 1 个模型权重的登记。',
-      }) : ''}
-
       <div class="grid-bento-12">
-        <!-- 左 8 列：完整结构化配置卡片 -->
-        <div class="span-8 flex-col" style="gap:16px;">
-          <!-- 1. 任务阶段与名称 -->
-          <div class="card-l2-padded flex-col" style="gap:14px;">
-            <div class="flex-between flex-wrap">
-              <div>
-                <h2 class="card-title">1. 选择执行阶段与任务名称</h2>
-                <p class="card-subtitle">先明确本次属于「优化前准备（预检/立基线）」还是「优化后回归验收」</p>
-              </div>
+        <!-- 左侧 8 列：3 步极简主表单 + 1 个折叠高级区 -->
+        <div class="span-8 flex-col" style="gap:14px;">
+
+          <!-- Step 1: 做什么 -->
+          <div class="card-l2-padded flex-col" style="gap:10px;">
+            <div class="flex-between">
+              <h2 class="card-title">1. 选择要执行的阶段</h2>
+              <span class="text-xs text-subtle">选好场景后，下方参数自动按默认值就绪</span>
             </div>
-            <div class="kv-grid cols-3">
+            <div class="kv-grid cols-3" style="gap:10px;">
               ${MODE_CARDS.map((mc) => {
                 const active = f.task_mode === mc.id;
                 return `
-                  <button type="button" class="card-l4 ${active ? 'selected' : ''}" style="text-align:left;cursor:pointer;padding:12px;display:flex;flex-direction:column;gap:6px;" data-select-task-mode="${mc.id}">
-                    <div class="flex-between">
-                      <span class="text-xs fw-600">${escapeHtml(mc.badge)}</span>
+                  <button type="button" class="card-l3 flex-col" style="text-align:left;cursor:pointer;gap:5px;border:1.5px solid ${active ? 'var(--c-navy)' : 'var(--border-subtle)'};background:${active ? 'var(--bg-selected, rgba(15,23,42,0.04))' : 'var(--bg-surface)'};" data-select-task-mode="${mc.id}">
+                    <div class="flex-between" style="width:100%;">
+                      <span class="text-xs fw-600" style="color:${active ? 'var(--c-navy)' : 'var(--text-subtle)'};">${mc.badge}</span>
                       ${active ? statusTag('已选', 'navy', false) : ''}
                     </div>
-                    <div class="text-sm fw-600">${escapeHtml(mc.title)}</div>
-                    <div class="text-xs text-muted" style="line-height:1.5;">${escapeHtml(mc.desc)}</div>
+                    <div class="fw-600 text-sm">${mc.title}</div>
+                    <div class="text-xs text-muted" style="line-height:1.45;">${mc.desc}</div>
                   </button>
                 `;
               }).join('')}
             </div>
-            <div class="field-group">
-              <label class="field-label">任务名称 *</label>
-              <input class="input-field" value="${escapeHtml(f.name)}" data-task-field="name" placeholder="例如：MiMo-9B · 优化前基线" />
-            </div>
           </div>
 
-          <!-- 2. 算力机器、空闲 GPU 与模型权重 -->
-          <div class="card-l2-padded flex-col" style="gap:14px;">
-            <div>
-              <h2 class="card-title">2. 算力机器、空闲 GPU 与模型权重</h2>
-              <p class="card-subtitle">自动拦截已标记「禁止使用」的机器；启动受管沙箱前将二次核验卡槽空闲显存</p>
-            </div>
+          <!-- Step 2: 测哪个模型 & 空闲卡 -->
+          <div class="card-l2-padded flex-col" style="gap:12px;">
+            <h2 class="card-title">2. 选择模型权重与 GPU 卡</h2>
             <div class="kv-grid cols-2">
               <div class="field-group">
-                <label class="field-label">目标算力机器 *</label>
-                <select class="select-ctrl" style="height:40px;" data-task-field="machine_id">
-                  ${allowedMachines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>${escapeHtml(m.name)} · ${escapeHtml(m.hardware_summary || m.backend)}</option>`).join('')}
+                <label class="field-label">模型权重 *</label>
+                <select class="select-ctrl" style="height:40px;" data-task-field="weight_id">
+                  ${weights.length ? weights.map((w) => `<option value="${escapeHtml(w.id)}" ${f.weight_id === w.id ? 'selected' : ''}>${escapeHtml(w.name)} (${escapeHtml(w.machine_name || '')})</option>`).join('') : '<option value="">请先在「模型权重」扫描导入</option>'}
                 </select>
+                ${selWeight ? `<span class="field-help font-mono">${escapeHtml(selWeight.path)} · ${escapeHtml(selWeight.metadata?.modelType || '未解析')}</span>` : ''}
               </div>
               <div class="field-group">
-                <label class="field-label">指定 GPU 卡号（逗号分隔，自动推导 world_size）*</label>
-                <input class="input-field font-mono" value="${escapeHtml(f.gpu_indices)}" data-task-field="gpu_indices" placeholder="1 或 1,2" />
+                <label class="field-label">目标算力机 *</label>
+                <select class="select-ctrl" style="height:40px;" data-task-field="machine_id">
+                  ${allowedMachines.length ? allowedMachines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>${escapeHtml(m.name)} (${escapeHtml(m.backend)})</option>`).join('') : '<option value="">请先在「算力机器」登记可用节点</option>'}
+                </select>
+                ${selMachine ? `<span class="field-help">${escapeHtml(selMachine.hardware_summary || selMachine.backend)} · 自动推算 TP=${tpCount}</span>` : ''}
               </div>
             </div>
 
-            ${gpus.length ? `
-              <div class="card-l3 flex-col" style="gap:8px;">
-                <div class="flex-between">
-                  <span class="text-xs fw-600">点击快捷勾选 / 取消 GPU 卡槽（基于最近一次真实探测）</span>
-                  <span class="text-xs text-subtle font-mono">已选：GPU [${escapeHtml(f.gpu_indices || '未选')}] · TP=${Math.max(1, selectedGpuSet.size)}</span>
-                </div>
-                <div class="flex-row flex-wrap" style="gap:8px;">
+            ${!isPreflight && gpus.length ? `
+              <div class="field-group">
+                <label class="field-label">点击选择空闲 GPU（当前已选：GPU ${escapeHtml(f.gpu_indices || '0')}，TP=${tpCount}）</label>
+                <div class="flex-row flex-wrap" style="gap:6px;">
                   ${gpus.map((g) => {
-                    const isSelected = selectedGpuSet.has(String(g.index));
-                    const isBusy = (g.memUsedMiB || 0) > 4096;
+                    const idx = String(g.index);
+                    const picked = selectedGpuList.includes(idx);
+                    const free = (g.memUsedMiB || 0) < 1024;
                     return `
-                      <button type="button" class="card-l4 ${isSelected ? 'selected' : ''}" style="padding:6px 10px;cursor:pointer;min-width:132px;text-align:left;" data-toggle-task-gpu="${g.index}">
-                        <div class="flex-between">
-                          <span class="font-mono text-xs fw-600">GPU ${g.index}</span>
-                          ${isBusy ? statusTag('占用', 'warning', false) : statusTag('空闲', 'success', false)}
-                        </div>
-                        <div class="font-mono text-xs text-subtle" style="margin-top:2px;">${g.memUsedMiB}/${g.memTotalMiB} MiB · ${g.tempC ?? '—'}°C</div>
+                      <button type="button" class="btn btn-sm ${picked ? 'btn-primary' : ''}" data-toggle-task-gpu="${idx}" title="显存 ${g.memUsedMiB || 0}/${g.memTotalMiB || 0} MiB">
+                        GPU ${idx} · ${free ? '空闲' : `${Math.round((g.memUsedMiB || 0) / 1024)}G占用`}
                       </button>
                     `;
                   }).join('')}
                 </div>
               </div>
             ` : ''}
-
-            <div class="kv-grid cols-2">
-              <div class="field-group">
-                <label class="field-label">模型权重 *</label>
-                <select class="select-ctrl" style="height:40px;" data-task-field="weight_id">
-                  ${(machineWeights.length ? machineWeights : weights).map((w) => `<option value="${escapeHtml(w.id)}" ${f.weight_id === w.id ? 'selected' : ''}>${escapeHtml(w.name)} (${escapeHtml(w.metadata?.modelType || '未解析')})</option>`).join('')}
-                </select>
-                ${selWeight ? `<span class="field-help font-mono">路径：${escapeHtml(selWeight.path)} · 体积：${selWeight.metadata?.totalSizeGiB ?? '—'} GiB</span>` : ''}
-              </div>
-              <div class="field-group">
-                <label class="field-label">基础运行镜像${isEvalMode && f.sandbox_source === 'auto' ? ' *' : ''}</label>
-                <select class="select-ctrl" style="height:40px;" data-task-field="base_image_id">
-                  <option value="">不指定镜像</option>
-                  ${images.map((i) => `<option value="${escapeHtml(i.id)}" ${f.base_image_id === i.id ? 'selected' : ''}>${escapeHtml(i.name)}</option>`).join('')}
-                </select>
-                ${selImage ? `<span class="field-help font-mono truncate">${escapeHtml(selImage.image_uri)}</span>` : ''}
-              </div>
-            </div>
           </div>
 
-          <!-- 3. 锁定三组件版本 -->
-          <div class="card-l2-padded flex-col" style="gap:12px;">
-            <div>
-              <h2 class="card-title">3. 锁定三组件版本（保证同口径可复现）</h2>
-              <p class="card-subtitle">任务启动瞬间解析最新 Commit SHA，并从控制面直传检出至目标机隔离目录 /data/xforge-work/runs/&lt;task_id&gt;</p>
-            </div>
-            <div class="kv-grid cols-3">
-              <div class="field-group">
-                <label class="field-label">XEngine 版本（被测目标）</label>
-                <select class="select-ctrl" style="height:38px;" data-task-field="xengine_version_id">
-                  ${cvs.filter((v) => v.component === 'xengine').map((v) => `<option value="${escapeHtml(v.id)}" ${f.xengine_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
-                </select>
-                <span class="field-help font-mono">当前解析：${selXe?.resolved_sha ? selXe.resolved_sha.slice(0, 12) : '启动时解析'}</span>
-              </div>
-              <div class="field-group">
-                <label class="field-label">Evalith 版本（独立裁判）</label>
-                <select class="select-ctrl" style="height:38px;" data-task-field="evalith_version_id">
-                  ${cvs.filter((v) => v.component === 'evalith').map((v) => `<option value="${escapeHtml(v.id)}" ${f.evalith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
-                </select>
-                <span class="field-help font-mono">当前解析：${selEv?.resolved_sha ? selEv.resolved_sha.slice(0, 12) : '启动时解析'}</span>
-              </div>
-              <div class="field-group">
-                <label class="field-label">Evolith 版本（快照记录）</label>
-                <select class="select-ctrl" style="height:38px;" data-task-field="evolith_version_id">
-                  ${cvs.filter((v) => v.component === 'evolith').map((v) => `<option value="${escapeHtml(v.id)}" ${f.evolith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.git_ref)})</option>`).join('')}
-                </select>
-              </div>
-            </div>
-          </div>
-
-          ${isEvalMode ? `
-            <!-- 4. Evalith 评测套件与基线对照 -->
+          <!-- Step 3: 评测强度与基线（仅非预检模式） -->
+          ${!isPreflight ? `
             <div class="card-l2-padded flex-col" style="gap:12px;">
-              <div>
-                <h2 class="card-title">4. Evalith 评测套件、基线对照与附加探针</h2>
-                <p class="card-subtitle">任一正确性/APC 门控失败均触发 Fail-Stop，但完整报告仍永久落库供排查</p>
+              <div class="flex-between flex-wrap">
+                <h2 class="card-title">3. 选择评测套件与对比基线</h2>
+                <button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'catalog:evalith' ? 'disabled' : ''} data-refresh-local-catalog="evalith">${icon('refresh', 12)} 重检本地套件</button>
               </div>
               <div class="kv-grid cols-2">
                 <div class="field-group">
-                  <label class="field-label">评测套件 (Suite) *</label>
+                  <label class="field-label">Evalith 评测套件 *</label>
                   <select class="select-ctrl" style="height:40px;" data-task-field="suite_id">
-                    ${suites.length ? suites.map((s) => `<option value="${escapeHtml(s.id)}" ${f.suite_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)} · ${s.gates}G/${s.scenarios}S</option>`).join('') : '<option value="">未检测到本地 Evalith 套件（请先导入本地 Evalith）</option>'}
+                    ${suites.length ? suites.map((s) => `<option value="${escapeHtml(s.id)}" ${f.suite_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)} · ${s.gates}G/${s.scenarios}S</option>`).join('') : '<option value="">未检测到本地 Evalith 套件</option>'}
                   </select>
-                  <div class="flex-between" style="gap:8px;margin-top:4px;">
-                    <span class="field-help">${selSuite ? escapeHtml(selSuite.description) : escapeHtml(((ctx.data.catalogMeta || {}).evalith || {}).message || '直接从本地 Evalith 代码 builtin_suites/*.json 检测')}</span>
-                    <button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'catalog:evalith' ? 'disabled' : ''} data-refresh-local-catalog="evalith">${icon('refresh', 12)} 重检本地套件</button>
-                  </div>
+                  <span class="field-help">${selSuite ? escapeHtml(selSuite.description) : '优先建议先用 quick_smoke（约 1–2 分钟）'}</span>
                 </div>
                 ${f.task_mode === 'candidate_verify' ? `
                   <div class="field-group">
                     <label class="field-label">对比基线报告 (--incumbent)</label>
                     <select class="select-ctrl" style="height:40px;" data-task-field="baseline_receipt_id">
                       <option value="">不对比基线（仅跑单次验收）</option>
-                      ${receipts.map((r) => `<option value="${escapeHtml(r.id)}" ${f.baseline_receipt_id === r.id ? 'selected' : ''}>${r.isAgentBaseline ? '[基线] ' : ''}${escapeHtml(r.id)} · ${escapeHtml(r.model)} (${escapeHtml(r.suiteId || '')})</option>`).join('')}
+                      ${receipts.map((r) => `<option value="${escapeHtml(r.id)}" ${f.baseline_receipt_id === r.id ? 'selected' : ''}>${r.isAgentBaseline ? '[基线] ' : ''}${escapeHtml(r.id)} · ${escapeHtml(r.model)}</option>`).join('')}
                     </select>
-                    <span class="field-help">${selBaseline ? `将下发 ${selBaseline.id} 原始 ReceiptV1 JSON 作为 --incumbent 对标` : '若尚未建立基线，建议先跑一次「② 优化前 · 建立基线」'}</span>
+                    <span class="field-help">${selBaseline ? `将自动对标 ${selBaseline.id}` : '若暂无基线，建议先跑「步骤 ② 建立优化前基线」'}</span>
                   </div>
                 ` : `
                   <div class="card-l3 flex-col" style="gap:4px;justify-content:center;">
-                    <div class="text-xs fw-600">优化前基线自动归档规则</div>
-                    <div class="text-xs text-muted">本轮 Evalith 门控通过后，原始 ReceiptV1（含可选 logprob 概率指纹）将自动标记为同硬件×模型的基准标尺。</div>
+                    <div class="text-xs fw-600">基线自动归档</div>
+                    <div class="text-xs text-muted">门控通过后自动设为同「硬件×模型」基准标尺，后续优化版本将自动与之对比。</div>
                   </div>
                 `}
               </div>
-              <div class="flex-row flex-wrap" style="gap:20px;">
-                <label class="flex-row" style="cursor:pointer;">
-                  <input type="checkbox" class="checkbox-ctrl" ${f.enable_logprob_probe ? 'checked' : ''} data-task-check="enable_logprob_probe" />
-                  <span class="text-sm">附加 <code>logprob-probe</code>（采集 / 对比概率指纹，防精度漂移）</span>
-                </label>
-                <label class="flex-row" style="cursor:pointer;">
-                  <input type="checkbox" class="checkbox-ctrl" ${f.enable_greedy_probe ? 'checked' : ''} data-task-check="enable_greedy_probe" />
-                  <span class="text-sm">附加 <code>greedy-probe</code>（3 轮确定性一致性校验）</span>
-                </label>
-              </div>
-            </div>
-
-            <!-- 5. 受管沙箱容器策略 -->
-            <div class="card-l2-padded flex-col" style="gap:12px;">
-              <div>
-                <h2 class="card-title">5. 受管沙箱容器与引擎启动参数</h2>
-                <p class="card-subtitle">受管沙箱仅绑定目标机 127.0.0.1 隔离端口，由 XForge 经 SSH 代理安全访问，绝不触碰宿主机已有容器</p>
-              </div>
-              <div class="kv-grid cols-2">
-                <div class="field-group">
-                  <label class="field-label">沙箱来源 *</label>
-                  <select class="select-ctrl" style="height:40px;" data-task-field="sandbox_source">
-                    <option value="auto" ${f.sandbox_source === 'auto' ? 'selected' : ''}>自动在选定空闲 GPU 启动全新受管冷容器（推荐）</option>
-                    <option value="existing" ${f.sandbox_source === 'existing' ? 'selected' : ''}>复用已有运行中的受管沙箱 (${runningSandboxes.length})</option>
-                    <option value="external" ${f.sandbox_source === 'external' ? 'selected' : ''}>连接目标机已有外部端点（如 http://127.0.0.1:8236）</option>
-                  </select>
-                </div>
-                ${f.sandbox_source === 'existing' ? `
-                  <div class="field-group">
-                    <label class="field-label">选择运行中的受管沙箱 *</label>
-                    <select class="select-ctrl" style="height:40px;" data-task-field="sandbox_id">
-                      ${runningSandboxes.length ? runningSandboxes.map((s) => `<option value="${escapeHtml(s.id)}" ${f.sandbox_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)} (${escapeHtml(s.endpoint_url)})</option>`).join('') : '<option value="">当前无运行中受管沙箱</option>'}
-                    </select>
-                  </div>
-                ` : f.sandbox_source === 'external' ? `
-                  <div class="field-group">
-                    <label class="field-label">目标机已有外部端点（不含 /v1）*</label>
-                    <input class="input-field font-mono" value="${escapeHtml(f.sandbox_endpoint)}" data-task-field="sandbox_endpoint" placeholder="http://127.0.0.1:8236" />
-                    <span class="field-help">例如 bodesi-102 当前运行的 http://127.0.0.1:8236（Evalith 自动拼接 /v1）</span>
-                  </div>
-                ` : `
-                  <div class="field-group">
-                    <label class="field-label">空闲自动回收超时（小时）</label>
-                    <input class="input-field font-mono" value="${escapeHtml(f.auto_stop_hours)}" data-task-field="auto_stop_hours" placeholder="4" />
-                    <span class="field-help">签核通过后立即释放；未签核时超时自动回收防忘关占卡</span>
-                  </div>
-                `}
-              </div>
-
-              ${f.sandbox_source === 'auto' ? `
-                <div class="kv-grid cols-3">
-                  <div class="field-group">
-                    <label class="field-label">max_model_len</label>
-                    <input class="input-field font-mono" value="${escapeHtml(f.max_model_len)}" data-task-field="max_model_len" placeholder="32768" />
-                  </div>
-                  <div class="field-group">
-                    <label class="field-label">KV Cache 精度 (--kv-cache-dtype)</label>
-                    <select class="select-ctrl" style="height:40px;" data-task-field="kv_cache_dtype">
-                      <option value="auto" ${f.kv_cache_dtype === 'auto' ? 'selected' : ''}>auto（自动识别）</option>
-                      <option value="bf16" ${f.kv_cache_dtype === 'bf16' ? 'selected' : ''}>bf16</option>
-                      <option value="fp8" ${f.kv_cache_dtype === 'fp8' ? 'selected' : ''}>fp8（仅 deepseek_v41）</option>
-                    </select>
-                  </div>
-                  <div class="field-group">
-                    <label class="field-label">额外 xe-server serve 参数</label>
-                    <input class="input-field font-mono" value="${escapeHtml(f.extra_args)}" data-task-field="extra_args" placeholder="--num-kv-pages 8192 --max-seqs 16" />
-                  </div>
-                </div>
-                <label class="flex-row" style="cursor:pointer;">
-                  <input type="checkbox" class="checkbox-ctrl" ${f.keep_sandbox_for_review ? 'checked' : ''} data-task-check="keep_sandbox_for_review" />
-                  <span class="text-sm">验证完成后保留受管沙箱在线供「人工验收台」直测（签核通过后自动销毁释放 GPU）</span>
-                </label>
-              ` : ''}
             </div>
           ` : ''}
+
+          <!-- 折叠高级区：默认收起，保持页面极简 -->
+          <details class="card-l2-padded">
+            <summary class="flex-between flex-wrap" style="cursor:pointer;list-style:none;gap:8px;">
+              <div>
+                <div class="text-sm fw-600">高级参数（已按资产筹备默认就绪，点此展开微调）</div>
+                <div class="text-xs text-subtle font-mono" style="margin-top:2px;">${escapeHtml(defaultSummaryText)}</div>
+              </div>
+              <span class="text-xs text-subtle">展开 ▾</span>
+            </summary>
+            <div class="flex-col" style="gap:14px;margin-top:14px;padding-top:12px;border-top:1px solid var(--border-subtle);">
+              <div class="kv-grid cols-2">
+                <div class="field-group">
+                  <label class="field-label">任务名称</label>
+                  <input class="input-field" value="${escapeHtml(f.name)}" data-task-field="name" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">基础运行镜像</label>
+                  <select class="select-ctrl" style="height:40px;" data-task-field="base_image_id">
+                    ${images.map((im) => `<option value="${escapeHtml(im.id)}" ${f.base_image_id === im.id ? 'selected' : ''}>${escapeHtml(im.name)} (${escapeHtml(im.backend)})</option>`).join('')}
+                  </select>
+                </div>
+              </div>
+
+              <div class="kv-grid cols-3">
+                <div class="field-group">
+                  <label class="field-label">XEngine 版本</label>
+                  <select class="select-ctrl" style="height:38px;" data-task-field="xengine_version_id">
+                    ${byComp('xengine').map((v) => `<option value="${escapeHtml(v.id)}" ${f.xengine_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label">Evalith 版本</label>
+                  <select class="select-ctrl" style="height:38px;" data-task-field="evalith_version_id">
+                    ${byComp('evalith').map((v) => `<option value="${escapeHtml(v.id)}" ${f.evalith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label">Evolith 版本</label>
+                  <select class="select-ctrl" style="height:38px;" data-task-field="evolith_version_id">
+                    ${byComp('evolith').map((v) => `<option value="${escapeHtml(v.id)}" ${f.evolith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('')}
+                  </select>
+                </div>
+              </div>
+
+              ${!isPreflight ? `
+                <div class="kv-grid cols-2">
+                  <div class="field-group">
+                    <label class="field-label">沙箱来源</label>
+                    <select class="select-ctrl" style="height:38px;" data-task-field="sandbox_source">
+                      <option value="auto" ${f.sandbox_source === 'auto' ? 'selected' : ''}>自动在选定空闲 GPU 启动全新受管冷容器</option>
+                      <option value="existing" ${f.sandbox_source === 'existing' ? 'selected' : ''}>复用运行中的受管沙箱 (${runningSandboxes.length})</option>
+                      <option value="external" ${f.sandbox_source === 'external' ? 'selected' : ''}>连接目标机已有外部端点（如 http://127.0.0.1:8236）</option>
+                    </select>
+                  </div>
+                  ${f.sandbox_source === 'existing' ? `
+                    <div class="field-group">
+                      <label class="field-label">选择运行中的受管沙箱</label>
+                      <select class="select-ctrl" style="height:38px;" data-task-field="sandbox_id">
+                        ${runningSandboxes.length ? runningSandboxes.map((s) => `<option value="${escapeHtml(s.id)}" ${f.sandbox_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)} (${escapeHtml(s.endpoint_url)})</option>`).join('') : '<option value="">无运行中沙箱</option>'}
+                      </select>
+                    </div>
+                  ` : f.sandbox_source === 'external' ? `
+                    <div class="field-group">
+                      <label class="field-label">目标机已有端点 URL</label>
+                      <input class="input-field font-mono" value="${escapeHtml(f.sandbox_endpoint)}" data-task-field="sandbox_endpoint" placeholder="http://127.0.0.1:8236" />
+                    </div>
+                  ` : `
+                    <div class="field-group">
+                      <label class="field-label">最长上下文 (max_model_len)</label>
+                      <input class="input-field font-mono" value="${escapeHtml(f.max_model_len)}" data-task-field="max_model_len" />
+                    </div>
+                  `}
+                </div>
+
+                <div class="kv-grid cols-3">
+                  <div class="field-group">
+                    <label class="field-label">KV Cache 精度</label>
+                    <select class="select-ctrl" style="height:38px;" data-task-field="kv_cache_dtype">
+                      <option value="auto" ${f.kv_cache_dtype === 'auto' ? 'selected' : ''}>auto</option>
+                      <option value="bf16" ${f.kv_cache_dtype === 'bf16' ? 'selected' : ''}>bf16</option>
+                      <option value="fp8" ${f.kv_cache_dtype === 'fp8' ? 'selected' : ''}>fp8</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">空闲自动释卡 (小时)</label>
+                    <input class="input-field font-mono" type="number" min="1" max="24" value="${escapeHtml(f.auto_stop_hours)}" data-task-field="auto_stop_hours" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">附加引擎参数</label>
+                    <input class="input-field font-mono" value="${escapeHtml(f.extra_args)}" data-task-field="extra_args" placeholder="例如：--enable-apc" />
+                  </div>
+                </div>
+
+                <div class="flex-row flex-wrap" style="gap:18px;">
+                  <label class="flex-row" style="cursor:pointer;">
+                    <input type="checkbox" class="checkbox-ctrl" ${f.keep_sandbox_for_review ? 'checked' : ''} data-task-check="keep_sandbox_for_review" />
+                    <span class="text-sm">验证完成后保留沙箱供人工验收台直测</span>
+                  </label>
+                  <label class="flex-row" style="cursor:pointer;">
+                    <input type="checkbox" class="checkbox-ctrl" ${f.enable_logprob_probe ? 'checked' : ''} data-task-check="enable_logprob_probe" />
+                    <span class="text-sm">附加 <code>logprob-probe</code></span>
+                  </label>
+                  <label class="flex-row" style="cursor:pointer;">
+                    <input type="checkbox" class="checkbox-ctrl" ${f.enable_greedy_probe ? 'checked' : ''} data-task-check="enable_greedy_probe" />
+                    <span class="text-sm">附加 <code>greedy-probe</code></span>
+                  </label>
+                </div>
+              ` : ''}
+            </div>
+          </details>
         </div>
 
-        <!-- 右 4 列：实时执行计划与核对卡 -->
-        <div class="span-4 flex-col" style="gap:16px;">
-          <div class="card-l2-padded flex-col" style="gap:14px;position:sticky;top:16px;">
+        <!-- 右侧 4 列：精炼核对与一键启动 -->
+        <div class="span-4 flex-col" style="gap:14px;">
+          <div class="card-l2-padded flex-col" style="gap:12px;position:sticky;top:16px;">
             <div class="flex-between">
-              <h2 class="card-title">执行计划与配置核对</h2>
+              <h2 class="card-title">启动前核对</h2>
               ${statusTag(MODE_LABELS[f.task_mode] || f.task_mode, 'navy', false)}
             </div>
-
-            ${kvGrid([
-              { key: '算力机器', val: selMachine ? `${selMachine.name} (${selMachine.backend})` : '未选择', mono: true },
-              { key: 'GPU / TP', val: `GPU [${f.gpu_indices || '—'}] · TP=${Math.max(1, selectedGpuSet.size)}`, mono: true },
-              { key: '模型权重', val: selWeight ? selWeight.name : '未选择' },
-              { key: '模型架构', val: selWeight?.metadata?.modelType ? `${selWeight.metadata.modelType} · ${selWeight.metadata.quantization || selWeight.metadata.torchDtype || 'bf16'}` : '待解析', mono: true },
-              { key: 'XEngine', val: selXe ? `${selXe.name} (${selXe.git_ref})` : '未选择', mono: true },
-              { key: 'Evalith / Suite', val: isEvalMode ? `${selEv?.name || '—'} · ${f.suite_id}` : '仅预检不运行', mono: true },
-            ], 2)}
-
-            <div class="card-l3 flex-col" style="gap:8px;">
-              <div class="text-xs fw-600">本次将真实执行的步骤</div>
-              <div class="flex-col" style="gap:6px;">
-                ${planSteps.map((st) => `<div class="text-xs text-muted" style="line-height:1.5;">${escapeHtml(st)}</div>`).join('')}
-              </div>
+            <div class="card-l3 flex-col" style="gap:6px;">
+              <div class="flex-between text-xs"><span class="text-subtle">模型权重</span><span class="fw-500 truncate" style="max-width:190px;">${escapeHtml(selWeight?.name || '未选')}</span></div>
+              <div class="flex-between text-xs"><span class="text-subtle">算力机 / GPU</span><span class="font-mono">${escapeHtml(selMachine?.name || '未选')}${isPreflight ? ' (不占卡)' : ` · GPU ${escapeHtml(f.gpu_indices || '0')} (TP=${tpCount})`}</span></div>
+              <div class="flex-between text-xs"><span class="text-subtle">本地 XEngine</span><span class="font-mono truncate" style="max-width:170px;">${escapeHtml(selXe?.name || '默认')}</span></div>
+              ${!isPreflight ? `
+                <div class="flex-between text-xs"><span class="text-subtle">评测套件</span><span class="font-mono">${escapeHtml(f.suite_id)}</span></div>
+                <div class="flex-between text-xs"><span class="text-subtle">完成后沙箱</span><span>${f.keep_sandbox_for_review ? '保留待人工试测' : '自动停机释卡'}</span></div>
+              ` : ''}
             </div>
-
-            ${selWeight?.metadata?.xengineCompat?.status === 'day0_runner_needed' ? alertBanner({
-              tone: 'warning',
-              title: '权重预检提示：可能需要 Day-0 Runner',
-              fact: selWeight.metadata.xengineCompat.detail || '当前模型架构不在静态支持矩阵中，建议先跑一次「① 部署可行性预检」确认。',
-            }) : ''}
-
-            <div class="flex-row" style="padding-top:4px;border-top:1px solid var(--c-border);">
-              <button type="button" class="btn btn-primary" style="flex:1;" ${canSubmit ? '' : 'disabled'} data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>
-              <button type="button" class="btn" data-close-task-create="1">取消</button>
-            </div>
+            <button type="button" class="btn btn-primary" style="width:100%;height:40px;justify-content:center;" ${canSubmit ? '' : 'disabled'} data-submit-task="1">
+              ${icon('play', 14)} 立即启动执行
+            </button>
           </div>
         </div>
       </div>
+    </div>
+  `;
+}
+
+function renderFocusTaskCard(t) {
+  const steps = deriveTaskSteps(t);
+  const logLines = (t.logs || '').trim().split('\n').filter(Boolean);
+  const tailLogs = logLines.slice(-10).join('\n');
+  const isRunning = ['queued', 'running'].includes(t.status);
+  const isPreflight = t.task_mode === 'deploy_preflight' || t.task_mode === 'preflight_only';
+
+  let nextBtnHtml = '';
+  if (t.status === 'awaiting_review' && t.result_receipt_id) {
+    nextBtnHtml = `<button type="button" class="btn btn-sm btn-primary" data-goto-review="${escapeHtml(t.result_receipt_id)}">${icon('review', 13)} 立即进入人工验收台试测签核</button>`;
+  } else if (t.status === 'completed' && isPreflight) {
+    nextBtnHtml = `<button type="button" class="btn btn-sm btn-primary" data-quick-launch-task="baseline_capture" data-weight-id="${escapeHtml(t.weight_id)}">${icon('play', 13)} 下一步：建立优化前基线</button>`;
+  } else if (t.status === 'completed' && t.task_mode === 'baseline_capture') {
+    nextBtnHtml = `
+      ${t.result_receipt_id ? `<button type="button" class="btn btn-sm" data-open-receipt="${escapeHtml(t.result_receipt_id)}">查看基线报告</button>` : ''}
+      <button type="button" class="btn btn-sm btn-primary" data-quick-launch-task="candidate_verify" data-weight-id="${escapeHtml(t.weight_id)}">${icon('play', 13)} 下一步：发起优化后回归验收</button>
+    `;
+  } else if (t.status === 'failed') {
+    nextBtnHtml = `<button type="button" class="btn btn-sm btn-primary" data-quick-launch-task="${escapeHtml(t.task_mode)}" data-weight-id="${escapeHtml(t.weight_id)}">${icon('refresh', 13)} 重新发起</button>`;
+  }
+
+  return `
+    <div class="card-l2-padded flex-col" style="gap:12px;">
+      <div class="flex-between flex-wrap" style="gap:8px;">
+        <div class="flex-row flex-wrap" style="gap:8px;">
+          ${taskStatusTag(t.status)}
+          ${verdictBadge(t.verdict_status)}
+          <span class="fw-600 text-sm">${escapeHtml(t.name)}</span>
+          ${neutralTag(MODE_LABELS[t.task_mode] || t.task_mode)}
+          <span class="font-mono text-xs text-subtle">${escapeHtml(t.machine_name || t.machine_id)} · GPU ${escapeHtml(t.gpu_indices)}</span>
+        </div>
+        <div class="flex-row" style="gap:6px;">
+          <button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(t.id)}">完整日志</button>
+          ${isRunning ? `<button type="button" class="btn btn-sm btn-danger-soft" data-cancel-task="${escapeHtml(t.id)}">取消任务</button>` : ''}
+          ${nextBtnHtml}
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(${steps.length},minmax(0,1fr));gap:6px;">
+        ${steps.map((st, i) => {
+          const bg = st.state === 'done'
+            ? 'var(--c-success-soft, rgba(16,185,129,0.12))'
+            : st.state === 'active'
+              ? 'var(--c-navy-soft, rgba(30,41,59,0.12))'
+              : st.state === 'error'
+                ? 'var(--c-error-soft, rgba(239,68,68,0.12))'
+                : 'var(--bg-subtle, rgba(148,163,184,0.08))';
+          const color = st.state === 'done'
+            ? 'var(--c-success)'
+            : st.state === 'error'
+              ? 'var(--c-error)'
+              : st.state === 'active'
+                ? 'var(--text-primary)'
+                : 'var(--text-subtle)';
+          const mark = st.state === 'done' ? '✓ ' : st.state === 'error' ? '✕ ' : st.state === 'active' ? '● ' : `${i + 1}. `;
+          return `<div class="text-xs font-mono" style="padding:6px 8px;border-radius:6px;background:${bg};color:${color};font-weight:${st.state === 'active' || st.state === 'done' || st.state === 'error' ? 600 : 400};">${mark}${escapeHtml(st.label)}</div>`;
+        }).join('')}
+      </div>
+
+      <div class="text-xs ${t.error_message ? '' : 'text-muted'}" style="${t.error_message ? 'color:var(--c-error);font-weight:500;' : ''}">
+        当前状态：${escapeHtml(t.error_message || t.current_step || '等待调度…')}
+      </div>
+
+      ${tailLogs ? `
+        <details ${isRunning || t.status === 'failed' ? 'open' : ''}>
+          <summary class="text-xs text-subtle" style="cursor:pointer;">实时执行日志（最近 10 行）</summary>
+          <pre class="font-mono text-xs" style="margin:6px 0 0;padding:10px;border-radius:8px;background:var(--bg-code, #0f172a);color:var(--text-code, #e2e8f0);max-height:190px;overflow:auto;white-space:pre-wrap;">${escapeHtml(tailLogs)}</pre>
+        </details>
+      ` : ''}
     </div>
   `;
 }
@@ -478,11 +536,13 @@ export function renderTasks(ctx) {
     return renderTaskCreateSubpage(ctx);
   }
 
-  const viewTab = ctx.ui.taskViewTab || 'tasks';
   const tasks = ctx.data.tasks || [];
   const sandboxes = ctx.data.sandboxes || [];
-  const runningSandboxes = sandboxes.filter((s) => s.status === 'running' || s.status === 'starting');
+  const viewTab = ctx.ui.taskViewTab || 'tasks';
   const filter = ctx.ui.taskFilter || 'all';
+  const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
+  const weights = ctx.data.weights || [];
+
   const filteredTasks = tasks.filter((t) => {
     if (filter === 'running') return ['queued', 'running'].includes(t.status);
     if (filter === 'review') return t.status === 'awaiting_review';
@@ -490,128 +550,112 @@ export function renderTasks(ctx) {
     return true;
   });
 
-  const canLaunch = ctx.data.machines.some((m) => m.auth_status !== 'forbidden') && ctx.data.weights.length > 0;
+  const runningSandboxes = sandboxes.filter((s) => s.status === 'running' || s.status === 'starting');
+  const focusTask = tasks.find((t) => ['queued', 'running'].includes(t.status)) || tasks[0] || null;
+  const canLaunch = machines.length > 0 && weights.length > 0;
 
   return `
     <div class="page-subnav">
       <div class="pill-tabs" role="tablist">
         <button type="button" class="pill-tab ${viewTab === 'tasks' ? 'active' : ''}" data-task-view="tasks">
-          验证与基线任务 <span class="tab-count">${tasks.length}</span>
+          任务流水线 <span class="tab-count">${tasks.length}</span>
+        </button>
+        <button type="button" class="pill-tab" data-open-task-form="1">
+          ${icon('play', 13)} 新建验证任务
         </button>
         <button type="button" class="pill-tab ${viewTab === 'sandboxes' ? 'active' : ''}" data-task-view="sandboxes">
-          受管沙箱容器 <span class="tab-count">${runningSandboxes.length}/${sandboxes.length}</span>
-        </button>
-        <button type="button" class="pill-tab" ${canLaunch ? '' : 'disabled title="请先配置可用算力机与至少 1 个模型权重"'} data-open-task-form="1">
-          ${icon('play', 13)} 新建并启动任务
+          受管沙箱 <span class="tab-count">${runningSandboxes.length}/${sandboxes.length}</span>
         </button>
       </div>
       <div class="flex-row">
         ${viewTab === 'tasks' ? `
-          <button type="button" class="btn btn-primary" ${canLaunch ? '' : 'disabled title="请先配置可用算力机与至少 1 个模型权重"'} data-open-task-form="1">
+          <button type="button" class="btn btn-primary" ${canLaunch ? '' : 'disabled'} data-open-task-form="1">
             ${icon('play', 14)} 新建并启动任务
           </button>
         ` : `
           <button type="button" class="btn btn-primary" ${canLaunch ? '' : 'disabled'} data-open-sandbox-form="1">
-            ${icon('plus', 14)} 启动受管沙箱
+            ${icon('plus', 14)} 手动启动沙箱
           </button>
         `}
       </div>
     </div>
 
     <div class="page-body">
-      <div class="card-l1">
-        <div class="flex-between flex-wrap">
-          <div class="text-sm fw-600">优化前准备 → 优化后验收 · 全自动受管流程</div>
-          <span class="text-xs text-subtle">隔离目录 /data/xforge-work · 仅操作 xforge-sbx-* 受管容器 · 4h 空闲自动释卡</span>
-        </div>
-        <div class="steps-row" style="grid-template-columns:repeat(4,minmax(0,1fr));">
-          <div class="step-card is-done">
-            <div class="text-xs fw-600">① 优化前 · 预检与立基线</div>
-            <div class="text-xs text-muted">锁 SHA → 挂载源码预检 → 拉基线沙箱跑 Evalith → 永久归档基线</div>
-          </div>
-          <div class="step-card is-active">
-            <div class="text-xs fw-600">② 优化后 · 冷容器回归</div>
-            <div class="text-xs text-muted">同口径拉新冷容器 → 带 --incumbent 对比基线 → 保留沙箱在线</div>
-          </div>
-          <div class="step-card">
-            <div class="text-xs fw-600">③ 人工验收台直测签核</div>
-            <div class="text-xs text-muted">经 SSH 代理网页直连沙箱试测 → 通过即晋升基线并自动释卡</div>
-          </div>
-          <div class="step-card">
-            <div class="text-xs fw-600">④ 成品镜像与部署包交付</div>
-            <div class="text-xs text-muted">仅签核通过版本开放 → 隐私扫描 Dry-Run → 推送镜像导出 Compose</div>
-          </div>
-        </div>
-      </div>
-
       ${viewTab === 'tasks' ? `
+        <!-- 紧凑占卡沙箱状态条（有运行中沙箱时才出现，不干扰日常视图） -->
+        ${runningSandboxes.length > 0 ? `
+          <div class="card-l2-padded flex-between flex-wrap" style="padding:10px 14px;gap:8px;">
+            <div class="flex-row flex-wrap" style="gap:8px;">
+              ${statusTag(`占卡沙箱 ${runningSandboxes.length} 个`, 'success', true)}
+              ${runningSandboxes.map((s) => `
+                <span class="font-mono text-xs">
+                  <strong>${escapeHtml(s.machine_name || s.machine_id)} GPU ${escapeHtml(s.gpu_indices)}</strong> (${escapeHtml(s.served_model_name)})
+                  <button type="button" class="btn btn-sm" style="margin-left:4px;" data-open-sandbox-logs="${escapeHtml(s.id)}">日志</button>
+                  <button type="button" class="btn btn-sm btn-danger-soft" style="margin-left:2px;" data-confirm-stop-sandbox="${escapeHtml(s.id)}" data-target-name="${escapeHtml(s.container_name)}">释卡</button>
+                </span>
+              `).join('')}
+            </div>
+            <button type="button" class="btn btn-sm" data-task-view="sandboxes">管理全部沙箱 →</button>
+          </div>
+        ` : ''}
+
+        <!-- 顶部焦点任务可视化 5 步进度卡 -->
+        ${focusTask ? renderFocusTaskCard(focusTask) : ''}
+
         <div class="card-l2">
           <div class="panel-layer1">
             <div class="underline-tabs" role="tablist">
               <button type="button" class="underline-tab ${filter === 'all' ? 'active' : ''}" data-tf-tab="all">全部任务 <span class="tab-count">${tasks.length}</span></button>
-              <button type="button" class="underline-tab ${filter === 'running' ? 'active' : ''}" data-tf-tab="running">运行中 <span class="tab-count">${tasks.filter((t) => ['queued', 'running'].includes(t.status)).length}</span></button>
-              <button type="button" class="underline-tab ${filter === 'review' ? 'active' : ''}" data-tf-tab="review">待人工确认 <span class="tab-count">${tasks.filter((t) => t.status === 'awaiting_review').length}</span></button>
+              <button type="button" class="underline-tab ${filter === 'running' ? 'active' : ''}" data-tf-tab="running">执行中 <span class="tab-count">${tasks.filter((t) => ['queued', 'running'].includes(t.status)).length}</span></button>
+              <button type="button" class="underline-tab ${filter === 'review' ? 'active' : ''}" data-tf-tab="review">待人工验收 <span class="tab-count">${tasks.filter((t) => t.status === 'awaiting_review').length}</span></button>
               <button type="button" class="underline-tab ${filter === 'done' ? 'active' : ''}" data-tf-tab="done">已结束 <span class="tab-count">${tasks.filter((t) => ['completed', 'failed', 'cancelled'].includes(t.status)).length}</span></button>
             </div>
             <div class="layer1-summary">
-              <span><strong>${runningSandboxes.length}</strong>运行中受管沙箱</span>
+              <button type="button" class="icon-btn bordered" title="刷新任务状态" data-reload-all="1">${icon('refresh', 14)}</button>
             </div>
           </div>
 
           ${filteredTasks.length === 0 ? emptyState({
-            title: tasks.length === 0 ? '还没有发起过验证任务（0）' : '当前状态下暂无任务',
-            description: '建议先发起一次「② 优化前 · 建立基线」（选 quick_smoke 套件约 1–2 分钟即可完成），后续优化新版本直接跑「③ 优化后 · 回归验收」自动对比并进入人工验收台。',
+            title: tasks.length === 0 ? '还没有发起过验证任务' : '当前筛选下暂无任务',
+            description: '点「新建并启动任务」，3 步选好模型与场景即可自动跑通（也可直接从「工作台」推进板一键发起）。',
             actionHtml: `<button type="button" class="btn btn-primary" ${canLaunch ? '' : 'disabled'} data-open-task-form="1">${icon('play', 14)} 发起第一个任务</button>`,
           }) : `
             <div class="table-scroll">
               <table class="data-table">
                 <thead>
                   <tr>
-                    <th>任务名称 / 阶段 / Suite</th>
-                    <th>目标机与空闲卡</th>
-                    <th>模型权重与镜像</th>
-                    <th>锁定 SHA</th>
-                    <th>状态与判定</th>
+                    <th>任务 / 阶段 / 套件</th>
+                    <th>模型与机器</th>
+                    <th>状态与当前步骤</th>
                     <th class="col-actions">操作</th>
                   </tr>
                 </thead>
                 <tbody>
-                  ${filteredTasks.map((t) => {
-                    const lv = t.locked_versions || {};
-                    const shaLine = ['xengine', 'evalith']
-                      .map((k) => `${k === 'xengine' ? 'XE' : 'EV'}:${lv[k]?.sha ? lv[k].sha.slice(0, 7) : '—'}`)
-                      .join(' · ');
-                    return `
-                      <tr>
-                        <td>
-                          <button type="button" class="cell-primary-link fw-500" data-open-task-detail="${escapeHtml(t.id)}">${escapeHtml(t.name)}</button>
-                          <div class="cell-sub">${neutralTag(MODE_LABELS[t.task_mode] || t.task_mode)} ${neutralTag(t.suite_id || 'quick_smoke')} <span class="font-mono">${fmtDate(t.created_at)}</span></div>
-                        </td>
-                        <td>
-                          <div class="font-mono text-xs fw-500">${escapeHtml(t.machine_name || t.machine_id)}</div>
-                          <div class="cell-sub font-mono">GPU ${escapeHtml(t.gpu_indices)} · ${escapeHtml(t.machine_backend || '')}</div>
-                        </td>
-                        <td>
-                          <div class="text-sm truncate" style="max-width:200px;">${escapeHtml(t.weight_name || t.weight_id)}</div>
-                          <div class="cell-sub truncate" style="max-width:200px;">${escapeHtml(t.base_image_name || '未选镜像')}</div>
-                        </td>
-                        <td class="font-mono text-xs">${escapeHtml(shaLine)}</td>
-                        <td>
-                          <div class="flex-row flex-wrap">${taskStatusTag(t.status)} ${verdictBadge(t.verdict_status)}</div>
-                          <div class="cell-sub truncate" style="max-width:210px;" title="${escapeHtml(t.error_message || t.current_step)}">${escapeHtml(t.current_step)}</div>
-                        </td>
-                        <td class="col-actions">
-                          <div class="row-actions">
-                            <button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(t.id)}">日志</button>
-                            ${t.result_receipt_id ? `<button type="button" class="btn btn-sm btn-primary" data-goto-review="${escapeHtml(t.result_receipt_id)}">去验收台</button>` : ''}
-                            ${['queued', 'running'].includes(t.status)
-                              ? `<button type="button" class="btn btn-sm" data-cancel-task="${escapeHtml(t.id)}">取消</button>`
-                              : `<button type="button" class="btn btn-sm" data-confirm-delete="task" data-target-id="${escapeHtml(t.id)}" data-target-name="${escapeHtml(t.name)}">删除</button>`}
-                          </div>
-                        </td>
-                      </tr>
-                    `;
-                  }).join('')}
+                  ${filteredTasks.map((t) => `
+                    <tr>
+                      <td>
+                        <button type="button" class="cell-primary-link fw-500" data-open-task-detail="${escapeHtml(t.id)}">${escapeHtml(t.name)}</button>
+                        <div class="cell-sub">${neutralTag(MODE_LABELS[t.task_mode] || t.task_mode)} ${neutralTag(t.suite_id || 'quick_smoke')} <span class="font-mono">${fmtDate(t.created_at)}</span></div>
+                      </td>
+                      <td>
+                        <div class="text-sm truncate" style="max-width:220px;">${escapeHtml(t.weight_name || t.weight_id)}</div>
+                        <div class="cell-sub font-mono">${escapeHtml(t.machine_name || t.machine_id)} · GPU ${escapeHtml(t.gpu_indices)}</div>
+                      </td>
+                      <td>
+                        <div class="flex-row flex-wrap">${taskStatusTag(t.status)} ${verdictBadge(t.verdict_status)}</div>
+                        <div class="cell-sub truncate" style="max-width:280px;" title="${escapeHtml(t.error_message || t.current_step)}">${escapeHtml(t.error_message || t.current_step)}</div>
+                      </td>
+                      <td class="col-actions">
+                        <div class="row-actions">
+                          <button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(t.id)}">日志</button>
+                          ${t.result_receipt_id ? `<button type="button" class="btn btn-sm btn-primary" data-goto-review="${escapeHtml(t.result_receipt_id)}">去验收</button>` : ''}
+                          ${['queued', 'running'].includes(t.status)
+                            ? `<button type="button" class="btn btn-sm" data-cancel-task="${escapeHtml(t.id)}">取消</button>`
+                            : `<button type="button" class="btn btn-sm" data-confirm-delete="task" data-target-id="${escapeHtml(t.id)}" data-target-name="${escapeHtml(t.name)}">删除</button>`}
+                        </div>
+                      </td>
+                    </tr>
+                  `).join('')}
                 </tbody>
               </table>
             </div>
@@ -621,12 +665,12 @@ export function renderTasks(ctx) {
         <div class="card-l2">
           <div class="card-header">
             <h2 class="card-title">受管 XEngine 沙箱容器 (${sandboxes.length})</h2>
-            <span class="text-xs text-subtle">所有受管容器均仅监听目标机 127.0.0.1 端口，由 XForge 经 SSH 安全代理访问</span>
+            <span class="text-xs text-subtle">仅监听目标机 127.0.0.1 隔离端口，经 SSH 代理访问；4 小时无操作自动回收</span>
           </div>
           ${sandboxes.length === 0 ? emptyState({
-            title: '当前没有受管沙箱容器（0）',
-            description: '发起验证任务时会自动在空闲卡拉起受管沙箱；你也可以点击右上角「启动受管沙箱」手动在空闲卡启一个用于多轮复测或手工试测。',
-            actionHtml: `<button type="button" class="btn btn-primary" ${canLaunch ? '' : 'disabled'} data-open-sandbox-form="1">${icon('plus', 14)} 启动受管沙箱</button>`,
+            title: '当前没有受管沙箱容器',
+            description: '发起基线或回归任务时会自动在空闲卡拉起受管沙箱，平时无需手动管理。',
+            actionHtml: `<button type="button" class="btn btn-primary" ${canLaunch ? '' : 'disabled'} data-open-sandbox-form="1">${icon('plus', 14)} 手动启动沙箱</button>`,
           }) : `
             <div class="table-scroll">
               <table class="data-table">
@@ -634,8 +678,8 @@ export function renderTasks(ctx) {
                   <tr>
                     <th>沙箱名 / 容器名</th>
                     <th>算力机 / GPU / 端点</th>
-                    <th>模型与 XEngine SHA</th>
-                    <th>运行状态 / 到期自动回收</th>
+                    <th>模型与 XEngine</th>
+                    <th>状态 / 自动回收</th>
                     <th class="col-actions">操作</th>
                   </tr>
                 </thead>
@@ -648,7 +692,7 @@ export function renderTasks(ctx) {
                       </td>
                       <td>
                         <div class="font-mono text-xs">${escapeHtml(s.machine_name || s.machine_id)} · GPU ${escapeHtml(s.gpu_indices)}</div>
-                        <div class="cell-sub font-mono">${escapeHtml(s.endpoint_url)} · model=${escapeHtml(s.served_model_name)}</div>
+                        <div class="cell-sub font-mono">${escapeHtml(s.endpoint_url)}</div>
                       </td>
                       <td>
                         <div class="text-sm truncate" style="max-width:200px;">${escapeHtml(s.weight_name || s.weight_id)}</div>
@@ -660,9 +704,9 @@ export function renderTasks(ctx) {
                       </td>
                       <td class="col-actions">
                         <div class="row-actions">
-                          <button type="button" class="btn btn-sm" data-check-sandbox="${escapeHtml(s.id)}">探测健康</button>
-                          <button type="button" class="btn btn-sm" data-open-sandbox-logs="${escapeHtml(s.id)}">容器日志</button>
-                          ${s.status === 'running' ? `<button type="button" class="btn btn-sm btn-danger-soft" data-confirm-stop-sandbox="${escapeHtml(s.id)}" data-target-name="${escapeHtml(s.container_name)}">停止释卡</button>` : `<button type="button" class="btn btn-sm" data-confirm-delete="sandbox" data-target-id="${escapeHtml(s.id)}" data-target-name="${escapeHtml(s.name)}">删除记录</button>`}
+                          <button type="button" class="btn btn-sm" data-check-sandbox="${escapeHtml(s.id)}">探测</button>
+                          <button type="button" class="btn btn-sm" data-open-sandbox-logs="${escapeHtml(s.id)}">日志</button>
+                          ${s.status === 'running' ? `<button type="button" class="btn btn-sm btn-danger-soft" data-confirm-stop-sandbox="${escapeHtml(s.id)}" data-target-name="${escapeHtml(s.container_name)}">停止释卡</button>` : `<button type="button" class="btn btn-sm" data-confirm-delete="sandbox" data-target-id="${escapeHtml(s.id)}" data-target-name="${escapeHtml(s.name)}">删除</button>`}
                         </div>
                       </td>
                     </tr>

@@ -49,15 +49,23 @@ export function renderReview(ctx) {
   const sandboxes = ctx.data.sandboxes || [];
   const runningSandboxes = sandboxes.filter((s) => s.status === 'running');
   const q = (ctx.ui.reviewQuery || '').toLowerCase();
+  const filterMode = ctx.ui.reviewFilter || 'pending';
 
-  const list = receipts.filter((r) => (
+  const approvedCount = receipts.filter((r) => r.signoff?.status === 'approved').length;
+  const pendingCount = receipts.filter((r) => !r.signoff || r.signoff.status === 'pending').length;
+
+  const baseList = filterMode === 'pending'
+    ? receipts.filter((r) => !r.signoff || r.signoff.status === 'pending')
+    : receipts;
+
+  const list = baseList.filter((r) => (
     !q || `${r.id} ${r.model} ${r.version} ${r.hardware} ${r.engine}`.toLowerCase().includes(q)
   ));
 
-  if (!ctx.ui.reviewSelectedId || !receipts.some((r) => r.id === ctx.ui.reviewSelectedId)) {
-    ctx.ui.reviewSelectedId = receipts[0]?.id || null;
+  if (!ctx.ui.reviewSelectedId || !list.some((r) => r.id === ctx.ui.reviewSelectedId)) {
+    ctx.ui.reviewSelectedId = list[0]?.id || null;
   }
-  const active = receipts.find((r) => r.id === ctx.ui.reviewSelectedId);
+  const active = list.find((r) => r.id === ctx.ui.reviewSelectedId);
   const incumbent = active?.incumbentReceiptId
     ? receipts.find((r) => r.id === active.incumbentReceiptId)
     : receipts.find((r) => r.id !== active?.id && r.isAgentBaseline && r.model === active?.model);
@@ -72,31 +80,36 @@ export function renderReview(ctx) {
   const selectedSbx = runningSandboxes.find((s) => s.id === selectedSbxId);
 
   const chatHistory = (active && ctx.ui.chatHistory[active.id]) || [];
-  const approvedCount = receipts.filter((r) => r.signoff?.status === 'approved').length;
-  const pendingCount = receipts.filter((r) => !r.signoff || r.signoff.status === 'pending').length;
   const primaryLabel = active?.primaryMetrics?.scenarioId || '主场景';
 
   return `
     <div class="page-subnav">
-      <div class="flex-row flex-wrap">
-        <span class="text-sm fw-600">人工验收台（实测确认 · 签核释卡 · 退回建单）</span>
-        ${statusTag(`待签核 ${pendingCount}`, pendingCount ? 'warning' : 'neutral')}
-        ${statusTag(`已签核 ${approvedCount}`, approvedCount ? 'success' : 'neutral')}
+      <div class="pill-tabs" role="tablist">
+        <button type="button" class="pill-tab ${filterMode === 'pending' ? 'active' : ''}" data-review-filter="pending">
+          待我拍板 <span class="tab-count">${pendingCount}</span>
+        </button>
+        <button type="button" class="pill-tab ${filterMode === 'all' ? 'active' : ''}" data-review-filter="all">
+          全部报告 <span class="tab-count">${receipts.length}</span>
+        </button>
       </div>
       <div class="flex-row">
         ${active ? `
           <button type="button" class="btn btn-primary" data-signoff-approve="${escapeHtml(active.id)}">
             ${icon('checkCircle', 14)} 签核通过 · 晋升基线${linkedSandbox?.status === 'running' ? '并释放沙箱' : ''}
           </button>
-        ` : ''}
+        ` : `<button type="button" class="btn btn-primary" data-open-task-form="1">${icon('play', 14)} 发起新验证任务</button>`}
       </div>
     </div>
 
     <div class="page-body">
       ${!active ? emptyState({
-        title: '暂无待验收的验证报告（0）',
-        description: '请先到「任务流水线」发起一次「优化前立基线」或「优化后回归验收」任务（或到「验证报告库」手动导入 Evalith ReceiptV1 JSON），完成后会自动推送到这里。',
-        actionHtml: `<button type="button" class="btn btn-primary" data-nav="tasks">${icon('play', 14)} 去任务流水线发起验证</button>`,
+        title: filterMode === 'pending' && receipts.length > 0 ? '当前所有待验收报告已清零' : '暂无待验收的验证报告（0）',
+        description: filterMode === 'pending' && receipts.length > 0
+          ? `已有 ${approvedCount} 份报告完成签核归档。你可以切换到「全部报告」回看历史，或前往「镜像交付中心」导出成品镜像。`
+          : '请先到「工作台」或「任务流水线」发起一次基线或回归验收任务，跑完后会自动推送到这里试测签核。',
+        actionHtml: filterMode === 'pending' && receipts.length > 0
+          ? `<div class="flex-row"><button type="button" class="btn btn-primary" data-nav="releases">去镜像交付中心</button><button type="button" class="btn" data-review-filter="all">查看全部历史 (${receipts.length})</button></div>`
+          : `<button type="button" class="btn btn-primary" data-open-task-form="1">${icon('play', 14)} 发起验证任务</button>`,
       }) : `
         <div class="grid-split-workbench">
           <div class="card-l2">

@@ -1,234 +1,327 @@
-// 工作台 — 100% Real SQLite Counts & Measured Receipts (Zero Fabricated Data)
+// 工作台 — 模型推进总控台（Stage 0 折叠绿条 + 模型×硬件 5 步推进板 + 运行中沙箱与待办）
 import { icon } from '../components/icons.js';
 import {
+  emptyState,
   escapeHtml,
   fmtDate,
   fmtNum,
   gateVerdictTag,
   humanSignoffTag,
   neutralTag,
-  renderMeasuredTpsChart,
   statusTag,
 } from '../components/primitives.js';
 
+function computeModelJourney(weight, ctx) {
+  const machines = ctx.data.machines || [];
+  const tasks = ctx.data.tasks || [];
+  const receipts = ctx.data.receipts || [];
+  const sandboxes = ctx.data.sandboxes || [];
+  const releases = ctx.data.releases || [];
+
+  const machine = machines.find((m) => m.id === weight.machine_id);
+  const wTasks = tasks.filter((t) => t.weight_id === weight.id);
+  const runningTask = wTasks.find((t) => ['queued', 'running'].includes(t.status));
+  const wNameLower = (weight.name || '').toLowerCase();
+  const wReceipts = receipts.filter((r) => {
+    const rm = (r.model || '').toLowerCase();
+    return (rm && wNameLower && (rm.includes(wNameLower) || wNameLower.includes(rm)))
+      || wTasks.some((t) => t.result_receipt_id === r.id);
+  });
+  const runningSbx = sandboxes.find((s) => s.status === 'running' && s.weight_id === weight.id);
+
+  const preflightDone = Boolean(
+    weight.metadata?.xengineCompatibility?.matchedOnTargetBackend
+    || wTasks.some((t) => t.task_mode === 'deploy_preflight' && t.status === 'completed')
+    || wReceipts.length > 0,
+  );
+  const needsDay0 = Boolean(weight.metadata?.xengineCompatibility?.needsDay0Runner && !preflightDone);
+  const baselineReceipt = wReceipts.find((r) => r.isAgentBaseline || r.phaseTag === 'baseline');
+  const pendingReviewReceipt = wReceipts.find((r) => !r.signoff || r.signoff.status === 'pending');
+  const approvedReceipt = wReceipts.find((r) => r.signoff?.status === 'approved');
+  const publishedRelease = releases.find(
+    (rel) => rel.status === 'published' && wReceipts.some((r) => r.id === rel.receipt_id),
+  );
+
+  const steps = [
+    { key: 'preflight', label: '① 预检', state: preflightDone ? 'done' : (needsDay0 ? 'warn' : 'todo') },
+    { key: 'baseline', label: '② 立基线', state: baselineReceipt ? 'done' : (runningTask?.task_mode === 'baseline_capture' ? 'active' : 'todo') },
+    { key: 'verify', label: '③ 回归验收', state: (approvedReceipt || pendingReviewReceipt) ? 'done' : (runningTask?.task_mode === 'candidate_verify' ? 'active' : 'todo') },
+    { key: 'signoff', label: '④ 人工签核', state: approvedReceipt ? 'done' : (pendingReviewReceipt ? 'active' : 'todo') },
+    { key: 'release', label: '⑤ 镜像交付', state: publishedRelease ? 'done' : (approvedReceipt ? 'active' : 'todo') },
+  ];
+
+  // Determine the single clearest next CTA for this model
+  let nextAction = null;
+  if (runningTask) {
+    nextAction = { label: '查看实时进度', kind: 'open-task', target: runningTask.id, tone: 'primary' };
+  } else if (pendingReviewReceipt) {
+    nextAction = { label: '进入人工验收', kind: 'goto-review', target: pendingReviewReceipt.id, tone: 'primary' };
+  } else if (needsDay0) {
+    nextAction = { label: '执行部署预检', kind: 'quick-launch', mode: 'deploy_preflight', tone: 'default' };
+  } else if (!baselineReceipt) {
+    nextAction = { label: '一键建立基线', kind: 'quick-launch', mode: 'baseline_capture', tone: 'primary' };
+  } else if (!approvedReceipt) {
+    nextAction = { label: '发起优化后验收', kind: 'quick-launch', mode: 'candidate_verify', tone: 'primary' };
+  } else if (!publishedRelease) {
+    nextAction = { label: '去镜像交付', kind: 'nav', target: 'releases', tone: 'primary' };
+  } else {
+    nextAction = { label: '再跑新一轮验收', kind: 'quick-launch', mode: 'candidate_verify', tone: 'default' };
+  }
+
+  return {
+    weight,
+    machine,
+    steps,
+    runningTask,
+    runningSbx,
+    baselineReceipt,
+    pendingReviewReceipt,
+    approvedReceipt,
+    publishedRelease,
+    needsDay0,
+    nextAction,
+  };
+}
+
 export function renderDashboard(ctx) {
-  const { machines, weights, providers, aiModels, receipts, issues, supportMatrix, dockerfiles, serverTimeUtc } = ctx.data;
+  const { machines, weights, receipts, issues, serverTimeUtc, assetReadiness } = ctx.data;
+  const tasks = ctx.data.tasks || [];
+  const sandboxes = ctx.data.sandboxes || [];
+  const runningTasks = tasks.filter((t) => ['queued', 'running'].includes(t.status));
+  const runningSandboxes = sandboxes.filter((s) => s.status === 'running' || s.status === 'starting');
+  const pendingReviews = receipts.filter((r) => !r.signoff || r.signoff.status === 'pending');
+  const openIssues = issues.filter((i) => i.status !== 'resolved');
 
-  const passedReceipts = receipts.filter((r) => r.gatesPassed === true);
-  const failedReceipts = receipts.filter((r) => r.gatesPassed === false);
-  const signedCount = receipts.filter((r) => r.signoff?.status === 'approved').length;
-  const pendingReviewCount = receipts.filter((r) => !r.signoff || r.signoff.status === 'pending').length;
-  const inspectedWeights = weights.filter((w) => w.inspect_status === 'ok').length;
+  const journeys = weights.map((w) => computeModelJourney(w, ctx));
 
-  const measuredPoints = receipts
-    .filter((r) => r.createdAt && r.primaryMetrics?.outputTps != null)
-    .slice()
-    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-    .slice(-18)
-    .map((r) => ({
-      id: r.id,
-      version: r.version,
-      createdAt: r.createdAt,
-      b1Tps: r.primaryMetrics.outputTps,
-    }));
+  const renderReadinessBar = () => {
+    const ar = assetReadiness;
+    if (!ar || !Array.isArray(ar.checks)) return '';
+    if (ar.allRequiredReady) {
+      return `
+        <details class="card-l2-padded" style="padding:10px 14px;">
+          <summary class="flex-between flex-wrap" style="cursor:pointer;list-style:none;gap:8px;">
+            <div class="flex-row flex-wrap" style="gap:8px;">
+              ${statusTag(`Stage 0 资产筹备已全部就绪 (${ar.readyRequired}/${ar.totalRequired})`, 'success')}
+              <span class="text-xs text-muted">
+                ${ar.checks.map((c) => `${c.title}：${c.summary}`).join(' · ')}
+              </span>
+            </div>
+            <span class="text-xs text-subtle">展开明细 ▾</span>
+          </summary>
+          <div class="kv-grid cols-5" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-top:12px;">
+            ${ar.checks.map((ck) => `
+              <button type="button" class="card-l3 flex-col" style="gap:4px;text-align:left;cursor:pointer;" data-nav="${escapeHtml(ck.route)}">
+                <div class="flex-between" style="width:100%;">
+                  <span class="text-xs fw-600">${escapeHtml(ck.title)}</span>
+                  ${ck.status === 'ready' ? statusTag('就绪', 'success', false) : neutralTag(ck.status)}
+                </div>
+                <div class="font-mono text-xs">${escapeHtml(ck.summary)}</div>
+              </button>
+            `).join('')}
+          </div>
+        </details>
+      `;
+    }
+    return `
+      <div class="card-l2-padded flex-col" style="gap:10px;">
+        <div class="flex-between flex-wrap" style="gap:8px;">
+          <div class="flex-row flex-wrap" style="gap:8px;">
+            ${statusTag(`Stage 0 资产筹备待完善 (${ar.readyRequired}/${ar.totalRequired})`, 'warning')}
+            <span class="text-xs text-muted">点击下方卡片直达补齐前置资产（离线 & 在线双模）</span>
+          </div>
+          <button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'catalog:all' ? 'disabled' : ''} data-refresh-local-catalog="all">${icon('refresh', 13)} 重检本地代码</button>
+        </div>
+        <div class="kv-grid cols-5" style="grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:10px;">
+          ${ar.checks.map((ck) => {
+            const badge = ck.status === 'ready'
+              ? statusTag('就绪', 'success', false)
+              : ck.status === 'warning'
+                ? statusTag('待完善', 'warning', false)
+                : ck.status === 'optional'
+                  ? neutralTag('可选')
+                  : statusTag('缺失', 'error', false);
+            return `
+              <button type="button" class="card-l3 flex-col" style="gap:4px;text-align:left;cursor:pointer;" data-nav="${escapeHtml(ck.route)}">
+                <div class="flex-between" style="width:100%;">
+                  <span class="text-xs fw-600">${escapeHtml(ck.title)}</span>
+                  ${badge}
+                </div>
+                <div class="font-mono text-xs fw-500">${escapeHtml(ck.summary)}</div>
+                <div class="text-xs text-muted">${escapeHtml(ck.detail)}</div>
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  };
 
   return `
     <div class="page-subnav">
       <div class="flex-row flex-wrap">
-        <span class="text-sm fw-600">XForge 平台态势总览（SQLite 真实数据）</span>
-        ${neutralTag(`服务端时间：${fmtDate(serverTimeUtc)}`)}
+        <span class="text-sm fw-600">工作台 · 模型优化与验收推进总控</span>
+        ${runningTasks.length ? statusTag(`执行中 ${runningTasks.length}`, 'navy') : ''}
+        ${runningSandboxes.length ? statusTag(`占卡沙箱 ${runningSandboxes.length}`, 'info') : ''}
+        ${pendingReviews.length ? statusTag(`待人工验收 ${pendingReviews.length}`, 'warning') : ''}
       </div>
       <div class="flex-row">
-        <button type="button" class="btn" data-nav="components">${icon('gitCommit', 14)} 组件与环境</button>
-        <button type="button" class="btn btn-primary" data-open-task-form="1">${icon('play', 14)} 新建并启动任务</button>
+        <button type="button" class="btn" data-nav="tasks">${icon('pipelines', 14)} 任务流水线</button>
+        <button type="button" class="btn btn-primary" data-open-task-form="1">${icon('play', 14)} 新建验证任务</button>
       </div>
     </div>
 
     <div class="page-body">
-      <!-- Stage 0 资产筹备就绪检查（离线 & 在线双模） -->
-      ${(() => {
-        const ar = ctx.data.assetReadiness;
-        if (!ar || !Array.isArray(ar.checks)) return '';
-        return `
-          <div class="card-l2-padded flex-col" style="gap:12px;">
-            <div class="flex-between flex-wrap" style="gap:8px;">
-              <div>
-                <h2 class="card-title">Stage 0 · 资产筹备就绪检查（兼容离线 & 在线双模）</h2>
-                <p class="card-subtitle">必选前置资产已就绪 <strong>${ar.readyRequired}/${ar.totalRequired}</strong> 项；点击任意卡片直达配置或修复</p>
-              </div>
-              <div class="flex-row">
-                ${ar.allRequiredReady ? statusTag('全部前置资产就绪', 'success') : statusTag('存在待完善项', 'warning')}
-                <button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'catalog:all' ? 'disabled' : ''} data-refresh-local-catalog="all">${icon('refresh', 13)} 重新检测本地代码</button>
-              </div>
-            </div>
-            <div class="kv-grid cols-5" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
-              ${ar.checks.map((ck) => {
-                const badge = ck.status === 'ready'
-                  ? statusTag('就绪', 'success', false)
-                  : ck.status === 'warning'
-                    ? statusTag('待完善', 'warning', false)
-                    : ck.status === 'optional'
-                      ? neutralTag('可选')
-                      : statusTag('缺失', 'error', false);
-                return `
-                  <button type="button" class="card-l3 flex-col" style="gap:6px;text-align:left;cursor:pointer;" data-nav="${escapeHtml(ck.route)}">
-                    <div class="flex-between" style="width:100%;">
-                      <span class="text-sm fw-600">${escapeHtml(ck.title)}</span>
-                      ${badge}
+      ${renderReadinessBar()}
+
+      <!-- 核心区：以「模型权重 × 算力机器」为主线的推进板 -->
+      <div class="card-l2-padded flex-col" style="gap:14px;">
+        <div class="flex-between flex-wrap" style="gap:8px;">
+          <div>
+            <h2 class="card-title">模型优化推进板（${journeys.length} 个已登记模型）</h2>
+            <p class="card-subtitle">按每个「模型 × 算力机」自动汇总当前阶段，点击右侧推荐动作即可带齐默认参数直接推进下一步</p>
+          </div>
+          <button type="button" class="btn btn-sm" data-nav="weights">${icon('plus', 13)} 管理模型权重</button>
+        </div>
+
+        ${journeys.length === 0 ? emptyState({
+          title: '尚未登记任何模型权重',
+          description: '先在「模型权重」扫描并解析机器上的模型目录，工作台将自动为你生成推进卡片。',
+          actionHtml: `<button type="button" class="btn btn-primary" data-nav="weights">前往「模型权重」</button>`,
+        }) : `
+          <div class="flex-col" style="gap:10px;">
+            ${journeys.map((j) => {
+              const na = j.nextAction;
+              let ctaHtml = '';
+              if (na.kind === 'quick-launch') {
+                ctaHtml = `<button type="button" class="btn btn-sm ${na.tone === 'primary' ? 'btn-primary' : ''}" data-quick-launch-task="${escapeHtml(na.mode)}" data-weight-id="${escapeHtml(j.weight.id)}">${icon('play', 13)} ${escapeHtml(na.label)}</button>`;
+              } else if (na.kind === 'goto-review') {
+                ctaHtml = `<button type="button" class="btn btn-sm btn-primary" data-goto-review="${escapeHtml(na.target)}">${icon('review', 13)} ${escapeHtml(na.label)}</button>`;
+              } else if (na.kind === 'open-task') {
+                ctaHtml = `<button type="button" class="btn btn-sm btn-primary" data-open-task-detail="${escapeHtml(na.target)}">${icon('pipelines', 13)} ${escapeHtml(na.label)}</button>`;
+              } else {
+                ctaHtml = `<button type="button" class="btn btn-sm btn-primary" data-nav="${escapeHtml(na.target)}">${escapeHtml(na.label)}</button>`;
+              }
+
+              const mt = j.weight.metadata?.modelType || j.weight.metadata?.textModelType || '';
+              const baseTps = j.baselineReceipt?.primaryMetrics?.outputTps;
+              return `
+                <div class="card-l3 flex-col" style="gap:10px;padding:12px 14px;">
+                  <div class="flex-between flex-wrap" style="gap:8px;">
+                    <div class="flex-row flex-wrap" style="gap:8px;min-width:0;">
+                      <span class="fw-600 text-sm">${escapeHtml(j.weight.name)}</span>
+                      ${neutralTag(j.machine ? `${j.machine.name} (${j.machine.backend})` : '未绑定机器')}
+                      ${mt ? neutralTag(mt) : ''}
+                      ${j.needsDay0 ? statusTag('Day-0 需适配', 'warning', false) : ''}
+                      ${j.runningSbx ? statusTag(`沙箱在线 GPU ${j.runningSbx.gpu_indices}`, 'success', false) : ''}
+                      ${baseTps != null ? statusTag(`基线 TPS ${fmtNum(baseTps, '', 1)}`, 'navy', false) : ''}
                     </div>
-                    <div class="font-mono text-xs fw-500">${escapeHtml(ck.summary)}</div>
-                    <div class="text-xs text-muted">${escapeHtml(ck.detail)}</div>
-                  </button>
-                `;
-              }).join('')}
-            </div>
-          </div>
-        `;
-      })()}
-
-      <!-- 6 阶段真实资产与交付计数 -->
-      <div class="card-l1">
-        <div class="flex-between">
-          <div class="text-sm fw-600">全生命周期资产与验收态势（点击直达各主工作台）</div>
-          <span class="text-xs text-subtle">全部数据实时来自后端 SQLite，零拟造</span>
-        </div>
-        <div class="pipeline-strip">
-          <button type="button" class="pipeline-node" data-nav="machines">
-            <div class="pipeline-node-top"><span>① 算力机器</span>${icon('compute', 14)}</div>
-            <div class="pipeline-node-count">${machines.length}</div>
-            <div class="text-xs text-subtle">可用 ${machines.filter((m) => m.auth_status === 'available').length} · 禁调 ${machines.filter((m) => m.auth_status === 'forbidden').length}</div>
-          </button>
-          <button type="button" class="pipeline-node" data-nav="weights">
-            <div class="pipeline-node-top"><span>② 模型权重</span>${icon('server', 14)}</div>
-            <div class="pipeline-node-count">${weights.length}</div>
-            <div class="text-xs text-subtle">已解析关键信息 ${inspectedWeights}</div>
-          </button>
-          <button type="button" class="pipeline-node" data-nav="components">
-            <div class="pipeline-node-top"><span>③ 三组件与镜像</span>${icon('gitCommit', 14)}</div>
-            <div class="pipeline-node-count">${(ctx.data.componentVersions || []).length}</div>
-            <div class="text-xs text-subtle">镜像 ${(ctx.data.baseImages || []).length} · AI 模型 ${aiModels.length}</div>
-          </button>
-          <button type="button" class="pipeline-node" data-nav="tasks">
-            <div class="pipeline-node-top"><span>④ 任务与沙箱</span>${icon('pipelines', 14)}</div>
-            <div class="pipeline-node-count">${(ctx.data.tasks || []).length}</div>
-            <div class="text-xs text-subtle">运行中沙箱 ${(ctx.data.sandboxes || []).filter((s) => s.status === 'running').length} · 待验收 ${pendingReviewCount}</div>
-          </button>
-          <button type="button" class="pipeline-node" data-nav="reports">
-            <div class="pipeline-node-top"><span>⑤ 验证报告库</span>${icon('reports', 14)}</div>
-            <div class="pipeline-node-count">${receipts.length}</div>
-            <div class="text-xs text-subtle">PASS ${passedReceipts.length} · 已签核 ${signedCount}</div>
-          </button>
-          <button type="button" class="pipeline-node" data-nav="releases">
-            <div class="pipeline-node-top"><span>⑥ 镜像与问题</span>${icon('releases', 14)}</div>
-            <div class="pipeline-node-count">${(ctx.data.releases || []).length}</div>
-            <div class="text-xs text-subtle">已发布 ${(ctx.data.releases || []).filter((r) => r.status === 'published').length} · 问题单 ${issues.length}</div>
-          </button>
-        </div>
-      </div>
-
-      <!-- 12 列 Bento 主体 -->
-      <div class="grid-bento-12">
-        <div class="span-8 flex-col" style="gap:16px;">
-          <div class="card-l2">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">最近归档验证报告（ReceiptV1）</h2>
-                <p class="card-subtitle">持久化于 SQLite，点击 Run ID 查看门控用例与完整指标</p>
-              </div>
-              <button type="button" class="btn btn-sm" data-nav="reports">查看全部 (${receipts.length}) ${icon('arrowRight', 13)}</button>
-            </div>
-            <div class="table-scroll">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Run ID / 引擎版本</th>
-                    <th>模型与硬件</th>
-                    <th>门控结果</th>
-                    <th>人工签核</th>
-                    <th class="col-num">主场景 Output TPS</th>
-                    <th class="col-actions">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${receipts.slice(0, 6).map((r) => `
-                    <tr>
-                      <td>
-                        <button type="button" class="cell-primary-link font-mono" data-open-receipt="${escapeHtml(r.id)}">${escapeHtml(r.id)}</button>
-                        <div class="cell-sub font-mono truncate" style="max-width:210px;">${escapeHtml(r.engine)} · ${escapeHtml(r.version)}</div>
-                      </td>
-                      <td>
-                        <div class="text-sm truncate" style="max-width:200px;">${escapeHtml(r.model)}</div>
-                        <div class="cell-sub">${escapeHtml(r.hardware)}</div>
-                      </td>
-                      <td>${gateVerdictTag(r.gatesPassed, r.receiptKind)}</td>
-                      <td>${humanSignoffTag(r.signoff)}</td>
-                      <td class="col-num">${fmtNum(r.primaryMetrics?.outputTps, ' tok/s', 1)}</td>
-                      <td class="col-actions">
-                        <button type="button" class="btn btn-sm" data-goto-review="${escapeHtml(r.id)}">人工签核</button>
-                      </td>
-                    </tr>
-                  `).join('')}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="card-l2-padded">
-            <div class="flex-between" style="margin-bottom:12px;">
-              <div>
-                <h2 class="card-title">真实 Receipt B1 吞吐实测序列</h2>
-                <p class="card-subtitle">仅绘制真实包含 <code>b1_128_256.output_tps</code> 的归档报告，支持矩阵共 ${supportMatrix.length} 条</p>
-              </div>
-            </div>
-            ${renderMeasuredTpsChart(measuredPoints)}
-          </div>
-        </div>
-
-        <div class="span-4 flex-col" style="gap:16px;">
-          <div class="card-l2">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">算力机器池 (${machines.length})</h2>
-                <p class="card-subtitle">支持增查删改与真实 SSH/本地探测</p>
-              </div>
-              <button type="button" class="btn btn-sm" data-nav="machines">管理</button>
-            </div>
-            <div style="padding:12px 16px;display:flex;flex-direction:column;gap:10px;">
-              ${machines.slice(0, 5).map((m) => `
-                <div class="card-l3" style="padding:10px 12px;">
-                  <div class="flex-between" style="margin-bottom:4px;">
-                    <button type="button" class="cell-primary-link font-mono text-sm fw-600" data-open-machine-detail="${escapeHtml(m.id)}">${escapeHtml(m.name)}</button>
-                    ${m.auth_status === 'available' ? statusTag('可用', 'success') : m.auth_status === 'readonly' ? statusTag('只读', 'warning') : statusTag('禁止使用', 'error')}
+                    <div class="flex-row" style="gap:6px;">
+                      ${!j.runningTask ? `<button type="button" class="btn btn-sm" data-quick-launch-task="deploy_preflight" data-weight-id="${escapeHtml(j.weight.id)}" title="快速运行一次离线部署预检">预检</button>` : ''}
+                      ${ctaHtml}
+                    </div>
                   </div>
-                  <div class="text-xs text-muted">${escapeHtml(m.hardware_summary || '未探测硬件')}</div>
-                  <div class="text-xs text-subtle font-mono" style="margin-top:4px;">
-                    ${m.last_probe_ok === true ? `在线 · ${m.last_probe?.gpus?.length ?? 0} 卡` : m.last_probe_ok === false ? '最近探测失败' : '尚未探测'}
+                  <div style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;">
+                    ${j.steps.map((st) => {
+                      const bg = st.state === 'done'
+                        ? 'var(--c-success-soft, rgba(16,185,129,0.12))'
+                        : st.state === 'active'
+                          ? 'var(--c-navy-soft, rgba(30,41,59,0.10))'
+                          : st.state === 'warn'
+                            ? 'var(--c-warning-soft, rgba(245,158,11,0.12))'
+                            : 'var(--bg-subtle, rgba(148,163,184,0.08))';
+                      const color = st.state === 'done'
+                        ? 'var(--c-success)'
+                        : st.state === 'active'
+                          ? 'var(--text-primary)'
+                          : st.state === 'warn'
+                            ? 'var(--c-warning)'
+                            : 'var(--text-subtle)';
+                      const mark = st.state === 'done' ? '✓ ' : st.state === 'active' ? '● ' : st.state === 'warn' ? '! ' : '';
+                      return `<div class="text-xs font-mono" style="padding:5px 8px;border-radius:6px;background:${bg};color:${color};font-weight:${st.state === 'done' || st.state === 'active' ? 600 : 400};">${mark}${escapeHtml(st.label)}</div>`;
+                    }).join('')}
                   </div>
                 </div>
-              `).join('')}
-            </div>
+              `;
+            }).join('')}
           </div>
+        `}
+      </div>
 
-          <div class="card-l2">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">近期问题知识库 (${issues.length})</h2>
-                <p class="card-subtitle">持久化于 SQLite，兼容 issues/*.md</p>
-              </div>
-              <button type="button" class="btn btn-sm" data-nav="agent">全部</button>
-            </div>
-            <div style="padding:10px 14px;display:flex;flex-direction:column;gap:8px;">
-              ${issues.slice(0, 4).map((iss) => `
-                <button type="button" class="card-l3" style="text-align:left;cursor:pointer;" data-open-issue="${escapeHtml(iss.id)}">
-                  <div class="flex-between" style="margin-bottom:4px;">
-                    <span class="font-mono text-xs fw-600" style="color:var(--c-primary-ink);">${escapeHtml(iss.id)}</span>
-                    ${statusTag(iss.status, iss.status === 'resolved' ? 'success' : 'warning', false)}
-                  </div>
-                  <div class="text-xs fw-500" style="line-height:17px;">${escapeHtml(iss.title)}</div>
-                </button>
-              `).join('')}
-            </div>
+      <!-- 底部双栏：左=活跃任务与占卡沙箱 / 右=待办队列 -->
+      <div class="grid-bento-12">
+        <div class="span-6 card-l2-padded flex-col" style="gap:12px;">
+          <div class="flex-between">
+            <h2 class="card-title">正在运行与占卡沙箱</h2>
+            <button type="button" class="btn btn-sm" data-nav="tasks">全部流水线 →</button>
           </div>
+          ${runningTasks.length === 0 && runningSandboxes.length === 0 ? `
+            <div class="card-l3 text-xs text-muted">当前无正在运行的任务或占卡沙箱，所有 GPU 处于空闲状态。</div>
+          ` : `
+            ${runningTasks.map((t) => `
+              <div class="card-l3 flex-between flex-wrap" style="gap:8px;">
+                <div style="min-width:0;">
+                  <div class="flex-row" style="gap:6px;">
+                    ${statusTag('任务执行中', 'navy', true)}
+                    <span class="text-sm fw-500 truncate">${escapeHtml(t.name)}</span>
+                  </div>
+                  <div class="text-xs text-muted truncate" style="margin-top:4px;">${escapeHtml(t.current_step || '执行中…')}</div>
+                </div>
+                <button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(t.id)}">查看进度</button>
+              </div>
+            `).join('')}
+            ${runningSandboxes.map((s) => `
+              <div class="card-l3 flex-between flex-wrap" style="gap:8px;">
+                <div style="min-width:0;">
+                  <div class="flex-row" style="gap:6px;">
+                    ${statusTag('沙箱占卡', 'success', true)}
+                    <span class="font-mono text-xs fw-500">${escapeHtml(s.machine_name || s.machine_id)} · GPU ${escapeHtml(s.gpu_indices)}</span>
+                  </div>
+                  <div class="text-xs text-subtle font-mono truncate" style="margin-top:4px;">${escapeHtml(s.name)} · ${s.expires_at ? `自动回收 ${fmtDate(s.expires_at)}` : ''}</div>
+                </div>
+                <div class="flex-row" style="gap:6px;">
+                  <button type="button" class="btn btn-sm" data-open-sandbox-logs="${escapeHtml(s.id)}">日志</button>
+                  <button type="button" class="btn btn-sm btn-danger-soft" data-confirm-stop-sandbox="${escapeHtml(s.id)}" data-target-name="${escapeHtml(s.container_name)}">停止释卡</button>
+                </div>
+              </div>
+            `).join('')}
+          `}
+        </div>
+
+        <div class="span-6 card-l2-padded flex-col" style="gap:12px;">
+          <div class="flex-between">
+            <h2 class="card-title">待我处理的验收与问题</h2>
+            <span class="text-xs text-subtle">待签核 ${pendingReviews.length} · 待修复 ${openIssues.length}</span>
+          </div>
+          ${pendingReviews.length === 0 && openIssues.length === 0 ? `
+            <div class="card-l3 text-xs text-muted">暂无待签核报告或未关闭问题单。可在上方推进板发起新一轮基线或验收任务。</div>
+          ` : `
+            ${pendingReviews.slice(0, 4).map((r) => `
+              <div class="card-l3 flex-between flex-wrap" style="gap:8px;">
+                <div style="min-width:0;">
+                  <div class="flex-row" style="gap:6px;">
+                    ${humanSignoffTag(r.signoff)}
+                    ${gateVerdictTag(r.gatesPassed, r.receiptKind)}
+                    <span class="font-mono text-xs fw-500 truncate">${escapeHtml(r.model)}</span>
+                  </div>
+                  <div class="text-xs text-subtle font-mono" style="margin-top:4px;">${escapeHtml(r.id)} · ${fmtDate(r.createdAt)}</div>
+                </div>
+                <button type="button" class="btn btn-sm btn-primary" data-goto-review="${escapeHtml(r.id)}">去试测签核</button>
+              </div>
+            `).join('')}
+            ${openIssues.slice(0, 3).map((iss) => `
+              <div class="card-l3 flex-between flex-wrap" style="gap:8px;">
+                <div style="min-width:0;">
+                  <div class="flex-row" style="gap:6px;">
+                    ${statusTag('待修复问题', 'error', false)}
+                    <span class="text-sm fw-500 truncate">${escapeHtml(iss.title)}</span>
+                  </div>
+                  <div class="text-xs text-subtle font-mono" style="margin-top:4px;">${escapeHtml(iss.id)} · ${escapeHtml(iss.server || '未指定机器')}</div>
+                </div>
+                <button type="button" class="btn btn-sm" data-nav="agent">去问题库</button>
+              </div>
+            `).join('')}
+          `}
         </div>
       </div>
     </div>

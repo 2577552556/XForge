@@ -276,6 +276,28 @@ def init_db() -> None:
                 FOREIGN KEY (receipt_id) REFERENCES receipts(id) ON DELETE RESTRICT
             );
 
+            CREATE TABLE IF NOT EXISTS offline_envs (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                env_kind TEXT NOT NULL DEFAULT 'wheelhouse_archive',
+                target_component TEXT NOT NULL DEFAULT 'evalith',
+                python_version TEXT NOT NULL DEFAULT '3.12',
+                arch TEXT NOT NULL DEFAULT 'linux_x86_64',
+                machine_id TEXT NOT NULL DEFAULT '',
+                path TEXT NOT NULL DEFAULT '',
+                sha256 TEXT NOT NULL DEFAULT '',
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                package_count INTEGER NOT NULL DEFAULT 0,
+                packages_summary TEXT NOT NULL DEFAULT '',
+                is_default INTEGER NOT NULL DEFAULT 0,
+                verify_status TEXT NOT NULL DEFAULT 'pending',
+                verify_detail TEXT NOT NULL DEFAULT '',
+                verified_at TEXT,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS pipeline_tasks (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -344,6 +366,30 @@ def init_db() -> None:
         ):
             if col_name not in r_cols:
                 conn.execute(f"ALTER TABLE receipts ADD COLUMN {col_name} {col_def}")
+
+        cv_cols = {r[1] for r in conn.execute("PRAGMA table_info(component_versions)").fetchall()}
+        for col_name, col_def in (
+            ("source_type", "TEXT NOT NULL DEFAULT 'git'"),
+            ("artifact_path", "TEXT NOT NULL DEFAULT ''"),
+            ("artifact_machine_id", "TEXT NOT NULL DEFAULT ''"),
+            ("sha256", "TEXT NOT NULL DEFAULT ''"),
+            ("size_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("detected_version", "TEXT NOT NULL DEFAULT ''"),
+            ("verify_status", "TEXT NOT NULL DEFAULT 'pending'"),
+            ("verify_detail", "TEXT NOT NULL DEFAULT ''"),
+            ("verified_at", "TEXT"),
+        ):
+            if col_name not in cv_cols:
+                conn.execute(f"ALTER TABLE component_versions ADD COLUMN {col_name} {col_def}")
+
+        bi_cols = {r[1] for r in conn.execute("PRAGMA table_info(base_images)").fetchall()}
+        for col_name, col_def in (
+            ("source_type", "TEXT NOT NULL DEFAULT 'manual'"),
+            ("source_tar_path", "TEXT NOT NULL DEFAULT ''"),
+            ("size_label", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in bi_cols:
+                conn.execute(f"ALTER TABLE base_images ADD COLUMN {col_name} {col_def}")
 
         now = utc_now()
         # Seed fixed Agent role slots (with NULL models until user configures real AI models)

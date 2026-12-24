@@ -62,6 +62,7 @@ const ctx = {
     roleBindings: [],
     componentVersions: [],
     baseImages: [],
+    offlineEnvs: [],
     tasks: [],
     sandboxes: [],
     releases: [],
@@ -90,9 +91,13 @@ const ctx = {
     aiTab: 'models',
     aiQuery: '',
     aiProviderFilter: 'all',
-    compTab: 'xengine',
+    compTab: 'packages',
+    compKindFilter: 'all',
     imgCheckMachineId: '',
     imgCheckResults: {},
+    envDeployMachineId: '',
+    readinessMachineId: '',
+    readinessResults: {},
     taskViewTab: 'tasks',
     taskSubpage: parseTaskSubpage(),
     taskForm: null,
@@ -567,29 +572,80 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
-    // Component Versions & Base Images
+    // Component Versions (Offline-first) & Base Images & Offline Envs & Readiness
     if (el.dataset.compTab) { ctx.ui.compTab = el.dataset.compTab; renderPage(); return; }
-    if (el.dataset.openCompForm) { ctx.ui.drawer = { type: 'comp-form', id: el.dataset.openCompForm, kind: el.dataset.compKind }; renderOverlays(ctx); return; }
+    if (el.dataset.compKindFilter) { ctx.ui.compKindFilter = el.dataset.compKindFilter; renderPage(); return; }
+    if (el.dataset.openCompForm) {
+      ctx.ui.drawer = {
+        type: 'comp-form',
+        id: el.dataset.openCompForm,
+        kind: el.dataset.compKind || 'xengine',
+        sourceType: el.dataset.compSource || 'offline_archive',
+      };
+      renderOverlays(ctx);
+      return;
+    }
     if (el.dataset.submitComp) {
       const f = ctx.ui.drawer?.form;
-      if (!f?.name?.trim() || !f?.repo_url?.trim() || !f?.git_ref?.trim()) { showToast('请完整填写版本别名、仓库地址与 Git Ref', 'warning'); return; }
       const isNew = el.dataset.submitComp === 'new';
-      const payload = { component: f.component, name: f.name.trim(), repo_url: f.repo_url.trim(), git_ref: f.git_ref.trim(), is_default: Boolean(f.is_default), notes: (f.notes || '').trim() };
-      if (isNew) { payload.auto_resolve = Boolean(f.auto_resolve); await api.createComponent(payload); }
-      else await api.updateComponent(el.dataset.submitComp, payload);
+      if (!f?.name?.trim()) { showToast('请填写版本别名', 'warning'); return; }
+      if (isNew && f.source_type === 'offline_archive') {
+        const fileEl = document.getElementById('comp-upload-file');
+        const file = fileEl?.files?.[0];
+        if (!file) { showToast('请先选择要上传的离线归档包（.tar.gz / .zip / .bundle）', 'warning'); return; }
+        ctx.ui.busyKey = 'upload-comp';
+        renderOverlays(ctx);
+        const res = await api.uploadComponentArchive({
+          component: f.component,
+          name: f.name.trim(),
+          filename: file.name,
+          is_default: f.is_default ? 'true' : 'false',
+          notes: (f.notes || '').trim(),
+        }, file);
+        ctx.ui.busyKey = null;
+        ctx.ui.drawer = null;
+        await reloadBootstrap(true);
+        showToast(res.ok ? `离线包已导入并校验通过：${res.detail}` : `离线包已入库但校验告警：${res.detail}`, res.ok ? 'success' : 'warning');
+        return;
+      }
+      if (f.source_type === 'git' && (!f.repo_url?.trim() || !f.git_ref?.trim())) {
+        showToast('内网 Git 模式请填写仓库地址与 Ref', 'warning');
+        return;
+      }
+      if (f.source_type === 'local_path' && !f.artifact_path?.trim()) {
+        showToast('请填写服务器本地目录或归档包绝对路径', 'warning');
+        return;
+      }
+      const payload = {
+        component: f.component,
+        name: f.name.trim(),
+        source_type: f.source_type || 'local_path',
+        repo_url: (f.repo_url || '').trim(),
+        git_ref: (f.git_ref || 'offline').trim(),
+        artifact_path: (f.artifact_path || '').trim(),
+        artifact_machine_id: (f.artifact_machine_id || '').trim(),
+        is_default: Boolean(f.is_default),
+        notes: (f.notes || '').trim(),
+      };
+      if (isNew) {
+        payload.auto_resolve = Boolean(f.auto_resolve);
+        await api.createComponent(payload);
+      } else {
+        await api.updateComponent(el.dataset.submitComp, payload);
+      }
       ctx.ui.drawer = null;
       await reloadBootstrap(true);
       showToast('组件版本配置已保存', 'success');
       return;
     }
-    if (el.dataset.resolveComp) {
-      const id = el.dataset.resolveComp;
-      ctx.ui.busyKey = `resolve:${id}`;
+    if (el.dataset.verifyComp || el.dataset.resolveComp) {
+      const id = el.dataset.verifyComp || el.dataset.resolveComp;
+      ctx.ui.busyKey = `verify:${id}`;
       renderAll();
-      const res = await api.resolveComponent(id);
+      const res = await api.verifyComponent(id);
       ctx.ui.busyKey = null;
       await reloadBootstrap(true);
-      showToast(res.ok ? `已解析最新 Commit SHA：${res.sha.slice(0, 12)}` : `解析失败：${res.error}`, res.ok ? 'success' : 'error');
+      showToast(res.ok ? (res.detail || `校验通过`) : `校验失败：${res.error || res.detail}`, res.ok ? 'success' : 'error');
       return;
     }
     if (el.dataset.setDefaultComp) {
@@ -599,6 +655,59 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (el.dataset.openImageForm) { ctx.ui.drawer = { type: 'image-form', id: el.dataset.openImageForm }; renderOverlays(ctx); return; }
+    if (el.dataset.openScanImages) { ctx.ui.drawer = { type: 'image-scan', machineId: ctx.ui.imgCheckMachineId }; renderOverlays(ctx); return; }
+    if (el.dataset.execScanImages) {
+      const mid = el.dataset.execScanImages;
+      ctx.ui.busyKey = 'scan-imgs';
+      renderOverlays(ctx);
+      const res = await api.scanImagesOnMachine(mid);
+      ctx.ui.busyKey = null;
+      if (ctx.ui.drawer?.type === 'image-scan') {
+        ctx.ui.drawer.scanned = true;
+        ctx.ui.drawer.items = res.items || [];
+        ctx.ui.drawer.backend = res.backend || ctx.ui.drawer.backend;
+        ctx.ui.drawer.selectedUris = new Set();
+        renderOverlays(ctx);
+      }
+      showToast(`在 ${res.machineName} 扫描到 ${(res.items || []).length} 个本地 Docker 镜像`, 'success');
+      return;
+    }
+    if (el.dataset.submitScanImages) {
+      const d = ctx.ui.drawer;
+      if (d?.type !== 'image-scan' || !d.selectedUris?.size) return;
+      const picked = (d.items || []).filter((it) => d.selectedUris.has(it.image_uri));
+      const res = await api.batchImportImages({
+        machine_id: d.machineId || '',
+        backend: d.backend || 'sm120',
+        image_role: d.image_role || 'xengine_runtime',
+        items: picked,
+      });
+      ctx.ui.drawer = null;
+      await reloadBootstrap(true);
+      showToast(`已导入 ${res.imported} 个本地镜像（跳过重复 ${res.skipped} 个）`, 'success');
+      return;
+    }
+    if (el.dataset.openLoadTar) { ctx.ui.drawer = { type: 'image-load-tar' }; renderOverlays(ctx); return; }
+    if (el.dataset.submitLoadTar) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.machine_id || !f?.tar_path?.trim()) { showToast('请选择目标机并填写镜像 tar 路径', 'warning'); return; }
+      ctx.ui.busyKey = 'load-tar';
+      renderOverlays(ctx);
+      showToast('正在目标机执行 docker load -i，大镜像可能需要 1–5 分钟…', 'info');
+      const res = await api.loadDockerTar({
+        machine_id: f.machine_id,
+        tar_path: f.tar_path.trim(),
+        backend: f.backend || 'sm120',
+        image_role: f.image_role || 'xengine_runtime',
+        auto_register: Boolean(f.auto_register),
+        notes: (f.notes || '').trim(),
+      });
+      ctx.ui.busyKey = null;
+      ctx.ui.drawer = null;
+      await reloadBootstrap(true);
+      showToast(`已在 ${res.machineName} 离线加载 ${(res.loaded || []).length} 个镜像，自动登记 ${res.registeredCount} 个`, 'success');
+      return;
+    }
     if (el.dataset.submitImage) {
       const f = ctx.ui.drawer?.form;
       if (!f?.name?.trim() || !f?.image_uri?.trim()) { showToast('请填写镜像别名与完整镜像坐标', 'warning'); return; }
@@ -626,6 +735,96 @@ document.addEventListener('click', async (e) => {
       ctx.ui.imgCheckResults = res.results || {};
       renderPage();
       showToast(`检测完成（节点本地共 ${res.totalLocalImages} 个 Docker 镜像）`, 'success');
+      return;
+    }
+
+    // Offline Runtime Envs (Wheelhouse / Prebuilt Python) & Node Readiness Audit
+    if (el.dataset.openOenvForm) {
+      ctx.ui.drawer = { type: 'oenv-form', kind: el.dataset.oenvKind || 'wheelhouse_archive' };
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.submitOenv) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.name?.trim()) { showToast('请填写离线依赖环境名称', 'warning'); return; }
+      if (f.env_kind === 'wheelhouse_archive') {
+        const fileEl = document.getElementById('oenv-upload-file');
+        const file = fileEl?.files?.[0];
+        if (!file) { showToast('请选择 Wheelhouse 离线压缩包（.tar.gz / .zip）', 'warning'); return; }
+        ctx.ui.busyKey = 'upload-oenv';
+        renderOverlays(ctx);
+        const res = await api.uploadOfflineEnvArchive({
+          name: f.name.trim(),
+          target_component: f.target_component || 'evalith',
+          python_version: (f.python_version || '3.12').trim(),
+          arch: f.arch || 'linux_x86_64',
+          filename: file.name,
+          is_default: f.is_default ? 'true' : 'false',
+          notes: (f.notes || '').trim(),
+        }, file);
+        ctx.ui.busyKey = null;
+        ctx.ui.drawer = null;
+        await reloadBootstrap(true);
+        showToast(res.ok ? `Wheelhouse 上传并校验通过：${res.detail}` : `已上传但校验告警：${res.detail}`, res.ok ? 'success' : 'warning');
+        return;
+      }
+      if (!f.path?.trim()) { showToast('请填写本地目录或 Python 绝对路径', 'warning'); return; }
+      if (f.env_kind === 'prebuilt_python' && !f.machine_id) { showToast('预装 Python 模式必须选择所属算力机', 'warning'); return; }
+      await api.createOfflineEnv({
+        name: f.name.trim(),
+        env_kind: f.env_kind,
+        target_component: f.target_component || 'evalith',
+        python_version: (f.python_version || '3.12').trim(),
+        arch: f.arch || 'linux_x86_64',
+        machine_id: f.machine_id || '',
+        path: f.path.trim(),
+        is_default: Boolean(f.is_default),
+        notes: (f.notes || '').trim(),
+        auto_verify: true,
+      });
+      ctx.ui.drawer = null;
+      await reloadBootstrap(true);
+      showToast('离线运行依赖已登记并完成校验', 'success');
+      return;
+    }
+    if (el.dataset.verifyOenv) {
+      const id = el.dataset.verifyOenv;
+      ctx.ui.busyKey = `verify-oenv:${id}`;
+      renderPage();
+      const res = await api.verifyOfflineEnv(id);
+      ctx.ui.busyKey = null;
+      await reloadBootstrap(true);
+      showToast(res.detail || (res.ok ? '校验通过' : '校验未通过'), res.ok ? 'success' : 'warning');
+      return;
+    }
+    if (el.dataset.deployOenv) {
+      const id = el.dataset.deployOenv;
+      const mid = ctx.ui.envDeployMachineId || ctx.data.machines.find((m) => m.auth_status !== 'forbidden')?.id;
+      if (!mid) return;
+      ctx.ui.busyKey = `deploy-oenv:${id}`;
+      renderPage();
+      showToast('正在以 --no-index 零外网模式部署离线运行环境到目标算力机…', 'info');
+      const res = await api.deployOfflineEnv(id, mid);
+      ctx.ui.busyKey = null;
+      await reloadBootstrap(true);
+      showToast(res.message || '离线部署完成', 'success');
+      return;
+    }
+    if (el.dataset.setDefaultOenv) {
+      await api.updateOfflineEnv(el.dataset.setDefaultOenv, { is_default: true });
+      await reloadBootstrap(true);
+      showToast('已设为默认离线依赖包', 'success');
+      return;
+    }
+    if (el.dataset.execReadiness) {
+      const mid = el.dataset.execReadiness;
+      ctx.ui.busyKey = `readiness:${mid}`;
+      renderPage();
+      const res = await api.checkMachineOfflineReadiness(mid);
+      ctx.ui.busyKey = null;
+      ctx.ui.readinessResults = { ...(ctx.ui.readinessResults || {}), [mid]: res };
+      renderPage();
+      showToast(res.overallReady ? `${res.machineName} 已通过全部离线就绪核验` : `${res.machineName} 巡检完成，存在待补齐项`, res.overallReady ? 'success' : 'warning');
       return;
     }
 
@@ -1028,6 +1227,7 @@ document.addEventListener('click', async (e) => {
       else if (kind === 'issue') await api.deleteIssue(id);
       else if (kind === 'component') await api.deleteComponent(id);
       else if (kind === 'image') await api.deleteImage(id);
+      else if (kind === 'offline_env') await api.deleteOfflineEnv(id);
       else if (kind === 'task') await api.deleteTask(id);
       else if (kind === 'sandbox') await api.deleteSandbox(id);
       else if (kind === 'release') await api.deleteRelease(id);
@@ -1110,10 +1310,31 @@ document.addEventListener('change', async (e) => {
       return;
     }
     if (t.dataset.imgCheckMachine) { ctx.ui.imgCheckMachineId = t.value; ctx.ui.imgCheckResults = {}; renderPage(); return; }
+    if (t.dataset.envDeployMachine) { ctx.ui.envDeployMachineId = t.value; renderPage(); return; }
+    if (t.dataset.readinessMachine) { ctx.ui.readinessMachineId = t.value; renderPage(); return; }
+    if (t.dataset.scanImgMachine && ctx.ui.drawer?.type === 'image-scan') {
+      ctx.ui.drawer.machineId = t.value;
+      const m = ctx.data.machines.find((x) => x.id === t.value);
+      if (m) ctx.ui.drawer.backend = m.backend;
+      ctx.ui.drawer.scanned = false;
+      ctx.ui.drawer.items = [];
+      ctx.ui.drawer.selectedUris = new Set();
+      renderOverlays(ctx);
+      return;
+    }
+    if (t.dataset.scanImgBackend && ctx.ui.drawer?.type === 'image-scan') { ctx.ui.drawer.backend = t.value; return; }
+    if (t.dataset.scanImgRole && ctx.ui.drawer?.type === 'image-scan') { ctx.ui.drawer.image_role = t.value; return; }
+    if (t.dataset.toggleScanImg && ctx.ui.drawer?.type === 'image-scan') {
+      const uri = t.dataset.toggleScanImg;
+      if (t.checked) ctx.ui.drawer.selectedUris.add(uri);
+      else ctx.ui.drawer.selectedUris.delete(uri);
+      renderOverlays(ctx);
+      return;
+    }
     if (t.dataset.reviewSandboxSelect) { ctx.ui.reviewSandboxId = t.value; renderPage(); return; }
     if (t.dataset.formField && ctx.ui.drawer?.form) {
       ctx.ui.drawer.form[t.dataset.formField] = t.value;
-      if (['connection_mode', 'ssh_auth_type', 'task_mode', 'machine_id', 'sandbox_source'].includes(t.dataset.formField)) renderOverlays(ctx);
+      if (t.dataset.rerenderDrawer || ['connection_mode', 'ssh_auth_type', 'task_mode', 'machine_id', 'sandbox_source', 'source_type', 'env_kind'].includes(t.dataset.formField)) renderOverlays(ctx);
       return;
     }
     if (t.dataset.formCheck && ctx.ui.drawer?.form) {

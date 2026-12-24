@@ -32,7 +32,7 @@ from .sandbox import (
     sanitize_slug,
     start_managed_sandbox,
     stop_managed_sandbox,
-    sync_component_worktree,
+    sync_component_version,
 )
 from .versions import resolve_git_ref
 
@@ -325,7 +325,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             _finish_task(task_id, "failed", "授权拦截", err)
             return
 
-        # ── Step 1: Lock exact Git SHAs ──
+        # ── Step 1: Lock component versions (offline artifact SHA256 or intranet Git SHA) ──
         locked: dict[str, Any] = {}
         for cname in ("xengine", "evolith", "evalith"):
             if _check_cancelled(task_id, cancel_ev):
@@ -334,22 +334,35 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             if not cv:
                 locked[cname] = {"name": "未选择", "sha": None}
                 continue
-            ok, sha, err = resolve_git_ref(cv["repo_url"], cv["git_ref"], timeout_s=15)
-            if ok and sha:
-                locked[cname] = {"id": cv["id"], "name": cv["name"], "repo": cv["repo_url"], "ref": cv["git_ref"], "sha": sha}
-                _append_log(task_id, f"已锁定 {cname} ({cv['name']} @ {cv['git_ref']}) -> {sha[:12]}")
-                conn = get_conn()
-                try:
-                    conn.execute(
-                        "UPDATE component_versions SET resolved_sha = ?, resolved_at = ?, updated_at = ? WHERE id = ?",
-                        (sha, utc_now(), utc_now(), cv["id"]),
-                    )
-                    conn.commit()
-                finally:
-                    conn.close()
+            src_type = cv.get("source_type") or "git"
+            if src_type in ("offline_archive", "local_path"):
+                fp_sha = cv.get("resolved_sha") or (cv.get("sha256") or "")[:40] or "offline"
+                locked[cname] = {
+                    "id": cv["id"],
+                    "name": cv["name"],
+                    "source_type": src_type,
+                    "artifact_path": cv.get("artifact_path") or "",
+                    "ref": cv.get("detected_version") or src_type,
+                    "sha": fp_sha,
+                }
+                _append_log(task_id, f"已锁定离线 {cname} ({cv['name']} · {src_type}) -> {fp_sha[:12]}")
             else:
-                locked[cname] = {"id": cv["id"], "name": cv["name"], "repo": cv["repo_url"], "ref": cv["git_ref"], "sha": cv.get("resolved_sha"), "warn": err}
-                _append_log(task_id, f"WARN: 解析 {cname} 远端 SHA 失败（{err}），沿用已有记录：{cv.get('resolved_sha') or '无'}")
+                ok, sha, err = resolve_git_ref(cv["repo_url"], cv["git_ref"], timeout_s=15)
+                if ok and sha:
+                    locked[cname] = {"id": cv["id"], "name": cv["name"], "source_type": "git", "repo": cv["repo_url"], "ref": cv["git_ref"], "sha": sha}
+                    _append_log(task_id, f"已锁定 {cname} ({cv['name']} @ {cv['git_ref']}) -> {sha[:12]}")
+                    conn = get_conn()
+                    try:
+                        conn.execute(
+                            "UPDATE component_versions SET resolved_sha = ?, resolved_at = ?, updated_at = ? WHERE id = ?",
+                            (sha, utc_now(), utc_now(), cv["id"]),
+                        )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                else:
+                    locked[cname] = {"id": cv["id"], "name": cv["name"], "source_type": "git", "repo": cv["repo_url"], "ref": cv["git_ref"], "sha": cv.get("resolved_sha"), "warn": err}
+                    _append_log(task_id, f"WARN: 解析 {cname} 远端 SHA 失败（{err}），沿用已有记录：{cv.get('resolved_sha') or '无'}")
 
         conn = get_conn()
         try:
@@ -381,13 +394,11 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         xengine_dir = ""
         if comp_rows.get("xengine"):
             xe_info = locked["xengine"]
-            ok_sync, xengine_dir, err_sync = sync_component_worktree(
+            ok_sync, xengine_dir, err_sync = sync_component_version(
                 machine,
-                "XEngine",
-                xe_info["repo"],
-                xe_info["ref"],
-                xe_info.get("sha") or "",
+                comp_rows["xengine"],
                 run_dir,
+                locked_sha=xe_info.get("sha") or "",
                 log_cb=lambda m: _append_log(task_id, m),
             )
             if not ok_sync:
@@ -603,13 +614,11 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         evalith_dir = ""
         if comp_rows.get("evalith"):
             ev_info = locked["evalith"]
-            ok_esync, evalith_dir, err_esync = sync_component_worktree(
+            ok_esync, evalith_dir, err_esync = sync_component_version(
                 machine,
-                "evalith",
-                ev_info["repo"],
-                ev_info["ref"],
-                ev_info.get("sha") or "",
+                comp_rows["evalith"],
                 run_dir,
+                locked_sha=ev_info.get("sha") or "",
                 log_cb=lambda m: _append_log(task_id, m),
             )
             if not ok_esync:

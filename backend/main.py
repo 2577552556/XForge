@@ -10,13 +10,22 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .ai_tester import BUILTIN_PROVIDER_PRESETS, discover_provider_models, test_ai_model, test_ai_provider
 from .db import REPO_ROOT, get_conn, get_db_path, init_db, load_static_real_data, mask_secret, utc_now
+from .offline import (
+    check_machine_offline_readiness,
+    deploy_offline_env_to_machine,
+    get_artifacts_root,
+    inspect_local_component_artifact,
+    inspect_offline_env,
+    inspect_remote_component_path,
+    load_docker_image_tar_on_machine,
+)
 from .prober import inspect_weight, probe_machine, scan_weights_on_machine
 from .release import map_publish_backend, start_release_job
 from .runner import cancel_pipeline_task, start_pipeline_task
@@ -32,7 +41,7 @@ from .sandbox import (
     sanitize_slug,
     start_managed_sandbox,
     stop_managed_sandbox,
-    sync_component_worktree,
+    sync_component_version,
 )
 from .versions import check_docker_images_on_machine, list_docker_images_on_machine, resolve_git_ref
 
@@ -188,6 +197,12 @@ def _row_to_release(row: sqlite3.Row) -> dict[str, Any]:
     d["manifest"] = json.loads(d.pop("manifest_json", None) or "{}")
     d["dry_run_only"] = bool(d.get("dry_run_only", 1))
     d["privacy_ok"] = None if d.get("privacy_ok") is None else bool(d["privacy_ok"])
+    return d
+
+
+def _row_to_offline_env(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
+    d["is_default"] = bool(d.get("is_default", 0))
     return d
 
 
@@ -376,8 +391,11 @@ class ReleaseCreate(BaseModel):
 class ComponentVersionCreate(BaseModel):
     component: str = Field(..., pattern="^(xengine|evolith|evalith)$")
     name: str = Field(..., min_length=1, max_length=120)
-    repo_url: str = Field(..., min_length=1)
-    git_ref: str = Field("main", min_length=1, max_length=120)
+    source_type: str = Field("local_path", pattern="^(offline_archive|local_path|git)$")
+    repo_url: str = ""
+    git_ref: str = "main"
+    artifact_path: str = ""
+    artifact_machine_id: str = ""
     is_default: bool = False
     notes: str = ""
     auto_resolve: bool = True
@@ -385,8 +403,11 @@ class ComponentVersionCreate(BaseModel):
 
 class ComponentVersionUpdate(BaseModel):
     name: str | None = None
+    source_type: str | None = Field(None, pattern="^(offline_archive|local_path|git)$")
     repo_url: str | None = None
     git_ref: str | None = None
+    artifact_path: str | None = None
+    artifact_machine_id: str | None = None
     is_default: bool | None = None
     notes: str | None = None
 
@@ -396,6 +417,9 @@ class BaseImageCreate(BaseModel):
     image_uri: str = Field(..., min_length=1)
     backend: str = Field("sm120", pattern="^(sm120|sail|ascend|dcu|all)$")
     image_role: str = Field("xengine_runtime", pattern="^(xengine_runtime|vllm_base|vendor_base)$")
+    source_type: str = Field("manual", pattern="^(local_scan|tar_load|manual)$")
+    source_tar_path: str = ""
+    size_label: str = ""
     is_default: bool = False
     notes: str = ""
 
@@ -405,11 +429,59 @@ class BaseImageUpdate(BaseModel):
     image_uri: str | None = None
     backend: str | None = Field(None, pattern="^(sm120|sail|ascend|dcu|all)$")
     image_role: str | None = Field(None, pattern="^(xengine_runtime|vllm_base|vendor_base)$")
+    source_type: str | None = Field(None, pattern="^(local_scan|tar_load|manual)$")
+    source_tar_path: str | None = None
+    size_label: str | None = None
     is_default: bool | None = None
     notes: str | None = None
 
 
 class CheckImagesRequest(BaseModel):
+    machine_id: str = Field(..., min_length=1)
+
+
+class BatchImportImagesRequest(BaseModel):
+    machine_id: str = ""
+    backend: str = Field("sm120", pattern="^(sm120|sail|ascend|dcu|all)$")
+    image_role: str = Field("xengine_runtime", pattern="^(xengine_runtime|vllm_base|vendor_base)$")
+    items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class LoadDockerTarRequest(BaseModel):
+    machine_id: str = Field(..., min_length=1)
+    tar_path: str = Field(..., min_length=1)
+    backend: str = Field("sm120", pattern="^(sm120|sail|ascend|dcu|all)$")
+    image_role: str = Field("xengine_runtime", pattern="^(xengine_runtime|vllm_base|vendor_base)$")
+    auto_register: bool = True
+    notes: str = ""
+
+
+class OfflineEnvCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=140)
+    env_kind: str = Field("wheelhouse_dir", pattern="^(wheelhouse_archive|wheelhouse_dir|prebuilt_python)$")
+    target_component: str = Field("evalith", pattern="^(evalith|xengine_tools|general)$")
+    python_version: str = "3.12"
+    arch: str = "linux_x86_64"
+    machine_id: str = ""
+    path: str = Field(..., min_length=1)
+    is_default: bool = False
+    notes: str = ""
+    auto_verify: bool = True
+
+
+class OfflineEnvUpdate(BaseModel):
+    name: str | None = None
+    env_kind: str | None = Field(None, pattern="^(wheelhouse_archive|wheelhouse_dir|prebuilt_python)$")
+    target_component: str | None = Field(None, pattern="^(evalith|xengine_tools|general)$")
+    python_version: str | None = None
+    arch: str | None = None
+    machine_id: str | None = None
+    path: str | None = None
+    is_default: bool | None = None
+    notes: str | None = None
+
+
+class DeployOfflineEnvRequest(BaseModel):
     machine_id: str = Field(..., min_length=1)
 
 
@@ -484,6 +556,17 @@ def api_bootstrap() -> dict[str, Any]:
             _row_to_base_image(r)
             for r in conn.execute("SELECT * FROM base_images ORDER BY is_default DESC, updated_at DESC").fetchall()
         ]
+        offline_envs = [
+            _row_to_offline_env(r)
+            for r in conn.execute(
+                """
+                SELECT oe.*, m.name AS machine_name
+                FROM offline_envs oe
+                LEFT JOIN machines m ON m.id = oe.machine_id
+                ORDER BY oe.is_default DESC, oe.updated_at DESC
+                """
+            ).fetchall()
+        ]
         tasks = [
             _row_to_task(r)
             for r in conn.execute(
@@ -540,6 +623,7 @@ def api_bootstrap() -> dict[str, Any]:
         "roleBindings": role_bindings,
         "componentVersions": component_versions,
         "baseImages": base_images,
+        "offlineEnvs": offline_envs,
         "tasks": tasks,
         "sandboxes": sandboxes,
         "releases": releases,
@@ -1599,10 +1683,13 @@ def create_managed_sandbox_api(body: SandboxCreate) -> dict[str, Any]:
     xengine_sha = ""
     run_dir = f"{get_work_root(machine_d)}/sandboxes/{sb_id}"
     if xe_d:
-        ok_r, sha, _ = resolve_git_ref(xe_d["repo_url"], xe_d["git_ref"], timeout_s=12)
-        xengine_sha = sha if (ok_r and sha) else (xe_d.get("resolved_sha") or "")
-        ok_s, xengine_dir, err_s = sync_component_worktree(
-            machine_d, "XEngine", xe_d["repo_url"], xe_d["git_ref"], xengine_sha, run_dir
+        if (xe_d.get("source_type") or "git") == "git":
+            ok_r, sha, _ = resolve_git_ref(xe_d["repo_url"], xe_d["git_ref"], timeout_s=12)
+            xengine_sha = sha if (ok_r and sha) else (xe_d.get("resolved_sha") or "")
+        else:
+            xengine_sha = xe_d.get("resolved_sha") or (xe_d.get("sha256") or "")[:40]
+        ok_s, xengine_dir, err_s = sync_component_version(
+            machine_d, xe_d, run_dir, locked_sha=xengine_sha
         )
         if not ok_s:
             raise HTTPException(status_code=400, detail=err_s)
@@ -1856,19 +1943,78 @@ def api_delete_release(release_id: str) -> dict[str, Any]:
         conn.close()
 
 
-# ── Component Versions (XEngine / Evolith / Evalith) & Base Images CRUD ──
+# ── Component Versions (Offline-first: Archive / Local Path / Intranet Git) & Base Images CRUD ──
+
+def _verify_component_row(conn: sqlite3.Connection, row: dict[str, Any]) -> dict[str, Any]:
+    source_type = row.get("source_type") or "git"
+    now = utc_now()
+    if source_type == "git":
+        ok, sha, err = resolve_git_ref(row.get("repo_url") or "", row.get("git_ref") or "main", timeout_s=15)
+        if ok and sha:
+            conn.execute(
+                """
+                UPDATE component_versions
+                SET resolved_sha = ?, resolved_at = ?, verify_status = 'ok',
+                    verify_detail = ?, verified_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (sha, now, f"内网/远端 Git 引用校验通过 ({sha[:12]})", now, now, row["id"]),
+            )
+            conn.commit()
+            return {"ok": True, "sha": sha, "detail": f"Git 引用解析成功：{sha[:12]}"}
+        conn.execute(
+            "UPDATE component_versions SET verify_status = 'error', verify_detail = ?, verified_at = ?, updated_at = ? WHERE id = ?",
+            (err or "Git 解析失败", now, now, row["id"]),
+        )
+        conn.commit()
+        return {"ok": False, "error": err or "Git 解析失败"}
+
+    art_path = (row.get("artifact_path") or "").strip()
+    art_mid = (row.get("artifact_machine_id") or "").strip()
+    if source_type == "local_path" and art_mid:
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (art_mid,)).fetchone()
+        if not m:
+            res = {"ok": False, "size_bytes": 0, "sha256": "", "detected_version": "", "detail": "所属算力机不存在"}
+        else:
+            res = inspect_remote_component_path(dict(m), row["component"], art_path)
+    else:
+        res = inspect_local_component_artifact(row["component"], art_path)
+
+    status = "ok" if res.get("ok") else "error"
+    rsha = res.get("resolved_sha") or (res.get("sha256") or "")[:40]
+    conn.execute(
+        """
+        UPDATE component_versions
+        SET sha256 = ?, size_bytes = ?, detected_version = ?, resolved_sha = ?,
+            resolved_at = ?, verify_status = ?, verify_detail = ?, verified_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            res.get("sha256") or "",
+            int(res.get("size_bytes") or 0),
+            res.get("detected_version") or "",
+            rsha,
+            now if res.get("ok") else row.get("resolved_at"),
+            status,
+            res.get("detail") or "",
+            now,
+            now,
+            row["id"],
+        ),
+    )
+    conn.commit()
+    return {"ok": bool(res.get("ok")), "detail": res.get("detail") or "", "sha256": res.get("sha256") or "", "error": "" if res.get("ok") else (res.get("detail") or "校验失败")}
+
 
 @app.post("/api/components")
 def create_component_version(body: ComponentVersionCreate) -> dict[str, Any]:
     now = utc_now()
     cid = _new_id("ver")
-    sha = ""
-    resolved_at = None
-    if body.auto_resolve:
-        ok, found_sha, _ = resolve_git_ref(body.repo_url, body.git_ref, timeout_s=10)
-        if ok and found_sha:
-            sha = found_sha
-            resolved_at = now
+    if body.source_type == "git" and not body.repo_url.strip():
+        raise HTTPException(status_code=400, detail="内网 Git 模式必须填写仓库地址")
+    if body.source_type in ("offline_archive", "local_path") and not body.artifact_path.strip():
+        raise HTTPException(status_code=400, detail="离线导入模式必须填写本地目录或归档路径")
+
     conn = get_conn()
     try:
         if body.is_default:
@@ -1876,15 +2022,97 @@ def create_component_version(body: ComponentVersionCreate) -> dict[str, Any]:
         conn.execute(
             """
             INSERT INTO component_versions
-            (id, component, name, repo_url, git_ref, resolved_sha, resolved_at, is_default, notes, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (id, component, name, source_type, repo_url, git_ref, artifact_path, artifact_machine_id,
+             resolved_sha, resolved_at, is_default, notes, verify_status, verify_detail, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?, 'pending', '', ?, ?)
             """,
-            (cid, body.component, body.name.strip(), body.repo_url.strip(), body.git_ref.strip(), sha, resolved_at, 1 if body.is_default else 0, body.notes.strip(), now, now),
+            (
+                cid, body.component, body.name.strip(), body.source_type,
+                body.repo_url.strip(), body.git_ref.strip() or "offline",
+                body.artifact_path.strip(), body.artifact_machine_id.strip(),
+                1 if body.is_default else 0, body.notes.strip(), now, now,
+            ),
         )
         conn.commit()
-        return _row_to_component_version(conn.execute("SELECT * FROM component_versions WHERE id = ?", (cid,)).fetchone())
+        row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (cid,)).fetchone()
+        if body.auto_resolve:
+            _verify_component_row(conn, dict(row))
+            row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (cid,)).fetchone()
+        return _row_to_component_version(row)
     except sqlite3.IntegrityError as exc:
         raise HTTPException(status_code=409, detail=f"同组件下已存在相同版本别名：{body.name}") from exc
+    finally:
+        conn.close()
+
+
+@app.post("/api/components/upload")
+async def upload_component_archive(
+    request: Request,
+    component: str,
+    name: str,
+    filename: str = "archive.tar.gz",
+    is_default: bool = False,
+    notes: str = "",
+) -> dict[str, Any]:
+    if component not in ("xengine", "evolith", "evalith"):
+        raise HTTPException(status_code=400, detail="无效组件类型")
+    clean_name = name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="请填写版本名称")
+    safe_fn = Path(filename or "archive.tar.gz").name
+    safe_fn = "".join(c if (c.isalnum() or c in "._-") else "_" for c in safe_fn)
+    if not safe_fn.lower().endswith((".tar.gz", ".tgz", ".tar", ".tar.xz", ".tar.bz2", ".zip", ".bundle")):
+        raise HTTPException(status_code=400, detail="仅支持上传 .tar.gz / .tgz / .tar / .zip / .bundle 离线归档包")
+
+    cid = _new_id("ver")
+    dest_dir = get_artifacts_root() / component
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / f"{cid}-{safe_fn}"
+
+    total = 0
+    max_bytes = 2 * 1024 * 1024 * 1024  # 2 GiB safety limit
+    try:
+        with dest_path.open("wb") as f:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=413, detail="上传文件超过 2 GiB 限制，大文件请使用「服务器本地路径导入」")
+                f.write(chunk)
+    except HTTPException:
+        dest_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"接收上传流失败：{exc}") from exc
+
+    if total == 0:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="上传文件为空")
+
+    now = utc_now()
+    conn = get_conn()
+    try:
+        if is_default:
+            conn.execute("UPDATE component_versions SET is_default = 0 WHERE component = ?", (component,))
+        conn.execute(
+            """
+            INSERT INTO component_versions
+            (id, component, name, source_type, repo_url, git_ref, artifact_path, artifact_machine_id,
+             resolved_sha, resolved_at, is_default, notes, size_bytes, verify_status, verify_detail, created_at, updated_at)
+            VALUES (?, ?, ?, 'offline_archive', '', 'offline', ?, '', '', NULL, ?, ?, ?, 'pending', '', ?, ?)
+            """,
+            (cid, component, clean_name, str(dest_path), 1 if is_default else 0, notes.strip(), total, now, now),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (cid,)).fetchone()
+        verify_res = _verify_component_row(conn, dict(row))
+        updated = conn.execute("SELECT * FROM component_versions WHERE id = ?", (cid,)).fetchone()
+        return {"ok": verify_res.get("ok", False), "detail": verify_res.get("detail", ""), "version": _row_to_component_version(updated)}
+    except sqlite3.IntegrityError as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail=f"同组件下已存在相同版本别名：{clean_name}") from exc
     finally:
         conn.close()
 
@@ -1918,33 +2146,34 @@ def update_component_version(ver_id: str, body: ComponentVersionUpdate) -> dict[
 def delete_component_version(ver_id: str) -> dict[str, Any]:
     conn = get_conn()
     try:
-        cur = conn.execute("DELETE FROM component_versions WHERE id = ?", (ver_id,))
-        conn.commit()
-        if cur.rowcount == 0:
+        row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
+        if not row:
             raise HTTPException(status_code=404, detail="未找到组件版本")
+        if row["source_type"] == "offline_archive" and row["artifact_path"]:
+            p = Path(row["artifact_path"])
+            try:
+                if str(p.resolve()).startswith(str(get_artifacts_root().resolve())):
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        conn.execute("DELETE FROM component_versions WHERE id = ?", (ver_id,))
+        conn.commit()
         return {"deleted": True, "id": ver_id}
     finally:
         conn.close()
 
 
 @app.post("/api/components/{ver_id}/resolve")
-def api_resolve_component(ver_id: str) -> dict[str, Any]:
+@app.post("/api/components/{ver_id}/verify")
+def api_verify_component(ver_id: str) -> dict[str, Any]:
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="未找到组件版本")
-        ok, sha, err = resolve_git_ref(row["repo_url"], row["git_ref"], timeout_s=15)
-        if not ok or not sha:
-            return {"ok": False, "error": err, "version": _row_to_component_version(row)}
-        now = utc_now()
-        conn.execute(
-            "UPDATE component_versions SET resolved_sha = ?, resolved_at = ?, updated_at = ? WHERE id = ?",
-            (sha, now, now, ver_id),
-        )
-        conn.commit()
+        res = _verify_component_row(conn, dict(row))
         updated = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
-        return {"ok": True, "sha": sha, "version": _row_to_component_version(updated)}
+        return {**res, "version": _row_to_component_version(updated)}
     finally:
         conn.close()
 
@@ -1960,10 +2189,14 @@ def create_base_image(body: BaseImageCreate) -> dict[str, Any]:
         conn.execute(
             """
             INSERT INTO base_images
-            (id, name, image_uri, backend, image_role, is_default, notes, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (id, name, image_uri, backend, image_role, source_type, source_tar_path, size_label, is_default, notes, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (iid, body.name.strip(), body.image_uri.strip(), body.backend, body.image_role, 1 if body.is_default else 0, body.notes.strip(), now, now),
+            (
+                iid, body.name.strip(), body.image_uri.strip(), body.backend, body.image_role,
+                body.source_type, body.source_tar_path.strip(), body.size_label.strip(),
+                1 if body.is_default else 0, body.notes.strip(), now, now,
+            ),
         )
         conn.commit()
         return _row_to_base_image(conn.execute("SELECT * FROM base_images WHERE id = ?", (iid,)).fetchone())
@@ -1971,6 +2204,99 @@ def create_base_image(body: BaseImageCreate) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=f"基础镜像名称已存在：{body.name}") from exc
     finally:
         conn.close()
+
+
+@app.post("/api/images/batch-import")
+def api_batch_import_images(body: BatchImportImagesRequest) -> dict[str, Any]:
+    now = utc_now()
+    conn = get_conn()
+    imported: list[str] = []
+    skipped: list[str] = []
+    try:
+        existing_uris = {r["image_uri"] for r in conn.execute("SELECT image_uri FROM base_images").fetchall()}
+        existing_names = {r["name"] for r in conn.execute("SELECT name FROM base_images").fetchall()}
+        for item in body.items:
+            uri = str(item.get("image_uri") or "").strip()
+            if not uri or uri in existing_uris:
+                skipped.append(uri or "empty")
+                continue
+            size_lbl = str(item.get("size") or "").strip()
+            role = str(item.get("image_role") or body.image_role or "xengine_runtime")
+            backend = str(item.get("backend") or body.backend or "sm120")
+            base_name = str(item.get("name") or uri.split("/")[-1]).strip() or uri
+            cand_name = base_name
+            idx = 2
+            while cand_name in existing_names:
+                cand_name = f"{base_name}-{idx}"
+                idx += 1
+            iid = _new_id("img")
+            conn.execute(
+                """
+                INSERT INTO base_images
+                (id, name, image_uri, backend, image_role, source_type, source_tar_path, size_label, is_default, notes, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'local_scan', '', ?, 0, ?, ?, ?)
+                """,
+                (iid, cand_name, uri, backend, role, size_lbl, f"从节点本地 Docker 扫描导入", now, now),
+            )
+            existing_uris.add(uri)
+            existing_names.add(cand_name)
+            imported.append(uri)
+        conn.commit()
+        return {"imported": len(imported), "skipped": len(skipped), "importedUris": imported}
+    finally:
+        conn.close()
+
+
+@app.post("/api/images/load-tar")
+def api_load_docker_tar(body: LoadDockerTarRequest) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
+        if not m:
+            raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        m_dict = dict(m)
+    finally:
+        conn.close()
+
+    ok, items, err = load_docker_image_tar_on_machine(m_dict, body.tar_path)
+    if not ok:
+        raise HTTPException(status_code=400, detail=err)
+
+    registered: list[dict[str, Any]] = []
+    if body.auto_register:
+        now = utc_now()
+        conn = get_conn()
+        try:
+            existing_uris = {r["image_uri"] for r in conn.execute("SELECT image_uri FROM base_images").fetchall()}
+            existing_names = {r["name"] for r in conn.execute("SELECT name FROM base_images").fetchall()}
+            for it in items:
+                uri = it["image_uri"]
+                if uri in existing_uris:
+                    continue
+                base_name = uri.split("/")[-1]
+                cand_name = base_name
+                idx = 2
+                while cand_name in existing_names:
+                    cand_name = f"{base_name}-{idx}"
+                    idx += 1
+                iid = _new_id("img")
+                note_txt = body.notes.strip() or f"通过 docker load 从 {m_dict['name']}:{body.tar_path} 离线加载"
+                conn.execute(
+                    """
+                    INSERT INTO base_images
+                    (id, name, image_uri, backend, image_role, source_type, source_tar_path, size_label, is_default, notes, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'tar_load', ?, ?, 0, ?, ?, ?)
+                    """,
+                    (iid, cand_name, uri, body.backend, body.image_role, body.tar_path.strip(), it.get("size", ""), note_txt, now, now),
+                )
+                existing_uris.add(uri)
+                existing_names.add(cand_name)
+                registered.append(_row_to_base_image(conn.execute("SELECT * FROM base_images WHERE id = ?", (iid,)).fetchone()))
+            conn.commit()
+        finally:
+            conn.close()
+
+    return {"ok": True, "machineName": m_dict["name"], "loaded": items, "registeredCount": len(registered)}
 
 
 @app.put("/api/images/{img_id}")
@@ -2032,12 +2358,265 @@ def api_scan_images_on_machine(machine_id: str) -> dict[str, Any]:
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (machine_id,)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        existing_uris = {r["image_uri"] for r in conn.execute("SELECT image_uri FROM base_images").fetchall()}
         ok, items, err = list_docker_images_on_machine(dict(m))
         if not ok:
             raise HTTPException(status_code=400, detail=err)
-        return {"machineId": machine_id, "items": items}
+        enriched = [{**it, "alreadyRegistered": it["image_uri"] in existing_uris} for it in items]
+        return {"machineId": machine_id, "machineName": m["name"], "backend": m["backend"], "items": enriched}
     finally:
         conn.close()
+
+
+# ── Offline Runtime Dependencies (Python Wheelhouse / Prebuilt Python) & Node Readiness Audit ──
+
+def _get_offline_env_joined(conn: sqlite3.Connection, env_id: str) -> dict[str, Any]:
+    row = conn.execute(
+        """
+        SELECT oe.*, m.name AS machine_name
+        FROM offline_envs oe
+        LEFT JOIN machines m ON m.id = oe.machine_id
+        WHERE oe.id = ?
+        """,
+        (env_id,),
+    ).fetchone()
+    return _row_to_offline_env(row)
+
+
+def _verify_offline_env_row(conn: sqlite3.Connection, row: dict[str, Any]) -> dict[str, Any]:
+    m_dict = None
+    if row.get("machine_id"):
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (row["machine_id"],)).fetchone()
+        m_dict = dict(m) if m else None
+    res = inspect_offline_env(row, m_dict)
+    now = utc_now()
+    conn.execute(
+        """
+        UPDATE offline_envs
+        SET size_bytes = ?, sha256 = ?, package_count = ?, packages_summary = ?,
+            verify_status = ?, verify_detail = ?, verified_at = ?, updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            int(res.get("size_bytes") or 0),
+            res.get("sha256") or "",
+            int(res.get("package_count") or 0),
+            res.get("packages_summary") or "",
+            "ok" if res.get("ok") else "error",
+            res.get("detail") or "",
+            now,
+            now,
+            row["id"],
+        ),
+    )
+    conn.commit()
+    return res
+
+
+@app.post("/api/offline-envs")
+def create_offline_env(body: OfflineEnvCreate) -> dict[str, Any]:
+    now = utc_now()
+    eid = _new_id("oenv")
+    conn = get_conn()
+    try:
+        if body.is_default:
+            conn.execute("UPDATE offline_envs SET is_default = 0 WHERE target_component = ?", (body.target_component,))
+        conn.execute(
+            """
+            INSERT INTO offline_envs
+            (id, name, env_kind, target_component, python_version, arch, machine_id, path,
+             is_default, notes, verify_status, verify_detail, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', ?, ?)
+            """,
+            (
+                eid, body.name.strip(), body.env_kind, body.target_component,
+                body.python_version.strip(), body.arch.strip(), body.machine_id.strip(),
+                body.path.strip(), 1 if body.is_default else 0, body.notes.strip(), now, now,
+            ),
+        )
+        conn.commit()
+        if body.auto_verify:
+            row = conn.execute("SELECT * FROM offline_envs WHERE id = ?", (eid,)).fetchone()
+            _verify_offline_env_row(conn, dict(row))
+        return _get_offline_env_joined(conn, eid)
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail=f"离线依赖环境名称已存在：{body.name}") from exc
+    finally:
+        conn.close()
+
+
+@app.post("/api/offline-envs/upload")
+async def upload_offline_env_archive(
+    request: Request,
+    name: str,
+    target_component: str = "evalith",
+    python_version: str = "3.12",
+    arch: str = "linux_x86_64",
+    filename: str = "wheelhouse.tar.gz",
+    is_default: bool = False,
+    notes: str = "",
+) -> dict[str, Any]:
+    clean_name = name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="请填写离线依赖包名称")
+    safe_fn = Path(filename or "wheelhouse.tar.gz").name
+    safe_fn = "".join(c if (c.isalnum() or c in "._-") else "_" for c in safe_fn)
+    if not safe_fn.lower().endswith((".tar.gz", ".tgz", ".tar", ".zip")):
+        raise HTTPException(status_code=400, detail="Wheelhouse 离线包仅支持 .tar.gz / .tgz / .tar / .zip")
+
+    eid = _new_id("oenv")
+    dest_dir = get_artifacts_root() / "wheelhouses"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / f"{eid}-{safe_fn}"
+    total = 0
+    max_bytes = 2 * 1024 * 1024 * 1024
+    try:
+        with dest_path.open("wb") as f:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=413, detail="上传文件超过 2 GiB 限制")
+                f.write(chunk)
+    except HTTPException:
+        dest_path.unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"接收上传流失败：{exc}") from exc
+
+    if total == 0:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="上传文件为空")
+
+    now = utc_now()
+    conn = get_conn()
+    try:
+        if is_default:
+            conn.execute("UPDATE offline_envs SET is_default = 0 WHERE target_component = ?", (target_component,))
+        conn.execute(
+            """
+            INSERT INTO offline_envs
+            (id, name, env_kind, target_component, python_version, arch, machine_id, path,
+             size_bytes, is_default, notes, verify_status, verify_detail, created_at, updated_at)
+            VALUES (?, ?, 'wheelhouse_archive', ?, ?, ?, '', ?, ?, ?, ?, 'pending', '', ?, ?)
+            """,
+            (eid, clean_name, target_component, python_version.strip(), arch.strip(), str(dest_path), total, 1 if is_default else 0, notes.strip(), now, now),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM offline_envs WHERE id = ?", (eid,)).fetchone()
+        res = _verify_offline_env_row(conn, dict(row))
+        return {"ok": bool(res.get("ok")), "detail": res.get("detail", ""), "env": _get_offline_env_joined(conn, eid)}
+    except sqlite3.IntegrityError as exc:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=409, detail=f"离线依赖环境名称已存在：{clean_name}") from exc
+    finally:
+        conn.close()
+
+
+@app.put("/api/offline-envs/{env_id}")
+def update_offline_env(env_id: str, body: OfflineEnvUpdate) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        existing = conn.execute("SELECT * FROM offline_envs WHERE id = ?", (env_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="未找到离线依赖环境")
+        updates = body.model_dump(exclude_none=True)
+        if updates.get("is_default"):
+            conn.execute("UPDATE offline_envs SET is_default = 0 WHERE target_component = ?", (updates.get("target_component") or existing["target_component"],))
+        if "is_default" in updates:
+            updates["is_default"] = 1 if updates["is_default"] else 0
+        if not updates:
+            return _get_offline_env_joined(conn, env_id)
+        updates["updated_at"] = utc_now()
+        cols = ", ".join(f"{k} = ?" for k in updates.keys())
+        conn.execute(f"UPDATE offline_envs SET {cols} WHERE id = ?", (*updates.values(), env_id))
+        conn.commit()
+        return _get_offline_env_joined(conn, env_id)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/offline-envs/{env_id}")
+def delete_offline_env(env_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM offline_envs WHERE id = ?", (env_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到离线依赖环境")
+        if row["env_kind"] == "wheelhouse_archive" and row["path"]:
+            p = Path(row["path"])
+            try:
+                if str(p.resolve()).startswith(str(get_artifacts_root().resolve())):
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        conn.execute("DELETE FROM offline_envs WHERE id = ?", (env_id,))
+        conn.commit()
+        return {"deleted": True, "id": env_id}
+    finally:
+        conn.close()
+
+
+@app.post("/api/offline-envs/{env_id}/verify")
+def api_verify_offline_env(env_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM offline_envs WHERE id = ?", (env_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到离线依赖环境")
+        res = _verify_offline_env_row(conn, dict(row))
+        return {"ok": bool(res.get("ok")), "detail": res.get("detail", ""), "env": _get_offline_env_joined(conn, env_id)}
+    finally:
+        conn.close()
+
+
+@app.post("/api/offline-envs/{env_id}/deploy")
+def api_deploy_offline_env(env_id: str, body: DeployOfflineEnvRequest) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM offline_envs WHERE id = ?", (env_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到离线依赖环境")
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
+        if not m:
+            raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        env_d, m_d = dict(row), dict(m)
+    finally:
+        conn.close()
+
+    ok, py_path, msg = deploy_offline_env_to_machine(env_d, m_d)
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {"ok": True, "pythonPath": py_path, "message": msg}
+
+
+@app.post("/api/machines/{machine_id}/offline-readiness")
+def api_machine_offline_readiness(machine_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (machine_id,)).fetchone()
+        if not m:
+            raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        comps = [_row_to_component_version(r) for r in conn.execute("SELECT * FROM component_versions").fetchall()]
+        imgs = [_row_to_base_image(r) for r in conn.execute("SELECT * FROM base_images").fetchall()]
+        oenvs = [_row_to_offline_env(r) for r in conn.execute("SELECT * FROM offline_envs").fetchall()]
+        weights = [_row_to_weight(r) for r in conn.execute("SELECT * FROM model_weights").fetchall()]
+        ai_models = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT am.*, ap.base_url AS provider_base_url
+                FROM ai_models am
+                LEFT JOIN ai_providers ap ON ap.id = am.provider_id
+                """
+            ).fetchall()
+        ]
+        m_d = dict(m)
+    finally:
+        conn.close()
+    return check_machine_offline_readiness(m_d, comps, imgs, oenvs, weights, ai_models)
 
 
 # ── Pipeline Tasks Execution & Live Logs ──

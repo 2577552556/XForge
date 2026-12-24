@@ -226,46 +226,254 @@ echo "__SYNCED_SHA__=$HEAD_SHA"
     return True, target_dir, ""
 
 
+def sync_component_version(
+    machine: dict[str, Any],
+    comp_row: dict[str, Any],
+    run_dir: str,
+    locked_sha: str = "",
+    log_cb=None,
+) -> tuple[bool, str, str]:
+    """Air-gapped-first component sync: supports offline_archive, local_path (controller or target), and intranet git."""
+    comp_name = comp_row.get("component") or "component"
+    display_dir_name = "XEngine" if comp_name == "xengine" else comp_name
+    source_type = comp_row.get("source_type") or "git"
+
+    if source_type == "git":
+        return sync_component_worktree(
+            machine,
+            display_dir_name,
+            comp_row.get("repo_url") or "",
+            comp_row.get("git_ref") or "main",
+            locked_sha or comp_row.get("resolved_sha") or "",
+            run_dir,
+            log_cb=log_cb,
+        )
+
+    ok_root, _, err_root = ensure_work_root(machine)
+    if not ok_root:
+        return False, "", err_root
+
+    target_dir = f"{run_dir}/{display_dir_name}"
+    art_path = (comp_row.get("artifact_path") or "").strip()
+    art_mid = (comp_row.get("artifact_machine_id") or "").strip()
+    if not art_path:
+        return False, "", f"组件 {comp_row.get('name')} 未配置离线包或本地路径"
+
+    # Case 1: Path already resides on the target compute machine -> zero network transfer
+    if source_type == "local_path" and art_mid and art_mid == machine.get("id"):
+        if log_cb:
+            log_cb(f"复用目标机本地 {display_dir_name} 路径 {art_path} -> {target_dir}（零外网）…")
+        script = f"""set -e
+SRC={shlex.quote(art_path)}
+DST={shlex.quote(target_dir)}
+rm -rf "$DST"
+mkdir -p "$(dirname "$DST")"
+if [ -d "$SRC" ]; then
+  ln -s "$SRC" "$DST"
+elif [ -f "$SRC" ]; then
+  TMP="$DST.__unpack"
+  rm -rf "$TMP" && mkdir -p "$TMP" "$DST"
+  case "$SRC" in
+    *.zip) python3 -c "import zipfile; zipfile.ZipFile('$SRC').extractall('$TMP')" ;;
+    *.bundle) git clone "$SRC" "$DST" ;;
+    *) tar -xf "$SRC" -C "$TMP" ;;
+  esac
+  if [ -d "$TMP" ] && [ "$(ls -A "$TMP" | wc -l)" -eq 1 ]; then
+    ONLY=$(ls -A "$TMP")
+    if [ -d "$TMP/$ONLY" ]; then
+      mv "$TMP/$ONLY"/* "$TMP/$ONLY"/.[!.]* "$DST"/ 2>/dev/null || mv "$TMP/$ONLY"/* "$DST"/
+    else
+      mv "$TMP"/* "$DST"/
+    fi
+  elif [ -d "$TMP" ] && [ "$(ls -A "$TMP" | wc -l)" -gt 1 ]; then
+    mv "$TMP"/* "$DST"/
+  fi
+  rm -rf "$TMP"
+else
+  echo "__SRC_MISSING__"
+  exit 2
+fi
+echo "__OFFLINE_SYNC_OK__"
+"""
+        ok, out, err = _run_remote_or_local(machine, script, timeout_s=120)
+        if "__SRC_MISSING__" in out:
+            return False, "", f"目标机本地路径不存在：{art_path}"
+        if not ok or "__OFFLINE_SYNC_OK__" not in out:
+            return False, "", f"准备目标机本地 {display_dir_name} 失败：{(err or out)[-300:]}"
+        if log_cb:
+            log_cb(f"{display_dir_name} 本地就绪：{target_dir}")
+        return True, target_dir, ""
+
+    # Case 2: Controller-hosted archive or local directory -> stream over SSH with zero internet access
+    src = Path(art_path).expanduser()
+    if not src.exists():
+        return False, "", f"控制面离线制品不存在：{src}"
+
+    if log_cb:
+        log_cb(f"从控制面离线制品库流式下发 {display_dir_name} ({src.name}) 至 {target_dir}（零外网）…")
+
+    low = src.name.lower()
+    if src.is_dir():
+        tar_proc = subprocess.run(
+            ["tar", "--exclude=.git", "--exclude=__pycache__", "--exclude=node_modules", "--exclude=.venv", "-czf", "-", "-C", str(src), "."],
+            capture_output=True,
+            timeout=120,
+        )
+        if tar_proc.returncode != 0:
+            return False, "", f"打包控制面本地目录失败：{tar_proc.stderr.decode('utf-8', errors='replace')[:240]}"
+        payload_bytes = tar_proc.stdout
+        remote_cmd = f"rm -rf {shlex.quote(target_dir)} && mkdir -p {shlex.quote(target_dir)} && tar -xzf - -C {shlex.quote(target_dir)} && echo __OFFLINE_SYNC_OK__"
+    elif low.endswith(".bundle"):
+        payload_bytes = src.read_bytes()
+        remote_bundle = f"{run_dir}/{display_dir_name}.bundle"
+        remote_cmd = (
+            f"rm -rf {shlex.quote(target_dir)} {shlex.quote(remote_bundle)} && mkdir -p {shlex.quote(run_dir)} "
+            f"&& cat > {shlex.quote(remote_bundle)} && git clone {shlex.quote(remote_bundle)} {shlex.quote(target_dir)} "
+            f"&& rm -f {shlex.quote(remote_bundle)} && echo __OFFLINE_SYNC_OK__"
+        )
+    elif low.endswith(".zip"):
+        payload_bytes = src.read_bytes()
+        remote_zip = f"{run_dir}/{display_dir_name}.zip"
+        remote_cmd = f"""set -e
+rm -rf {shlex.quote(target_dir)} {shlex.quote(target_dir + '.__tmp')} && mkdir -p {shlex.quote(run_dir)} {shlex.quote(target_dir + '.__tmp')} {shlex.quote(target_dir)}
+cat > {shlex.quote(remote_zip)}
+python3 -c "import zipfile; zipfile.ZipFile({remote_zip!r}).extractall({(target_dir + '.__tmp')!r})"
+rm -f {shlex.quote(remote_zip)}
+TMP={shlex.quote(target_dir + '.__tmp')}
+DST={shlex.quote(target_dir)}
+if [ "$(ls -A "$TMP" | wc -l)" -eq 1 ]; then
+  ONLY=$(ls -A "$TMP")
+  if [ -d "$TMP/$ONLY" ]; then
+    mv "$TMP/$ONLY"/* "$TMP/$ONLY"/.[!.]* "$DST"/ 2>/dev/null || mv "$TMP/$ONLY"/* "$DST"/
+  else
+    mv "$TMP"/* "$DST"/
+  fi
+else
+  mv "$TMP"/* "$DST"/
+fi
+rm -rf "$TMP"
+echo __OFFLINE_SYNC_OK__
+"""
+    else:
+        payload_bytes = src.read_bytes()
+        remote_cmd = f"""set -e
+TMP={shlex.quote(target_dir + '.__tmp')}
+DST={shlex.quote(target_dir)}
+rm -rf "$DST" "$TMP" && mkdir -p "$DST" "$TMP"
+tar -xf - -C "$TMP"
+if [ "$(ls -A "$TMP" | wc -l)" -eq 1 ]; then
+  ONLY=$(ls -A "$TMP")
+  if [ -d "$TMP/$ONLY" ]; then
+    mv "$TMP/$ONLY"/* "$TMP/$ONLY"/.[!.]* "$DST"/ 2>/dev/null || mv "$TMP/$ONLY"/* "$DST"/
+  else
+    mv "$TMP"/* "$DST"/
+  fi
+else
+  mv "$TMP"/* "$DST"/
+fi
+rm -rf "$TMP"
+echo __OFFLINE_SYNC_OK__
+"""
+
+    cmd, env, build_err = build_ssh_command(machine, remote_cmd)
+    if build_err:
+        return False, "", build_err
+    try:
+        proc = subprocess.run(cmd, input=payload_bytes, capture_output=True, timeout=180, env=env)
+        stdout = proc.stdout.decode("utf-8", errors="replace").strip()
+        stderr = proc.stderr.decode("utf-8", errors="replace").strip()
+    except subprocess.TimeoutExpired:
+        return False, "", f"向目标机下发离线 {display_dir_name} 超时"
+    except Exception as exc:
+        return False, "", f"向目标机下发离线 {display_dir_name} 失败：{exc}"
+
+    if proc.returncode != 0 or "__OFFLINE_SYNC_OK__" not in stdout:
+        return False, "", f"目标机解包离线 {display_dir_name} 失败：{(stderr or stdout)[-400:]}"
+    if log_cb:
+        mb = len(payload_bytes) / (1024 * 1024)
+        log_cb(f"{display_dir_name} 离线包已就绪：{target_dir} ({mb:.1f} MB)")
+    return True, target_dir, ""
+
+
 def ensure_evalith_python(machine: dict[str, Any], log_cb=None) -> tuple[bool, str, str]:
-    """Ensure a Python >= 3.11 interpreter with Evalith's 4 lightweight deps exists under `<work_root>/evalith-venv`."""
+    """Ensure a Python >= 3.11 interpreter with Evalith's 4 lightweight deps exists (air-gapped first)."""
     ok_root, root, err_root = ensure_work_root(machine)
     if not ok_root:
         return False, "", err_root
 
     venv_dir = f"{root}/evalith-venv"
     venv_py = f"{venv_dir}/bin/python"
-    script = f"""set -e
-export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
-if [ -z "${{https_proxy:-}}" ] && [ -z "${{HTTPS_PROXY:-}}" ] && [ -f "$HOME/.bashrc" ]; then
-  PROXY_LINE=$(grep -E '^export (http|https)_proxy=' "$HOME/.bashrc" 2>/dev/null | tail -n 1 || true)
-  if [ -n "$PROXY_LINE" ]; then
-    eval "$PROXY_LINE"
-    export http_proxy="${{http_proxy:-${{https_proxy:-}}}}"
-    export https_proxy="${{https_proxy:-${{http_proxy:-}}}}"
-    export no_proxy="localhost,127.0.0.1,localaddress,.localdomain.com"
-  fi
-fi
-VENV_DIR={shlex.quote(venv_dir)}
-VENV_PY={shlex.quote(venv_py)}
+    marker_file = f"{root}/evalith-python.path"
 
+    # Fast check: prebuilt python binding or already-initialized evalith-venv (100% offline)
+    fast_chk = f"""set +e
 check_py() {{
   "$1" -c "import sys, pydantic, yaml, typer, rich; assert sys.version_info >= (3, 11)" >/dev/null 2>&1
 }}
-
-if [ -x "$VENV_PY" ] && check_py "$VENV_PY"; then
-  echo "__EVALITH_PY__=$VENV_PY"
+if [ -f {shlex.quote(marker_file)} ]; then
+  MPY=$(head -n 1 {shlex.quote(marker_file)} | tr -d '\\r')
+  if [ -n "$MPY" ] && [ -x "$MPY" ] && check_py "$MPY"; then
+    echo "__EVALITH_PY__=$MPY"
+    exit 0
+  fi
+fi
+if [ -x {shlex.quote(venv_py)} ] && check_py {shlex.quote(venv_py)}; then
+  echo "__EVALITH_PY__={venv_py}"
   exit 0
 fi
+echo "__NEED_INIT__"
+"""
+    if log_cb:
+        log_cb("检查目标机 Evalith 离线 Python 运行环境…")
+    ok_f, out_f, _ = _run_remote_or_local(machine, fast_chk, timeout_s=20)
+    if ok_f and "__EVALITH_PY__=" in out_f:
+        py_path = [ln for ln in out_f.splitlines() if ln.startswith("__EVALITH_PY__=")][-1].split("=", 1)[1].strip()
+        if log_cb:
+            log_cb(f"Evalith 离线 Python 环境已就绪：{py_path}")
+        return True, py_path, ""
 
+    # Next: try configured offline_envs (prebuilt_python for this machine or default evalith wheelhouse)
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT * FROM offline_envs
+            WHERE target_component = 'evalith'
+            ORDER BY CASE WHEN machine_id = ? THEN 0 ELSE 1 END, is_default DESC, updated_at DESC
+            """,
+            (machine.get("id") or "",),
+        ).fetchall()
+        offline_cands = [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+    if offline_cands:
+        from .offline import deploy_offline_env_to_machine
+        for cand in offline_cands:
+            if cand.get("machine_id") and cand["machine_id"] != machine.get("id"):
+                continue
+            if log_cb:
+                log_cb(f"使用已入库离线依赖包「{cand['name']}」零外网初始化 Evalith 环境…")
+            ok_d, py_path, msg_d = deploy_offline_env_to_machine(cand, machine)
+            if ok_d and py_path:
+                if log_cb:
+                    log_cb(msg_d)
+                return True, py_path, ""
+            if log_cb:
+                log_cb(f"WARN: 离线依赖包「{cand['name']}」部署失败：{msg_d}")
+
+    # Fallback: online uv/pip only if machine has network access
+    script = f"""set -e
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+VENV_DIR={shlex.quote(venv_dir)}
+VENV_PY={shlex.quote(venv_py)}
+check_py() {{
+  "$1" -c "import sys, pydantic, yaml, typer, rich; assert sys.version_info >= (3, 11)" >/dev/null 2>&1
+}}
 UV_BIN=$(command -v uv || true)
 PY311=$(command -v python3.13 || command -v python3.12 || command -v python3.11 || true)
-
 if [ -n "$UV_BIN" ]; then
-  if [ -n "$PY311" ]; then
-    "$UV_BIN" venv --python "$PY311" "$VENV_DIR" 2>&1
-  else
-    "$UV_BIN" venv --python 3.12 "$VENV_DIR" 2>&1
-  fi
+  if [ -n "$PY311" ]; then "$UV_BIN" venv --python "$PY311" "$VENV_DIR" 2>&1; else "$UV_BIN" venv --python 3.12 "$VENV_DIR" 2>&1; fi
   "$UV_BIN" pip install --python "$VENV_PY" "pydantic>=2.7,<3" "pyyaml>=6.0" "rich>=13.7" "typer>=0.12" 2>&1
 elif [ -n "$PY311" ]; then
   "$PY311" -m venv "$VENV_DIR" 2>&1
@@ -274,21 +482,13 @@ else
   echo "__NO_PY311__"
   exit 14
 fi
-
-if check_py "$VENV_PY"; then
-  echo "__EVALITH_PY__=$VENV_PY"
-else
-  echo "__DEPS_FAILED__"
-  exit 15
-fi
+if check_py "$VENV_PY"; then echo "__EVALITH_PY__=$VENV_PY"; else exit 15; fi
 """
-    if log_cb:
-        log_cb(f"检查目标机 Evalith 运行环境（Python>=3.11 + 4 项轻量依赖）…")
     ok, out, err = _run_remote_or_local(machine, script, timeout_s=180)
     if "__NO_PY311__" in out:
-        return False, "", "目标机缺少 Python >= 3.11 或 uv（Evalith 要求 Python >= 3.11），请先在目标机安装 uv 或 Python 3.11+。"
+        return False, "", "目标机缺少 Python >= 3.11，请在「组件与环境 → 离线运行依赖」中绑定预装 Python 路径或导入 Wheelhouse 离线包。"
     if not ok or "__EVALITH_PY__=" not in out:
-        return False, "", f"初始化目标机 Evalith Python 环境失败：{(err or out)[-400:]}"
+        return False, "", f"目标机无外网或依赖安装失败，请先在「组件与环境 → 离线运行依赖」上传 Evalith Wheelhouse 离线包并部署：{(err or out)[-300:]}"
     py_path = [ln for ln in out.splitlines() if ln.startswith("__EVALITH_PY__=")][-1].split("=", 1)[1].strip()
     if log_cb:
         log_cb(f"Evalith Python 环境就绪：{py_path}")

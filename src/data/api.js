@@ -21,6 +21,23 @@ async function request(method, path, body = undefined) {
   return data;
 }
 
+async function uploadBinary(path, file) {
+  const resp = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: file,
+  });
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch (_) {}
+  if (!resp.ok) {
+    const detail = data?.detail || data?.message || `HTTP ${resp.status}`;
+    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+  }
+  return data;
+}
+
 export const api = {
   bootstrap: () => request('GET', '/api/bootstrap'),
 
@@ -66,17 +83,36 @@ export const api = {
   // Sandbox Proxy
   sandboxChat: (payload) => request('POST', '/api/sandbox/chat', payload),
 
-  // Component Versions (XEngine / Evolith / Evalith) & Base Images
+  // Component Versions (Offline-first: Archive / Local Path / Intranet Git) & Base Images
   createComponent: (payload) => request('POST', '/api/components', payload),
+  uploadComponentArchive: (params, file) => {
+    const qs = new URLSearchParams(params).toString();
+    return uploadBinary(`/api/components/upload?${qs}`, file);
+  },
   updateComponent: (id, payload) => request('PUT', `/api/components/${encodeURIComponent(id)}`, payload),
   deleteComponent: (id) => request('DELETE', `/api/components/${encodeURIComponent(id)}`),
-  resolveComponent: (id) => request('POST', `/api/components/${encodeURIComponent(id)}/resolve`),
+  resolveComponent: (id) => request('POST', `/api/components/${encodeURIComponent(id)}/verify`),
+  verifyComponent: (id) => request('POST', `/api/components/${encodeURIComponent(id)}/verify`),
 
   createImage: (payload) => request('POST', '/api/images', payload),
   updateImage: (id, payload) => request('PUT', `/api/images/${encodeURIComponent(id)}`, payload),
   deleteImage: (id) => request('DELETE', `/api/images/${encodeURIComponent(id)}`),
   checkImagesOnMachine: (machineId) => request('POST', '/api/images/check-on-machine', { machine_id: machineId }),
   scanImagesOnMachine: (machineId) => request('POST', `/api/machines/${encodeURIComponent(machineId)}/scan-images`),
+  batchImportImages: (payload) => request('POST', '/api/images/batch-import', payload),
+  loadDockerTar: (payload) => request('POST', '/api/images/load-tar', payload),
+
+  // Offline Runtime Dependencies (Python Wheelhouse / Prebuilt Python) & Node Readiness Audit
+  createOfflineEnv: (payload) => request('POST', '/api/offline-envs', payload),
+  uploadOfflineEnvArchive: (params, file) => {
+    const qs = new URLSearchParams(params).toString();
+    return uploadBinary(`/api/offline-envs/upload?${qs}`, file);
+  },
+  updateOfflineEnv: (id, payload) => request('PUT', `/api/offline-envs/${encodeURIComponent(id)}`, payload),
+  deleteOfflineEnv: (id) => request('DELETE', `/api/offline-envs/${encodeURIComponent(id)}`),
+  verifyOfflineEnv: (id) => request('POST', `/api/offline-envs/${encodeURIComponent(id)}/verify`),
+  deployOfflineEnv: (id, machineId) => request('POST', `/api/offline-envs/${encodeURIComponent(id)}/deploy`, { machine_id: machineId }),
+  checkMachineOfflineReadiness: (machineId) => request('POST', `/api/machines/${encodeURIComponent(machineId)}/offline-readiness`),
 
   // Pipeline Tasks
   getTask: (id) => request('GET', `/api/tasks/${encodeURIComponent(id)}`),

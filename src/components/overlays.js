@@ -59,6 +59,9 @@ export function renderOverlays(ctx) {
     else if (d.type === 'issue-form') c = buildIssueForm(ctx, d);
     else if (d.type === 'comp-form') c = buildComponentForm(ctx, d);
     else if (d.type === 'image-form') c = buildImageForm(ctx, d);
+    else if (d.type === 'image-scan') c = buildImageScanDrawer(ctx, d);
+    else if (d.type === 'image-load-tar') c = buildImageLoadTarDrawer(ctx, d);
+    else if (d.type === 'oenv-form') c = buildOfflineEnvForm(ctx, d);
     else if (d.type === 'task-detail') c = buildTaskDetail(ctx, d);
     else if (d.type === 'sandbox-form') c = buildSandboxForm(ctx, d);
     else if (d.type === 'sandbox-logs') c = buildSandboxLogs(ctx, d);
@@ -977,61 +980,350 @@ function buildIssueForm(ctx, d) {
 
 function buildComponentForm(ctx, d) {
   const existing = d.id && d.id !== 'new' ? (ctx.data.componentVersions || []).find((x) => x.id === d.id) : null;
-  const f = d.form || (existing ? { ...existing, auto_resolve: false } : {
+  const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
+  const f = d.form || (existing ? { ...existing, source_type: existing.source_type || 'git', auto_resolve: false } : {
     component: d.kind || 'xengine',
     name: '',
-    repo_url: d.kind === 'evolith' ? 'https://github.com/EeroEternal/evolith.git' : d.kind === 'evalith' ? 'https://github.com/EeroEternal/evalith.git' : 'https://github.com/EeroEternal/XEngine.git',
+    source_type: d.sourceType || 'offline_archive',
+    artifact_path: '',
+    artifact_machine_id: '',
+    repo_url: '',
     git_ref: 'main',
     is_default: false,
     notes: '',
     auto_resolve: true,
   });
   d.form = f;
+  const busy = ctx.ui.busyKey === 'upload-comp';
 
   return {
     size: 'md',
-    titleHtml: `<span>${existing ? '编辑组件版本' : `新增 ${f.component.toUpperCase()} 版本`}</span>`,
+    titleHtml: `<span>${existing ? '编辑组件版本' : `导入 ${f.component.toUpperCase()} 组件版本`}</span>`,
     tabs: [],
     bodyHtml: `
       <div class="kv-grid cols-2">
         <div class="field-group">
-          <label class="field-label">所属组件</label>
+          <label class="field-label">所属组件 *</label>
           <select class="select-ctrl" style="height:40px;" ${existing ? 'disabled' : ''} data-form-field="component">
-            <option value="xengine" ${f.component === 'xengine' ? 'selected' : ''}>XEngine</option>
-            <option value="evolith" ${f.component === 'evolith' ? 'selected' : ''}>Evolith</option>
-            <option value="evalith" ${f.component === 'evalith' ? 'selected' : ''}>Evalith</option>
+            <option value="xengine" ${f.component === 'xengine' ? 'selected' : ''}>XEngine 推理引擎</option>
+            <option value="evalith" ${f.component === 'evalith' ? 'selected' : ''}>Evalith 评测裁判</option>
+            <option value="evolith" ${f.component === 'evolith' ? 'selected' : ''}>Evolith 优化器</option>
           </select>
         </div>
         <div class="field-group">
           <label class="field-label">版本别名 *</label>
-          <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" placeholder="例如：XEngine v1.7.4 / main / feat-mimo" />
+          <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" placeholder="例如：XEngine v1.8.0 离线交付包" />
         </div>
       </div>
-      <div class="field-group">
-        <label class="field-label">Git 仓库地址 *</label>
-        <input class="input-field font-mono" value="${escapeHtml(f.repo_url)}" data-form-field="repo_url" />
-      </div>
-      <div class="field-group">
-        <label class="field-label">Branch / Tag / Commit SHA *</label>
-        <input class="input-field font-mono" value="${escapeHtml(f.git_ref)}" data-form-field="git_ref" placeholder="main 或 v1.7.4 或 40 位 Commit SHA" />
-      </div>
+
+      ${!existing ? `
+        <div class="field-group">
+          <label class="field-label">导入方式 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="source_type" data-rerender-drawer="1">
+            <option value="offline_archive" ${f.source_type === 'offline_archive' ? 'selected' : ''}>浏览器上传离线压缩包（.tar.gz / .zip / .bundle，推荐）</option>
+            <option value="local_path" ${f.source_type === 'local_path' ? 'selected' : ''}>登记服务器本地目录或离线包路径（控制面 / 算力机）</option>
+            <option value="git" ${f.source_type === 'git' ? 'selected' : ''}>内网 Git 仓库（GitLab / Gitea，可选）</option>
+          </select>
+        </div>
+      ` : `<div class="card-l3 text-xs text-muted">当前来源模式：<strong>${f.source_type === 'offline_archive' ? '离线归档包' : f.source_type === 'local_path' ? '服务器本地路径' : '内网/Git 仓库'}</strong></div>`}
+
+      ${f.source_type === 'offline_archive' && !existing ? `
+        <div class="field-group">
+          <label class="field-label">选择离线归档文件 *</label>
+          <input type="file" id="comp-upload-file" class="input-field" style="padding:8px;" accept=".tar.gz,.tgz,.tar,.zip,.bundle,.tar.xz" />
+          <span class="field-help">上传至控制面制品库并自动计算 SHA256 与校验目录结构（最大 2 GiB）；运行任务时由控制面零外网直推算力机。</span>
+        </div>
+      ` : f.source_type === 'local_path' || (f.source_type === 'offline_archive' && existing) ? `
+        <div class="field-group">
+          <label class="field-label">所在节点</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="artifact_machine_id" ${f.source_type === 'offline_archive' ? 'disabled' : ''}>
+            <option value="" ${!f.artifact_machine_id ? 'selected' : ''}>XForge 控制面本机（跨算力机统一分发）</option>
+            ${machines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.artifact_machine_id === m.id ? 'selected' : ''}>算力机：${escapeHtml(m.name)} (${escapeHtml(m.backend)})</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">本地目录或压缩包绝对路径 *</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.artifact_path || '')}" data-form-field="artifact_path" placeholder="/data/offline/XEngine-v1.8.0 或 /data/offline/evalith.tar.gz" ${f.source_type === 'offline_archive' ? 'readonly' : ''} />
+        </div>
+      ` : `
+        <div class="field-group">
+          <label class="field-label">内网 Git 仓库地址 *</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.repo_url || '')}" data-form-field="repo_url" placeholder="http://10.x.x.x/team/XEngine.git" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">Branch / Tag / Commit SHA *</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.git_ref || 'main')}" data-form-field="git_ref" placeholder="main 或 v1.8.0" />
+        </div>
+      `}
+
       <div class="field-group">
         <label class="field-label">备注</label>
-        <textarea class="textarea-field" data-form-field="notes">${escapeHtml(f.notes)}</textarea>
+        <textarea class="textarea-field" data-form-field="notes" placeholder="例如：适配客户 950PR 离线交付版、含某补丁等">${escapeHtml(f.notes || '')}</textarea>
       </div>
       <label class="flex-row" style="cursor:pointer;">
         <input type="checkbox" class="checkbox-ctrl" ${f.is_default ? 'checked' : ''} data-form-check="is_default" />
         <span class="text-sm">设为该组件的默认版本（新建任务时自动带出）</span>
       </label>
-      ${!existing ? `
+      ${!existing && f.source_type !== 'offline_archive' ? `
         <label class="flex-row" style="cursor:pointer;">
           <input type="checkbox" class="checkbox-ctrl" ${f.auto_resolve ? 'checked' : ''} data-form-check="auto_resolve" />
-          <span class="text-sm">保存时立即执行 git ls-remote 解析当前最新 Commit SHA</span>
+          <span class="text-sm">保存时立即执行完整性与结构校验</span>
         </label>
       ` : ''}
     `,
     footerHtml: `
-      <button type="button" class="btn btn-primary" data-submit-comp="${existing ? escapeHtml(existing.id) : 'new'}">${icon('check', 14)} ${existing ? '保存修改' : '确认新增'}</button>
+      <button type="button" class="btn btn-primary" ${busy ? 'disabled' : ''} data-submit-comp="${existing ? escapeHtml(existing.id) : 'new'}">
+        ${icon('check', 14)} ${busy ? '上传并校验中…' : (existing ? '保存修改' : (f.source_type === 'offline_archive' ? '上传并校验入库' : '确认登记'))}
+      </button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildImageScanDrawer(ctx, d) {
+  const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
+  const mid = d.machineId || ctx.ui.imgCheckMachineId || machines[0]?.id || '';
+  d.machineId = mid;
+  const selMachine = machines.find((m) => m.id === mid);
+  const items = d.items || [];
+  const selected = d.selectedUris || new Set();
+  d.selectedUris = selected;
+  const role = d.image_role || 'xengine_runtime';
+  d.image_role = role;
+  const backend = d.backend || selMachine?.backend || 'sm120';
+  d.backend = backend;
+  const busy = ctx.ui.busyKey === 'scan-imgs';
+
+  return {
+    size: 'lg',
+    titleHtml: `<span>扫描节点本地 Docker 镜像并批量导入</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="kv-grid cols-3">
+        <div class="field-group">
+          <label class="field-label">目标算力机</label>
+          <select class="select-ctrl" style="height:40px;" data-scan-img-machine="1">
+            ${machines.map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === mid ? 'selected' : ''}>${escapeHtml(m.name)} (${escapeHtml(m.backend)})</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">导入后归属后端</label>
+          <select class="select-ctrl" style="height:40px;" data-scan-img-backend="1">
+            ${['sm120', 'sail', 'ascend', 'dcu', 'all'].map((b) => `<option value="${b}" ${backend === b ? 'selected' : ''}>${b}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">默认镜像用途</label>
+          <select class="select-ctrl" style="height:40px;" data-scan-img-role="1">
+            <option value="xengine_runtime" ${role === 'xengine_runtime' ? 'selected' : ''}>XEngine 运行镜像</option>
+            <option value="vllm_base" ${role === 'vllm_base' ? 'selected' : ''}>vLLM 基础环境</option>
+            <option value="vendor_base" ${role === 'vendor_base' ? 'selected' : ''}>厂商基础镜像</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="flex-row" style="justify-content:space-between;">
+        <span class="text-xs text-subtle">直接读取目标机本地 <code>docker images</code>，无需联网即可勾选入库。</span>
+        <button type="button" class="btn btn-sm btn-primary" ${busy || !mid ? 'disabled' : ''} data-exec-scan-images="${escapeHtml(mid)}">
+          ${icon('search', 13)} ${busy ? '扫描中…' : '立即扫描本地镜像'}
+        </button>
+      </div>
+
+      ${d.scanned ? (items.length === 0 ? `<div class="card-l3 text-xs text-muted">未在该算力机发现带 Tag 的本地 Docker 镜像。</div>` : `
+        <div class="table-scroll" style="max-height:420px;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:36px;">选</th>
+                <th>本地镜像坐标 (Repository:Tag)</th>
+                <th>体积</th>
+                <th>登记状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${items.map((it) => `
+                <tr>
+                  <td>
+                    <input type="checkbox" class="checkbox-ctrl"
+                      ${it.alreadyRegistered ? 'disabled' : ''}
+                      ${selected.has(it.image_uri) ? 'checked' : ''}
+                      data-toggle-scan-img="${escapeHtml(it.image_uri)}" />
+                  </td>
+                  <td class="font-mono text-xs">${escapeHtml(it.image_uri)}</td>
+                  <td class="font-mono text-xs">${escapeHtml(it.size || '—')}</td>
+                  <td>${it.alreadyRegistered ? statusTag('已登记', 'success') : neutralTag('未登记')}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `) : `<div class="card-l3 text-xs text-muted">点击上方「立即扫描本地镜像」列出目标机所有离线可用镜像。</div>`}
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" ${selected.size === 0 ? 'disabled' : ''} data-submit-scan-images="1">
+        ${icon('check', 14)} 批量导入已选镜像 (${selected.size})
+      </button>
+      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
+    `,
+  };
+}
+
+function buildImageLoadTarDrawer(ctx, d) {
+  const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
+  const defaultMid = ctx.ui.imgCheckMachineId || machines[0]?.id || '';
+  const defM = machines.find((m) => m.id === defaultMid);
+  const f = d.form || {
+    machine_id: defaultMid,
+    tar_path: '',
+    backend: defM?.backend || 'sm120',
+    image_role: 'xengine_runtime',
+    auto_register: true,
+    notes: '',
+  };
+  d.form = f;
+  const busy = ctx.ui.busyKey === 'load-tar';
+
+  return {
+    size: 'md',
+    titleHtml: `<span>从离线 tar 包加载镜像 (docker load)</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="card-l3 text-xs text-muted">适用于大体积离线 Docker 镜像包（10–30 GB）：通过 U 盘/堡垒机拷贝至算力机后，在此填入目标机上的 <code>.tar / .tar.gz</code> 路径，一键执行 <code>docker load -i</code> 并自动登记到基础镜像库。</div>
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">目标算力机 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="machine_id">
+            ${machines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>${escapeHtml(m.name)} (${escapeHtml(m.backend)})</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">适用后端</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="backend">
+            ${['sm120', 'sail', 'ascend', 'dcu', 'all'].map((b) => `<option value="${b}" ${f.backend === b ? 'selected' : ''}>${b}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">目标机上的镜像归档绝对路径 *</label>
+        <input class="input-field font-mono" value="${escapeHtml(f.tar_path)}" data-form-field="tar_path" placeholder="/data/offline/xengine-v1.8.0-sm120.tar.gz" />
+      </div>
+      <div class="field-group">
+        <label class="field-label">镜像用途</label>
+        <select class="select-ctrl" style="height:40px;" data-form-field="image_role">
+          <option value="xengine_runtime" ${f.image_role === 'xengine_runtime' ? 'selected' : ''}>XEngine 运行镜像</option>
+          <option value="vllm_base" ${f.image_role === 'vllm_base' ? 'selected' : ''}>vLLM 基础环境</option>
+          <option value="vendor_base" ${f.image_role === 'vendor_base' ? 'selected' : ''}>厂商基础镜像</option>
+        </select>
+      </div>
+      <div class="field-group">
+        <label class="field-label">备注</label>
+        <input class="input-field" value="${escapeHtml(f.notes)}" data-form-field="notes" placeholder="例如：2026-12 离线交付基础镜像" />
+      </div>
+      <label class="flex-row" style="cursor:pointer;">
+        <input type="checkbox" class="checkbox-ctrl" ${f.auto_register ? 'checked' : ''} data-form-check="auto_register" />
+        <span class="text-sm">加载成功后自动登记所有解析出的 Repository:Tag 到基础镜像库</span>
+      </label>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" ${busy ? 'disabled' : ''} data-submit-load-tar="1">${icon('upload', 14)} ${busy ? '正在目标机执行 docker load（请稍候）…' : '执行离线 docker load'}</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildOfflineEnvForm(ctx, d) {
+  const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
+  const f = d.form || {
+    name: '',
+    env_kind: d.kind || 'wheelhouse_archive',
+    target_component: 'evalith',
+    python_version: '3.12',
+    arch: 'linux_x86_64',
+    machine_id: d.kind === 'prebuilt_python' ? (machines[0]?.id || '') : '',
+    path: '',
+    is_default: true,
+    notes: '',
+    auto_verify: true,
+  };
+  d.form = f;
+  const busy = ctx.ui.busyKey === 'upload-oenv';
+
+  return {
+    size: 'md',
+    titleHtml: `<span>导入离线 Python 运行依赖</span>`,
+    tabs: [],
+    bodyHtml: `
+      <div class="field-group">
+        <label class="field-label">依赖方式 *</label>
+        <select class="select-ctrl" style="height:40px;" data-form-field="env_kind" data-rerender-drawer="1">
+          <option value="wheelhouse_archive" ${f.env_kind === 'wheelhouse_archive' ? 'selected' : ''}>上传 Wheelhouse 离线依赖包（.tar.gz / .zip，可跨节点分发）</option>
+          <option value="wheelhouse_dir" ${f.env_kind === 'wheelhouse_dir' ? 'selected' : ''}>登记服务器本地 Wheelhouse 目录或压缩包路径</option>
+          <option value="prebuilt_python" ${f.env_kind === 'prebuilt_python' ? 'selected' : ''}>直接绑定算力机已预装的 Python 解释器路径（如 Conda/Venv）</option>
+        </select>
+      </div>
+
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">环境名称 *</label>
+          <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" placeholder="例如：Evalith Py3.12 x86_64 离线包" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">适用组件</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="target_component">
+            <option value="evalith" ${f.target_component === 'evalith' ? 'selected' : ''}>Evalith 评测裁判（pydantic/yaml/rich/typer）</option>
+            <option value="xengine_tools" ${f.target_component === 'xengine_tools' ? 'selected' : ''}>XEngine 辅助工具</option>
+            <option value="general" ${f.target_component === 'general' ? 'selected' : ''}>通用离线 Wheelhouse</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="kv-grid cols-2">
+        <div class="field-group">
+          <label class="field-label">Python 版本</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.python_version)}" data-form-field="python_version" placeholder="3.12" />
+        </div>
+        <div class="field-group">
+          <label class="field-label">目标架构</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="arch">
+            <option value="linux_x86_64" ${f.arch === 'linux_x86_64' ? 'selected' : ''}>linux_x86_64</option>
+            <option value="linux_aarch64" ${f.arch === 'linux_aarch64' ? 'selected' : ''}>linux_aarch64 (ARM64 / 昇腾)</option>
+          </select>
+        </div>
+      </div>
+
+      ${f.env_kind === 'wheelhouse_archive' ? `
+        <div class="field-group">
+          <label class="field-label">选择 Wheelhouse 离线包 (.tar.gz / .zip) *</label>
+          <input type="file" id="oenv-upload-file" class="input-field" style="padding:8px;" accept=".tar.gz,.tgz,.tar,.zip" />
+          <span class="field-help">制作方法（在任意同架构联网机执行）：<code>pip download -d wheelhouse "pydantic>=2.7,<3" "pyyaml>=6.0" "rich>=13.7" "typer>=0.12" && tar -czf evalith-wheels.tar.gz wheelhouse</code></span>
+        </div>
+      ` : `
+        <div class="field-group">
+          <label class="field-label">所在节点 ${f.env_kind === 'prebuilt_python' ? '*' : ''}</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="machine_id">
+            ${f.env_kind === 'prebuilt_python' ? '' : `<option value="" ${!f.machine_id ? 'selected' : ''}>XForge 控制面本机</option>`}
+            ${machines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>算力机：${escapeHtml(m.name)} (${escapeHtml(m.backend)})</option>`).join('')}
+          </select>
+        </div>
+        <div class="field-group">
+          <label class="field-label">${f.env_kind === 'prebuilt_python' ? '目标机 Python 可执行文件绝对路径 *' : '本地 Wheelhouse 目录或压缩包路径 *'}</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.path)}" data-form-field="path" placeholder="${f.env_kind === 'prebuilt_python' ? '/opt/conda/envs/evalith/bin/python' : '/data/offline/evalith-wheelhouse'}" />
+        </div>
+      `}
+
+      <div class="field-group">
+        <label class="field-label">备注</label>
+        <input class="input-field" value="${escapeHtml(f.notes)}" data-form-field="notes" placeholder="可选说明" />
+      </div>
+      <label class="flex-row" style="cursor:pointer;">
+        <input type="checkbox" class="checkbox-ctrl" ${f.is_default ? 'checked' : ''} data-form-check="is_default" />
+        <span class="text-sm">设为默认离线依赖包（任务执行自动优先使用）</span>
+      </label>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" ${busy ? 'disabled' : ''} data-submit-oenv="new">
+        ${icon('check', 14)} ${busy ? '上传并校验中…' : (f.env_kind === 'wheelhouse_archive' ? '上传并校验' : '保存并校验')}
+      </button>
       <button type="button" class="btn" data-close-overlay="drawer">取消</button>
     `,
   };

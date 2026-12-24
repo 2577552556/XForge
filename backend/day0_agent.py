@@ -330,12 +330,23 @@ def resolve_day0_ai_model(conn, override_model_pk: str = "") -> tuple[dict[str, 
 
 def _read_reference_excerpt(backend: str) -> str:
     root = get_builtin_root() / "XEngine" / "worker" / "xengine_worker"
-    parts: list[str] = []
+    parts: list[str] = [
+        "# --- XEngine Real StepRunner Contract (MUST FOLLOW EXACTLY, DO NOT import non-existent xengine_worker.core) ---\n"
+        "# instantiate_step_runner calls: RunnerClass(model_dir=Path, rank=int, bridge=ShmBridge, dist_init_file=str,\n"
+        "#   allreduce_name=str, allreduce_blocks=int, allreduce_threads=int, num_kv_pages=int, runtime_config=WorkerRuntimeConfig)\n"
+        "# Required attributes: self.device (torch.device), self.calibrated_kv_pages (int), self.calibrated_swa_pages (int)\n"
+        "# Required methods:\n"
+        "#   def launch(self, plan: StepPlanView, header: StepHeader) -> Any\n"
+        "#   def finish(self, step: Any) -> tuple[list[SeqResult], int]\n"
+        "#   def execute(self, plan: StepPlanView, header: StepHeader) -> tuple[list[SeqResult], int]\n"
+        "#   def close(self, *, abort: bool = False) -> None\n"
+        "# Types live in: from xengine_worker.shm_bridge import SeqResult, StepHeader, StepPlanView\n"
+    ]
     cap_file = root / "capabilities.py"
     if cap_file.is_file():
         try:
             lines = cap_file.read_text(encoding="utf-8", errors="ignore").splitlines()
-            parts.append("# --- capabilities.py (excerpt) ---\n" + "\n".join(lines[:90]))
+            parts.append("# --- capabilities.py (excerpt) ---\n" + "\n".join(lines[28:78]))
         except Exception:
             pass
     models_dir = root / "models"
@@ -346,11 +357,11 @@ def _read_reference_excerpt(backend: str) -> str:
                 continue
             try:
                 lines = cf.read_text(encoding="utf-8", errors="ignore").splitlines()
-                parts.append(f"# --- models/{cf.name} (first 80 lines) ---\n" + "\n".join(lines[:80]))
+                parts.append(f"# --- models/{cf.name} (first 55 lines) ---\n" + "\n".join(lines[:55]))
                 break
             except Exception:
                 continue
-    return "\n\n".join(parts) or "# (未检测到本地 XEngine 源码参考，请遵循标准 XEngine StepRunner 接口)"
+    return "\n\n".join(parts)
 
 
 def _extract_diag_from_task(task: dict[str, Any], weight: dict[str, Any] | None, machine: dict[str, Any] | None) -> dict[str, Any]:
@@ -629,7 +640,11 @@ def _apply_and_validate(
             written_py.append(target_path)
 
     # Patch capabilities.py cleanly from a preserved .orig backup so retries never duplicate entries
+    runner_cls_name = ""
     if cap_entry and "BackendCapability(" in cap_entry:
+        m_rcls = re.search(r'runner_class\s*=\s*["\']([A-Za-z0-9_]+)["\']', cap_entry)
+        if m_rcls:
+            runner_cls_name = m_rcls.group(1)
         cap_path = f"{xengine_dir}/worker/xengine_worker/capabilities.py"
         b64_cap = base64.b64encode(cap_entry.encode("utf-8")).decode("ascii")
         patch_script = (
@@ -653,6 +668,30 @@ def _apply_and_validate(
         else:
             logs.append(f"[PATCH WARN] capabilities.py 自动注入失败：{err_p or out_p}")
 
+    # Patch models/__init__.py __getattr__ so instantiate_step_runner can import the generated Runner class
+    model_py_files = [f for f in files if f["path"].startswith("worker/xengine_worker/models/") and f["path"].endswith(".py")]
+    if runner_cls_name and model_py_files:
+        mod_stem = Path(model_py_files[0]["path"]).stem
+        init_path = f"{xengine_dir}/worker/xengine_worker/models/__init__.py"
+        init_patch = (
+            "import pathlib, re; "
+            f"p=pathlib.Path({init_path!r}); "
+            "orig=p.with_suffix('.py.orig'); "
+            "src=orig.read_text(encoding='utf-8') if orig.is_file() else p.read_text(encoding='utf-8'); "
+            "orig.is_file() or orig.write_text(src, encoding='utf-8'); "
+            "m=re.search(r'(def __getattr__\\(name:\\s*str\\):\\n)', src); "
+            "assert m, '__getattr__ anchor not found'; "
+            f"snippet='    if name == {runner_cls_name!r}:\\n        from xengine_worker.models.{mod_stem} import {runner_cls_name}\\n        return {runner_cls_name}\\n'; "
+            "p.write_text(src[:m.end()] + snippet + src[m.end():], encoding='utf-8'); "
+            "print('PATCHED models/__init__.py')"
+        )
+        ok_ip, out_ip, err_ip = _run_remote(machine, f"python3 -c {shlex.quote(init_patch)}", timeout_s=15)
+        if ok_ip:
+            logs.append(f"[PATCHED] {init_path} ({runner_cls_name} -> {mod_stem})")
+            written_py.append(init_path)
+        else:
+            logs.append(f"[PATCH WARN] models/__init__.py 自动注入失败：{err_ip or out_ip}")
+
     # Step A: py_compile syntax check
     if written_py:
         py_args = " ".join(shlex.quote(p) for p in written_py)
@@ -662,7 +701,7 @@ def _apply_and_validate(
             return True, xengine_dir, False, "Python 语法校验未通过", "\n".join(logs)
         logs.append(f"[PY_COMPILE OK] 已通过 {len(written_py)} 个 Python 文件语法校验")
 
-    # Step B: Re-run capabilities --json inside base image
+    # Step B: Re-run capabilities --json + Runner class import & interface check inside base image
     image_uri = (base_image or {}).get("image_uri") or ""
     if image_uri and weight and weight.get("path"):
         cap_cmd = (
@@ -683,11 +722,36 @@ def _apply_and_validate(
             try:
                 diag = json.loads(raw_json)
                 if diag.get("ok") and diag.get("runner_class"):
+                    rcls = diag.get("runner_class")
+                    # Step C: Real container import + StepRunner interface verification
+                    imp_code = (
+                        f"import xengine_worker.models as m; "
+                        f"cls = getattr(m, {rcls!r}); "
+                        f"missing = [k for k in ('launch','finish','execute','close') if not hasattr(cls, k)]; "
+                        f"assert not missing, f'Missing required StepRunner methods: {{missing}}'; "
+                        f"print('IMPORT_AND_INTERFACE_OK', cls.__name__)"
+                    )
+                    imp_cmd = (
+                        f"docker run --rm --entrypoint python3 "
+                        f"-v {shlex.quote(xengine_dir + '/worker')}:/opt/xengine/worker:ro "
+                        f"-e PYTHONPATH=/opt/xengine/worker "
+                        f"{shlex.quote(image_uri)} -c {shlex.quote(imp_code)}"
+                    )
+                    ok_imp, out_imp, err_imp = _run_remote(machine, imp_cmd, timeout_s=30)
+                    logs.append(f"[RUNNER IMPORT CHECK] {(out_imp or err_imp).strip()[:500]}")
+                    if not ok_imp or "IMPORT_AND_INTERFACE_OK" not in out_imp:
+                        return (
+                            True,
+                            xengine_dir,
+                            False,
+                            f"Runner 导入或接口校验失败（{rcls}）：{(err_imp or out_imp).strip()[-220:]}",
+                            "\n".join(logs),
+                        )
                     return (
                         True,
                         xengine_dir,
                         True,
-                        f"语法校验与 capabilities 复检通过（Runner={diag.get('runner_class')}）",
+                        f"语法、Runner 导入接口与 capabilities 复检全部通过（Runner={rcls}）",
                         "\n".join(logs),
                     )
                 errs = "；".join(diag.get("errors") or []) or "capabilities 仍未通过"

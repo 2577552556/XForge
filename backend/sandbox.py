@@ -736,10 +736,24 @@ def start_managed_sandbox(
     if log_cb:
         log_cb(f"容器已创建 (id={container_id})，轮询 {endpoint_origin}/ready 等待模型加载就绪（最长 {ready_timeout_s}s）…")
 
-    # Wait for /ready == 200 (and verify container stays alive)
+    # Wait for /ready == 200 (and verify container stays alive + fail-fast on fatal worker errors)
     deadline = time.time() + ready_timeout_s
     last_state = ""
+    poll_idx = 0
+    fatal_markers = (
+        "engine launch failed",
+        "worker initialization failed",
+        "exited prematurely",
+        "SHM magic or protocol version mismatch",
+        "UnsupportedCombinationError",
+        "CUDA out of memory",
+        "ModuleNotFoundError:",
+        "ImportError:",
+        "AttributeError:",
+        "SyntaxError:",
+    )
     while time.time() < deadline:
+        poll_idx += 1
         check_cmd = (
             f"STATE=$(docker inspect -f '{{{{.State.Status}}}}' {shlex.quote(container_name)} 2>/dev/null || echo gone); "
             f"CODE=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time 3 {shlex.quote(endpoint_origin + '/ready')} || echo 000); "
@@ -773,7 +787,25 @@ def start_managed_sandbox(
                 timeout_s=12,
             )
             _run_remote_or_local(machine, f"docker rm -f {shlex.quote(container_name)} >/dev/null 2>&1 || true", timeout_s=12)
-            return False, {}, f"沙箱容器异常退出 (state={c_state})。最后日志：\n{tail_logs[-1200:]}"
+            return False, {}, f"沙箱容器异常退出 (state={c_state})。最后日志：\n{tail_logs[-1500:]}"
+
+        # Fail-fast: inspect container logs every 2 polls (~10s) to catch worker crash while xe-server stays alive
+        if poll_idx >= 2 and poll_idx % 2 == 0:
+            _, tail_logs, _ = _run_remote_or_local(
+                machine,
+                f"docker logs --tail 40 {shlex.quote(container_name)} 2>&1 || true",
+                timeout_s=10,
+            )
+            hit_marker = next((mk for mk in fatal_markers if mk in tail_logs), None)
+            if hit_marker:
+                if log_cb:
+                    log_cb(f"[FAIL-FAST] 检测到容器致命启动异常 ({hit_marker})，立即销毁沙箱释卡：\n{tail_logs[-1200:]}")
+                _run_remote_or_local(machine, f"docker rm -f {shlex.quote(container_name)} >/dev/null 2>&1 || true", timeout_s=12)
+                return False, {}, f"沙箱启动失败（检测到 {hit_marker}），已自动销毁容器释放显存。容器日志：\n{tail_logs[-1500:]}"
+            if log_cb and tail_logs.strip():
+                last_ln = [ln.strip() for ln in tail_logs.splitlines() if ln.strip()][-1]
+                log_cb(f"[沙箱加载进度] {last_ln[:220]}")
+
         if c_state != last_state and log_cb:
             log_cb(f"等待模型加载中 (container={c_state}, /ready={http_code})…")
             last_state = c_state

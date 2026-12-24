@@ -1424,6 +1424,17 @@ function buildImageForm(ctx, d) {
   };
 }
 
+function parseTaskBlockInfo(t) {
+  const err = t.error_message || '';
+  const log = t.log_text || '';
+  const combined = `${err}\n${log}`;
+  const isDay0 = /Day-0|capabilities ERROR|does not support model_type|runner=NONE/i.test(combined);
+  const mType = (log.match(/model_type=([a-zA-Z0-9_.-]+)/) || log.match(/model_type='([^']+)'/) || [])[1] || '';
+  const backend = (log.match(/backend=([a-zA-Z0-9_.-]+)/) || log.match(/backend='([^']+)'/) || [])[1] || '';
+  const capErrLine = (log.split('\n').find((l) => l.includes('[capabilities ERROR]')) || '').trim();
+  return { isDay0, mType, backend, capErrLine };
+}
+
 function buildTaskDetail(ctx, d) {
   const t = (ctx.data.tasks || []).find((x) => x.id === d.id);
   if (!t) return { titleHtml: '任务详情', size: 'xl', tabs: [], bodyHtml: '', footerHtml: '' };
@@ -1431,20 +1442,40 @@ function buildTaskDetail(ctx, d) {
   const lv = t.locked_versions || {};
   const isActive = ['queued', 'running'].includes(t.status);
   const sbx = t.sandbox_id ? (ctx.data.sandboxes || []).find((s) => s.id === t.sandbox_id) : null;
+  const blk = parseTaskBlockInfo(t);
+  const camp = t.campaign_id ? (ctx.data.campaigns || []).find((c) => c.id === t.campaign_id) : null;
+
+  const blockActionHtml = t.error_message ? `
+    <div class="flex-row flex-wrap" style="gap:6px;">
+      ${blk.isDay0 && t.campaign_id ? `<button type="button" class="btn btn-sm btn-primary" data-jump-day0-round="${escapeHtml(t.id)}">${icon('plus', 13)} 发起 Day-0 适配轮次</button>` : ''}
+      ${blk.isDay0 ? `<button type="button" class="btn btn-sm" data-jump-components="xengine">切换 XEngine 版本</button>` : ''}
+      <button type="button" class="btn btn-sm" data-retry-task="${escapeHtml(t.id)}">调整参数重跑</button>
+      <button type="button" class="btn btn-sm" data-jump-task-issue="${escapeHtml(t.id)}">建档到问题库</button>
+      ${t.campaign_id ? `<button type="button" class="btn btn-sm" data-jump-campaign="${escapeHtml(t.campaign_id)}">查看所属项目</button>` : ''}
+    </div>
+  ` : '';
 
   return {
     size: 'xl',
     titleHtml: `<span>${escapeHtml(t.name)}</span> ${statusTag(t.status === 'running' ? '执行中' : t.status === 'awaiting_review' ? '待人工确认' : t.status === 'completed' ? '已完成' : t.status === 'failed' ? '失败' : t.status, t.status === 'completed' ? 'success' : t.status === 'failed' ? 'error' : t.status === 'awaiting_review' ? 'warning' : 'navy')}`,
     tabs: [],
     bodyHtml: `
-      ${t.error_message ? alertBanner({ tone: 'error', title: '任务阻断 / 报错信息', fact: t.error_message }) : ''}
+      ${t.error_message ? alertBanner({
+        tone: 'error',
+        title: blk.isDay0 ? '离线预检阻断 · 需 Day-0 架构适配' : '任务阻断 / 报错信息',
+        fact: t.error_message,
+        cause: blk.isDay0
+          ? `后端 ${blk.backend || '当前目标机'} 锁定的 XEngine 版本暂未支持 ${blk.mType || '该模型架构'}，可直接发起 Day-0 适配轮次、切换含最新适配的 XEngine 版本，或建档至问题库跟踪。`
+          : '',
+        actionHtml: blockActionHtml,
+      }) : ''}
       ${kvGrid([
         { key: '任务 ID', val: t.id, mono: true, copy: t.id },
         { key: '当前步骤 / Verdict', val: `${t.current_step}${t.verdict_status ? ` · ${t.verdict_status}` : ''}` },
         { key: '目标机 / 卡号 / Suite', val: `${t.machine_name || t.machine_id} · GPU ${t.gpu_indices} · ${t.suite_id || '—'}`, mono: true },
         { key: 'XEngine 锁定 SHA', val: lv.xengine?.sha ? `${lv.xengine.name} @ ${lv.xengine.sha.slice(0, 12)}` : '待锁定', mono: true },
         { key: 'Evalith 锁定 SHA', val: lv.evalith?.sha ? `${lv.evalith.name} @ ${lv.evalith.sha.slice(0, 12)}` : '待锁定', mono: true },
-        { key: '关联受管沙箱', val: sbx ? `${sbx.container_name} (${sbx.status})` : (t.sandbox_endpoint || '无'), mono: true },
+        { key: '关联沙箱 / 所属项目', val: sbx ? `${sbx.container_name} (${sbx.status})` : (camp ? camp.name : (t.sandbox_endpoint || '无')), mono: Boolean(sbx) },
       ], 3)}
       ${t.markdown_report ? `
         <details class="card-l3" open>
@@ -1456,6 +1487,10 @@ function buildTaskDetail(ctx, d) {
     `,
     footerHtml: `
       ${t.result_receipt_id ? `<button type="button" class="btn btn-primary" data-goto-review="${escapeHtml(t.result_receipt_id)}">${icon('review', 14)} 去人工验收台试测与签核</button>` : ''}
+      ${!isActive && blk.isDay0 && t.campaign_id ? `<button type="button" class="btn btn-primary" data-jump-day0-round="${escapeHtml(t.id)}">${icon('plus', 14)} 发起 Day-0 适配轮次</button>` : ''}
+      ${!isActive && t.status === 'failed' ? `<button type="button" class="btn" data-retry-task="${escapeHtml(t.id)}">${icon('play', 14)} 调整参数重跑</button>` : ''}
+      ${!isActive && t.status === 'failed' ? `<button type="button" class="btn" data-jump-task-issue="${escapeHtml(t.id)}">${icon('agent', 14)} 建档问题单</button>` : ''}
+      ${!isActive && t.campaign_id ? `<button type="button" class="btn" data-jump-campaign="${escapeHtml(t.campaign_id)}">回到所属项目</button>` : ''}
       ${sbx?.status === 'running' ? `<button type="button" class="btn btn-danger-soft" data-confirm-stop-sandbox="${escapeHtml(sbx.id)}" data-target-name="${escapeHtml(sbx.container_name)}">停止沙箱释卡</button>` : ''}
       ${isActive ? `<button type="button" class="btn btn-danger-soft" data-cancel-task="${escapeHtml(t.id)}">终止任务</button>` : ''}
       <button type="button" class="btn" data-close-overlay="drawer">关闭</button>

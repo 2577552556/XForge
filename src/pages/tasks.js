@@ -1527,7 +1527,21 @@ function renderTaskQueue(ctx) {
                 </div>
               `).join('')}
             </div>
-            ${liveTask.error_message ? `<div class="text-xs" style="color:var(--c-error-ink);margin-top:10px;">当前阻断：${escapeHtml(liveTask.error_message)}</div>` : ''}
+            ${liveTask.error_message ? (() => {
+              const isDay0 = /Day-0|capabilities ERROR|does not support model_type|runner=NONE/i.test(`${liveTask.error_message || ''}\n${liveTask.log_text || ''}`);
+              return `
+                <div class="flex-between flex-wrap" style="gap:10px;margin-top:12px;padding:10px 12px;border-radius:var(--r-md);background:var(--c-error-bg);border:1px solid var(--c-error-border);">
+                  <div class="text-xs" style="color:var(--c-error-ink);font-weight:500;">当前阻断：${escapeHtml(liveTask.error_message)}</div>
+                  <div class="flex-row flex-wrap" style="gap:6px;">
+                    ${isDay0 && liveTask.campaign_id ? `<button type="button" class="btn btn-sm btn-primary" data-jump-day0-round="${escapeHtml(liveTask.id)}">${icon('plus', 12)} 发起 Day-0 适配轮次</button>` : ''}
+                    ${isDay0 ? `<button type="button" class="btn btn-sm" data-jump-components="xengine">切换 XEngine 版本</button>` : ''}
+                    <button type="button" class="btn btn-sm" data-retry-task="${escapeHtml(liveTask.id)}">调整参数重跑</button>
+                    <button type="button" class="btn btn-sm" data-jump-task-issue="${escapeHtml(liveTask.id)}">建档问题单</button>
+                    ${liveTask.campaign_id ? `<button type="button" class="btn btn-sm" data-jump-campaign="${escapeHtml(liveTask.campaign_id)}">所属项目</button>` : ''}
+                  </div>
+                </div>
+              `;
+            })() : ''}
           </div>
         </div>
       ` : ''}
@@ -1561,11 +1575,14 @@ function renderTaskQueue(ctx) {
               <tbody>
                 ${list.map((t) => {
                   const camp = campaigns.find((c) => c.id === t.campaign_id);
+                  const isDay0 = t.status === 'failed' && /Day-0|capabilities ERROR|does not support model_type|runner=NONE/i.test(`${t.error_message || ''}\n${t.log_text || ''}`);
                   return `
                     <tr>
                       <td>
                         <div style="font-weight:600;">${escapeHtml(t.name)}</div>
-                        <div class="text-xs text-subtle font-mono">${escapeHtml(t.id)}${camp ? ` · 项目：${escapeHtml(camp.name)}` : ''}</div>
+                        <div class="text-xs text-subtle font-mono">
+                          ${escapeHtml(t.id)}${camp ? ` · <button type="button" class="cell-primary-link text-xs" style="font-weight:500;" data-jump-campaign="${escapeHtml(camp.id)}">项目：${escapeHtml(camp.name)}</button>` : ''}
+                        </div>
                       </td>
                       <td>
                         ${neutralTag(MODE_LABELS[t.task_mode] || t.task_mode)}
@@ -1580,6 +1597,8 @@ function renderTaskQueue(ctx) {
                       <td class="col-actions">
                         <div class="flex-row" style="justify-content:flex-end;gap:4px;">
                           <button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(t.id)}">日志</button>
+                          ${isDay0 && t.campaign_id ? `<button type="button" class="btn btn-sm btn-primary" data-jump-day0-round="${escapeHtml(t.id)}">Day-0 适配</button>` : ''}
+                          ${t.status === 'failed' && !(isDay0 && t.campaign_id) ? `<button type="button" class="btn btn-sm" data-retry-task="${escapeHtml(t.id)}">重跑</button>` : ''}
                           ${t.result_receipt_id ? `<button type="button" class="btn btn-sm btn-primary" data-goto-review="${escapeHtml(t.result_receipt_id)}">验收</button>` : ''}
                           ${t.status === 'running' || t.status === 'queued' ? `<button type="button" class="btn btn-sm" data-cancel-task="${escapeHtml(t.id)}">取消</button>` : ''}
                           <button type="button" class="btn btn-sm" style="color:var(--c-error);" data-confirm-delete="task:${escapeHtml(t.id)}" data-delete-label="${escapeHtml(t.name)}">${icon('trash', 12)}</button>
@@ -1745,17 +1764,17 @@ export function initCompetitorForm(campaignId) {
   };
 }
 
-export function initRoundForm(ctx, campaignId) {
+export function initRoundForm(ctx, campaignId, preset = null) {
   const camp = (ctx.data.campaigns || []).find((c) => c.id === campaignId);
   const nextNo = (camp?.rounds || []).length + 1;
   return {
     campaignId,
     nextNo,
-    ladder_level: 'L1',
-    title: `第 ${nextNo} 轮优化`,
-    hypothesis: '',
-    git_branch: camp?.evo_branch || '',
-    git_commit: '',
+    ladder_level: preset?.ladder_level || 'L1',
+    title: preset?.title || `第 ${nextNo} 轮优化`,
+    hypothesis: preset?.hypothesis || '',
+    git_branch: preset?.git_branch || camp?.evo_branch || '',
+    git_commit: preset?.git_commit || '',
   };
 }
 

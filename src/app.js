@@ -340,7 +340,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -428,6 +428,35 @@ document.addEventListener('click', async (e) => {
       ctx.ui.busyKey = null;
       await reloadBootstrap(true);
       showToast(res.ok ? `探测成功：${res.machine.hardware_summary || '节点在线'}` : `探测失败：${res.error}`, res.ok ? 'success' : 'error');
+      return;
+    }
+    if (el.dataset.probeStorage) {
+      const id = el.dataset.probeStorage;
+      ctx.ui.busyKey = `probe-storage:${id}`;
+      renderPage();
+      const checkPath = ctx.ui.campaignForm?.external_cache_path || ctx.ui.taskForm?.external_cache_path || '';
+      const res = await api.probeMachineStorage(id, checkPath);
+      ctx.ui.busyKey = null;
+      if (res.ok && res.storage) {
+        ctx.ui.storageProbes = { ...(ctx.ui.storageProbes || {}), [id]: res.storage };
+        showToast(`存储检测完成：可用内存 ${res.storage.memAvailableGiB ?? '—'} GiB，发现 ${(res.storage.mounts || []).length} 个可用挂载点`, 'success');
+      } else {
+        showToast(`存储检测失败：${res.error || '无法连接目标机'}`, 'error');
+      }
+      renderPage();
+      return;
+    }
+    if (el.dataset.pickMount && ctx.ui.campaignForm) {
+      const idx = el.dataset.pickMount.lastIndexOf(':');
+      const mp = el.dataset.pickMount.slice(0, idx);
+      const safeGb = Math.floor(Number(el.dataset.pickMount.slice(idx + 1)) || 0);
+      const base = mp === '/' ? '/data/xforge-kvcache' : `${mp.replace(/\/$/, '')}/xforge-kvcache`;
+      ctx.ui.campaignForm.external_cache_path = base;
+      if (safeGb > 0) {
+        const cur = Number(ctx.ui.campaignForm.external_cache_gb || 0);
+        if (!cur || cur > safeGb) ctx.ui.campaignForm.external_cache_gb = Math.min(safeGb, 512);
+      }
+      renderPage();
       return;
     }
 
@@ -943,8 +972,25 @@ document.addEventListener('click', async (e) => {
           ? ctx.ui.competitorForm
           : ctx.ui.roundForm;
       if (target) {
-        const numericFields = new Set(['target_gpu_count', 'target_context_len', 'target_concurrency', 'context_len', 'concurrency']);
+        const numericFields = new Set(['target_gpu_count', 'target_context_len', 'target_concurrency', 'context_len', 'concurrency', 'external_cache_gb']);
         target[field] = numericFields.has(field) ? Number(val) : val;
+        if (formKey === 'campaign' && field === 'external_cache_type' && val !== 'none') {
+          if (val === 'yanrong_yrcloudfile') target.external_cache_bw_gbps = target.external_cache_bw_gbps || 25;
+          else if (val === 'dram_nvme') target.external_cache_bw_gbps = 12;
+          const mid = target.machine_id;
+          if (mid && !(ctx.ui.storageProbes || {})[mid]) {
+            ctx.ui.busyKey = `probe-storage:${mid}`;
+            renderPage();
+            api.probeMachineStorage(mid, target.external_cache_path || '').then((res) => {
+              ctx.ui.busyKey = null;
+              if (res.ok && res.storage) {
+                ctx.ui.storageProbes = { ...(ctx.ui.storageProbes || {}), [mid]: res.storage };
+              }
+              renderPage();
+            }).catch(() => { ctx.ui.busyKey = null; renderPage(); });
+            return;
+          }
+        }
         if (formKey === 'campaign' && field === 'machine_id') {
           const mw = (ctx.data.weights || []).filter((w) => w.machine_id === val);
           if (mw.length && !mw.some((w) => w.id === target.weight_id)) {
@@ -1011,6 +1057,29 @@ document.addEventListener('click', async (e) => {
     if (el.dataset.submitCampaign) {
       const f = ctx.ui.campaignForm || ctx.ui.drawer?.form;
       if (!f?.name?.trim() || !f?.machine_id || !f?.weight_id) { showToast('请填写项目名称、算力机器与模型权重', 'warning'); return; }
+      // Hard overload guard against probed machine capacity
+      const selM = (ctx.data.machines || []).find((m) => m.id === f.machine_id);
+      const totalGpus = (selM?.last_probe?.gpus || []).length;
+      if (totalGpus > 0 && Number(f.target_gpu_count) > totalGpus) {
+        showToast(`部署卡数 (${f.target_gpu_count}) 超出机器 ${selM.name} 物理总卡数 (${totalGpus} 卡)，请调小后再创建`, 'error');
+        return;
+      }
+      if (f.external_cache_type && f.external_cache_type !== 'none' && Number(f.external_cache_gb || 0) > 0) {
+        const st = (ctx.ui.storageProbes || {})[f.machine_id];
+        const mounts = st?.mounts || [];
+        const pStr = (f.external_cache_path || '').trim();
+        let matched = null;
+        let bestLen = -1;
+        for (const mp of mounts) {
+          if (pStr && (pStr === mp.mountpoint || pStr.startsWith(mp.mountpoint.replace(/\/$/, '') + '/') || mp.mountpoint === '/')) {
+            if (mp.mountpoint.length > bestLen) { bestLen = mp.mountpoint.length; matched = mp; }
+          }
+        }
+        if (matched && Number(f.external_cache_gb) > matched.availGiB) {
+          showToast(`外置 KV 配额 (${f.external_cache_gb} GB) 超出分区 ${matched.mountpoint} 实际剩余空间 (${matched.availGiB} GB)，已阻断防止磁盘打满`, 'error');
+          return;
+        }
+      }
       const numOrNull = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
       const payload = {
         name: f.name.trim(),
@@ -1821,6 +1890,18 @@ document.addEventListener('change', async (e) => {
     if (t.dataset.taskCheck && ctx.ui.taskForm) {
       ctx.ui.taskForm[t.dataset.taskCheck] = t.checked;
       renderPage();
+      return;
+    }
+    if (t.dataset.subform && t.dataset.subField) {
+      const sf = t.dataset.subform === 'campaign'
+        ? ctx.ui.campaignForm
+        : t.dataset.subform === 'competitor'
+          ? ctx.ui.competitorForm
+          : ctx.ui.roundForm;
+      if (sf) {
+        sf[t.dataset.subField] = t.value;
+        renderPage();
+      }
       return;
     }
     if (t.dataset.rolePrimary || t.dataset.roleFallback) {

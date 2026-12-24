@@ -42,7 +42,7 @@ from .offline import (
     inspect_remote_component_path,
     load_docker_image_tar_on_machine,
 )
-from .prober import inspect_weight, probe_machine, scan_weights_on_machine
+from .prober import inspect_weight, probe_machine, probe_machine_storage, scan_weights_on_machine
 from .release import map_publish_backend, start_release_job
 from .runner import cancel_pipeline_task, start_pipeline_task
 from .sandbox import (
@@ -1004,6 +1004,21 @@ def api_probe_machine(machine_id: str) -> dict[str, Any]:
         return {"ok": ok, "error": err, "machine": _row_to_machine(updated)}
     finally:
         conn.close()
+
+
+@app.post("/api/machines/{machine_id}/probe-storage")
+def api_probe_machine_storage(machine_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM machines WHERE id = ?", (machine_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到目标算力机器")
+        m = dict(row)
+    finally:
+        conn.close()
+    check_path = str((body or {}).get("check_path") or "").strip()
+    ok, data, err = probe_machine_storage(m, check_path=check_path)
+    return {"ok": ok, "machineId": machine_id, "machineName": m["name"], "storage": data, "error": err}
 
 
 @app.post("/api/machines/{machine_id}/scan-weights")

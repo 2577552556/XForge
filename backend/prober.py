@@ -416,3 +416,128 @@ def scan_weights_on_machine(machine: dict[str, Any], base_dir: str) -> tuple[boo
         return True, json.loads(out), ""
     except Exception as exc:
         return False, None, f"解析目录扫描结果失败：{exc}"
+
+
+PROBE_STORAGE_PY = r"""
+import json, os, pathlib, subprocess, sys
+
+check_path = sys.argv[1].strip() if len(sys.argv) > 1 else ""
+res = {
+    "memTotalGiB": None,
+    "memAvailableGiB": None,
+    "safeDramQuotaGiB": None,
+    "mounts": [],
+    "checkedPath": None,
+}
+
+# 1. Host RAM from /proc/meminfo
+try:
+    mt = ma = None
+    with open("/proc/meminfo", "r", encoding="utf-8", errors="ignore") as f:
+        for ln in f:
+            if ln.startswith("MemTotal:"):
+                mt = int(ln.split()[1]) / (1024 * 1024)
+            elif ln.startswith("MemAvailable:"):
+                ma = int(ln.split()[1]) / (1024 * 1024)
+    if mt is not None:
+        res["memTotalGiB"] = round(mt, 1)
+    if ma is not None:
+        res["memAvailableGiB"] = round(ma, 1)
+        res["safeDramQuotaGiB"] = round(max(0.0, ma * 0.70), 1)
+except Exception:
+    pass
+
+# 2. Mounted filesystems via df -B1 -PT
+skip_fs = {"tmpfs", "devtmpfs", "squashfs", "overlay", "proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "hugetlbfs", "debugfs", "tracefs", "fusectl", "configfs", "autofs", "ramfs", "nsfs"}
+net_fs = {"yrfs", "yrcloudfile", "nfs", "nfs4", "lustre", "gpfs", "ceph", "glusterfs", "cifs", "smb3", "fuse.yrfs", "fuse.sshfs", "beegfs", "juicefs"}
+mounts = []
+try:
+    p = subprocess.run(["df", "-B1", "-PT"], capture_output=True, text=True, timeout=8)
+    for ln in p.stdout.splitlines()[1:]:
+        parts = ln.split()
+        if len(parts) < 7:
+            continue
+        dev, fstype, tot_s, used_s, avail_s, pct_s = parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+        mp = " ".join(parts[6:])
+        fs_low = fstype.lower()
+        if fs_low in skip_fs or mp.startswith(("/boot", "/snap", "/run", "/sys", "/proc", "/dev")):
+            continue
+        try:
+            tot_b, avail_b = int(tot_s), int(avail_s)
+        except Exception:
+            continue
+        if tot_b < 5 * (1024 ** 3):
+            continue
+        tot_gib = round(tot_b / (1024 ** 3), 1)
+        avail_gib = round(avail_b / (1024 ** 3), 1)
+        is_yr = ("yrfs" in fs_low) or ("yrcloud" in mp.lower()) or ("yanrong" in mp.lower()) or ("yrfs" in dev.lower())
+        is_net = is_yr or (fs_low in net_fs) or (":" in dev and not dev.startswith("/dev/"))
+        is_nvme = "nvme" in dev.lower()
+        mounts.append({
+            "mountpoint": mp,
+            "fstype": fstype,
+            "device": dev,
+            "totalGiB": tot_gib,
+            "availGiB": avail_gib,
+            "safeQuotaGiB": round(avail_gib * 0.85, 1),
+            "usedPct": pct_s,
+            "isYanrong": is_yr,
+            "isNetworkFs": is_net,
+            "isNvme": is_nvme,
+        })
+except Exception:
+    pass
+
+# Deduplicate by mountpoint & sort: Yanrong first, then largest available
+seen = {}
+for m in mounts:
+    seen[m["mountpoint"]] = m
+mounts = sorted(seen.values(), key=lambda x: (0 if x["isYanrong"] else 1, -x["availGiB"]))
+res["mounts"] = mounts[:16]
+
+# 3. Check specific path if provided
+if check_path:
+    p = pathlib.Path(check_path)
+    exists = p.exists()
+    probe_target = p
+    while not probe_target.exists() and probe_target != probe_target.parent:
+        probe_target = probe_target.parent
+    writable = os.access(str(probe_target), os.W_OK)
+    matched = None
+    best_len = -1
+    pt_str = str(probe_target)
+    for m in mounts:
+        mp = m["mountpoint"]
+        if pt_str == mp or pt_str.startswith(mp.rstrip("/") + "/") or mp == "/":
+            if len(mp) > best_len:
+                best_len = len(mp)
+                matched = m
+    res["checkedPath"] = {
+        "path": check_path,
+        "exists": exists,
+        "nearestExisting": str(probe_target),
+        "writable": writable,
+        "mountpoint": matched["mountpoint"] if matched else None,
+        "fstype": matched["fstype"] if matched else None,
+        "availGiB": matched["availGiB"] if matched else None,
+        "safeQuotaGiB": matched["safeQuotaGiB"] if matched else None,
+        "isYanrong": matched["isYanrong"] if matched else False,
+    }
+
+print(json.dumps(res, ensure_ascii=False))
+"""
+
+
+def probe_machine_storage(machine: dict[str, Any], check_path: str = "") -> tuple[bool, dict[str, Any] | None, str]:
+    """Probe real host RAM availability, mounted disks / Yanrong / NVMe filesystems, and optional target path capacity."""
+    if machine.get("auth_status") == "forbidden":
+        return False, None, "目标算力机器授权状态为「禁止使用」，已阻断探测。"
+    args = [check_path.strip()] if check_path and check_path.strip() else []
+    cmd = _encoded_python_cmd(PROBE_STORAGE_PY, args)
+    ok, out, err = _run_remote_or_local(machine, cmd, timeout_s=15)
+    if not ok:
+        return False, None, err or "无法连接目标机检测存储与内存"
+    try:
+        return True, json.loads(out), ""
+    except Exception as exc:
+        return False, None, f"解析存储探测结果失败：{exc}"

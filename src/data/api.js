@@ -47,6 +47,7 @@ export const api = {
   updateMachine: (id, payload) => request('PUT', `/api/machines/${encodeURIComponent(id)}`, payload),
   deleteMachine: (id) => request('DELETE', `/api/machines/${encodeURIComponent(id)}`),
   probeMachine: (id) => request('POST', `/api/machines/${encodeURIComponent(id)}/probe`),
+  probeMachineStorage: (id, checkPath = '') => request('POST', `/api/machines/${encodeURIComponent(id)}/probe-storage`, { check_path: checkPath }),
   scanWeights: (id, baseDir) => request('POST', `/api/machines/${encodeURIComponent(id)}/scan-weights`, { base_dir: baseDir }),
 
   // 2 & 3. Model Weights + Key Metadata Inspection

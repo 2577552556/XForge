@@ -211,6 +211,115 @@ function renderMachineHardwarePanel(ctx, machine, targetGpuCount = null) {
   `;
 }
 
+function renderExternalCacheProbePanel(ctx, machine, extType, extPath, extGb) {
+  if (!machine || !extType || extType === 'none') return '';
+  const st = (ctx.ui.storageProbes || {})[machine.id];
+  const isProbing = ctx.ui.busyKey === `probe-storage:${machine.id}`;
+  const mounts = st?.mounts || [];
+  const pathStr = (extPath || '').trim();
+  const quotaVal = Number(extGb || 0);
+
+  // Match typed path to deepest mountpoint
+  let matchedMount = null;
+  if (pathStr && mounts.length) {
+    let bestLen = -1;
+    for (const mp of mounts) {
+      const m = mp.mountpoint;
+      if (pathStr === m || pathStr.startsWith(m.replace(/\/$/, '') + '/') || m === '/') {
+        if (m.length > bestLen) {
+          bestLen = m.length;
+          matchedMount = mp;
+        }
+      }
+    }
+  }
+  const hasYanrong = mounts.some((m) => m.isYanrong);
+  const availGb = matchedMount?.availGiB ?? null;
+  const safeGb = matchedMount?.safeQuotaGiB ?? null;
+  const isHardOverload = availGb != null && quotaVal > availGb;
+  const isSoftOverload = !isHardOverload && safeGb != null && quotaVal > safeGb;
+  const dramOverload = extType === 'dram_nvme' && st?.safeDramQuotaGiB != null && availGb == null && quotaVal > st.safeDramQuotaGiB;
+
+  return `
+    <div style="border:1px solid ${isHardOverload || dramOverload ? 'var(--c-error)' : isSoftOverload ? 'var(--c-warning)' : 'var(--c-border)'};border-radius:var(--r-md);background:var(--c-surface);padding:12px 14px;">
+      <div class="flex-between" style="flex-wrap:wrap;gap:8px;margin-bottom:${st ? '10px' : '0'};">
+        <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
+          <span class="text-xs" style="font-weight:700;color:var(--c-ink);">存储与内存容量实时检测（防超载护栏）</span>
+          ${st
+            ? statusTag(`可用内存 ${st.memAvailableGiB ?? '—'} GiB · ${mounts.length} 个挂载点`, 'info', false)
+            : statusTag('尚未检测目标机存储', 'warning', false)}
+        </div>
+        <button type="button" class="btn btn-sm ${st ? '' : 'btn-primary'}" data-probe-storage="${escapeHtml(machine.id)}" ${isProbing ? 'disabled' : ''}>
+          ${icon('refresh', 13)} ${isProbing ? '正在检测存储与内存…' : '检测本机存储与挂载点'}
+        </button>
+      </div>
+
+      ${!st ? `
+        <div class="text-xs text-muted" style="margin-top:6px;">
+          未获取目标机真实存储余量与内存余量，切勿盲填过大配额以免打满磁盘或触发 OOM。点击右侧按钮实时检测并直接点选可用挂载点。
+        </div>
+      ` : `
+        <div class="flex-row" style="gap:12px;flex-wrap:wrap;font-size:12px;color:var(--c-ink-2);margin-bottom:8px;">
+          <span>宿主机可用内存：<strong class="font-mono">${st.memAvailableGiB ?? '—'} / ${st.memTotalGiB ?? '—'} GiB</strong>（安全 DRAM 配额 ≤ <strong class="font-mono">${st.safeDramQuotaGiB ?? '—'} GiB</strong>）</span>
+          ${matchedMount ? `<span>当前路径所在分区：<strong class="font-mono">${escapeHtml(matchedMount.mountpoint)}</strong> (${escapeHtml(matchedMount.fstype)} · 剩余 <strong class="font-mono">${matchedMount.availGiB} GB</strong> / 安全上限 <strong class="font-mono">${matchedMount.safeQuotaGiB} GB</strong>)</span>` : ''}
+        </div>
+
+        ${mounts.length ? `
+          <div style="margin-bottom:8px;">
+            <div class="text-xs text-subtle" style="margin-bottom:5px;">点选目标机真实挂载点（自动填入路径并限制配额不超载）：</div>
+            <div class="choice-pills">
+              ${mounts.map((mp) => {
+                const isPicked = matchedMount && matchedMount.mountpoint === mp.mountpoint;
+                const tag = mp.isYanrong ? '焱融 ' : mp.isNvme ? 'NVMe ' : mp.isNetworkFs ? '共享 ' : '';
+                return `
+                  <button type="button" class="choice-pill ${isPicked ? 'is-selected' : ''}" data-pick-mount="${escapeHtml(mp.mountpoint)}:${mp.safeQuotaGiB}">
+                    ${tag}${escapeHtml(mp.mountpoint)} · 余 ${mp.availGiB}GB (${escapeHtml(mp.fstype)})
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        ` : '<div class="text-xs text-warning">目标机未发现 ≥5GB 的可用数据挂载点，请确认磁盘挂载状态。</div>'}
+
+        ${extType === 'yanrong_yrcloudfile' && !hasYanrong ? `
+          <div class="text-xs" style="color:var(--c-warning);margin-top:6px;padding:6px 10px;border-radius:6px;background:rgba(245,158,11,0.08);">
+            ⚠ 当前机器未检测到焱融存储（yrfs / yrcloudfile）挂载点。如尚未挂载请先在宿主机挂载，或改选上方本地分区 / 切换为「主机 DRAM + NVMe」。
+          </div>
+        ` : ''}
+
+        ${isHardOverload ? `
+          <div class="flex-between" style="margin-top:6px;padding:8px 10px;border-radius:6px;background:rgba(239,68,68,0.08);border:1px solid var(--c-error);gap:8px;flex-wrap:wrap;">
+            <span class="text-xs" style="color:var(--c-error);font-weight:600;">
+              ⚠ 严重超载拦截：所填外置配额 (${quotaVal} GB) 超出分区 ${escapeHtml(matchedMount.mountpoint)} 实际剩余空间 (${availGb} GB)，直接运行会写满磁盘！
+            </span>
+            <button type="button" class="btn btn-sm btn-primary" data-pick-subform="campaign:external_cache_gb:${Math.floor(safeGb)}">按安全上限回填 (${Math.floor(safeGb)} GB)</button>
+          </div>
+        ` : isSoftOverload ? `
+          <div class="flex-between" style="margin-top:6px;padding:7px 10px;border-radius:6px;background:rgba(245,158,11,0.08);border:1px solid var(--c-warning);gap:8px;flex-wrap:wrap;">
+            <span class="text-xs" style="color:var(--c-warning);font-weight:600;">
+              ⚠ 容量预警：配额 (${quotaVal} GB) 超过 85% 安全阈值 (${safeGb} GB)，建议预留 15% 余量防止系统/日志写满。
+            </span>
+            <button type="button" class="btn btn-sm" data-pick-subform="campaign:external_cache_gb:${Math.floor(safeGb)}">调整为 ${Math.floor(safeGb)} GB</button>
+          </div>
+        ` : ''}
+
+        ${dramOverload ? `
+          <div class="flex-between" style="margin-top:6px;padding:8px 10px;border-radius:6px;background:rgba(239,68,68,0.08);border:1px solid var(--c-error);gap:8px;flex-wrap:wrap;">
+            <span class="text-xs" style="color:var(--c-error);font-weight:600;">
+              ⚠ 内存超载风险：所填配额 (${quotaVal} GB) 超出宿主机安全可用 DRAM 上限 (${st.safeDramQuotaGiB} GiB)，可能触发 OOM！
+            </span>
+            <button type="button" class="btn btn-sm btn-primary" data-pick-subform="campaign:external_cache_gb:${Math.floor(st.safeDramQuotaGiB)}">按安全上限回填 (${Math.floor(st.safeDramQuotaGiB)} GB)</button>
+          </div>
+        ` : ''}
+
+        ${st.checkedPath && !st.checkedPath.writable ? `
+          <div class="text-xs" style="color:var(--c-error);margin-top:6px;">⚠ 权限告警：目标路径 ${escapeHtml(st.checkedPath.path)}（最近父目录 ${escapeHtml(st.checkedPath.nearestExisting)}）当前用户不可写。</div>
+        ` : ''}
+      `}
+    </div>
+  `;
+}
+
 function pctBar(pct, tone = 'var(--c-accent)') {
   const v = Math.max(0, Math.min(100, Number(pct || 0)));
   return `
@@ -1335,8 +1444,8 @@ export function initCampaignForm(ctx, id = 'new', trigger = 'initial_onboarding'
     target_context_len: 32768,
     kv_cache_dtype: 'bf16',
     external_cache_type: 'none',
-    external_cache_path: '/mnt/yrcloudfile/kvcache',
-    external_cache_gb: 512,
+    external_cache_path: '',
+    external_cache_gb: '',
     external_cache_bw_gbps: 25,
     target_concurrency: 16,
     charter_notes: '',
@@ -1564,14 +1673,15 @@ function renderCampaignFormSubpage(ctx) {
             </div>
 
             ${f.external_cache_type && f.external_cache_type !== 'none' ? `
+              ${renderExternalCacheProbePanel(ctx, selMachine, f.external_cache_type, f.external_cache_path, f.external_cache_gb)}
               <div class="form-grid-3">
                 <div class="field-group">
                   <label class="field-label">外置 Cache 挂载路径</label>
-                  <input class="input-field font-mono" type="text" value="${escapeHtml(f.external_cache_path || '')}" placeholder="/mnt/yrcloudfile/kvcache" data-subform="campaign" data-sub-field="external_cache_path" />
+                  <input class="input-field font-mono" type="text" value="${escapeHtml(f.external_cache_path || '')}" placeholder="${f.external_cache_type === 'yanrong_yrcloudfile' ? '/mnt/yrcloudfile/kvcache' : '/data/xforge-kvcache'}" data-subform="campaign" data-sub-field="external_cache_path" />
                 </div>
                 <div class="field-group">
                   <label class="field-label">外置容量配额 (GB)</label>
-                  <input class="input-field font-mono" type="number" value="${escapeHtml(String(f.external_cache_gb ?? 512))}" data-subform="campaign" data-sub-field="external_cache_gb" />
+                  <input class="input-field font-mono" type="number" value="${escapeHtml(String(f.external_cache_gb ?? ''))}" placeholder="点击上方挂载点自动安全填充" data-subform="campaign" data-sub-field="external_cache_gb" />
                 </div>
                 <div class="field-group">
                   <label class="field-label">预期读带宽 (GB/s)</label>

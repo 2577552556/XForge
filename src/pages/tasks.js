@@ -1184,68 +1184,78 @@ function renderTaskCreateSubpage(ctx) {
   const evalithVers = cvs.filter((c) => c.component === 'evalith');
   const evolithVers = cvs.filter((c) => c.component === 'evolith');
 
+  const busySelectedGpus = probedGpus.filter((g) => selectedGpuList.includes(String(g.index)) && (g.memUsedMiB || 0) >= 4096);
+
   return `
     <div class="page-body">
-      <div class="flex-between" style="margin-bottom:14px;">
+      <div class="subpage-header">
         <div>
           <h2 style="font-size:18px;font-weight:700;margin:0;">新建并启动执行任务</h2>
-          <div class="text-xs text-muted" style="margin-top:3px;">默认采用「能力校验 → 自动首次部署立基线」一体化流水线，关联优化项目后自动透传部署约束（卡数、上下文、焱融外置 Cache 等）。</div>
+          <div class="text-xs text-muted" style="margin-top:3px;">默认采用「能力校验 → 自动首次部署立基线」一体化流水线；关联优化项目后自动同步起始条件、基线与轮次记录。</div>
         </div>
         <div class="flex-row">
-          <button type="button" class="btn" data-close-task-create="1">返回优化项目</button>
+          <button type="button" class="btn" data-close-task-create="1">返回</button>
           <button type="button" class="btn btn-primary" data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:minmax(0,2fr) minmax(300px,1fr);gap:16px;align-items:start;">
-        <div style="display:flex;flex-direction:column;gap:14px;">
-          <!-- 1. 关联优化项目 & 执行模式 -->
-          <div class="card-l2">
-            <div class="card-header"><h3 class="card-title">1. 选择执行阶段与关联优化项目</h3></div>
-            <div class="card-body">
+      <div style="display:grid;grid-template-columns:minmax(0,1.95fr) minmax(310px,1.05fr);gap:18px;align-items:start;">
+        <div class="flex-col" style="gap:16px;">
+          <!-- 1. 执行阶段与关联优化项目 -->
+          <div class="eng-section">
+            <div class="eng-section-head">
+              <div class="form-section-title"><span class="form-section-num">1</span> 执行阶段与关联优化项目</div>
+              <span class="form-section-sub">点击卡片直接切换，支持关联项目自动带入配置</span>
+            </div>
+            <div class="eng-section-body flex-col" style="gap:14px;">
               ${campaigns.length ? `
-                <div class="field-group" style="margin-bottom:14px;">
-                  <label class="field-label">关联优化项目（自动注入部署约束、基线与轮次记录）</label>
-                  <select class="select-ctrl" data-task-field="campaign_id">
-                    <option value="">不关联项目（独立任务）</option>
-                    ${campaigns.map((c) => `<option value="${escapeHtml(c.id)}" ${f.campaign_id === c.id ? 'selected' : ''}>${escapeHtml(c.name)} (${escapeHtml(c.machine_name || '')} · ${c.target_gpu_count}卡 · ${Math.round((c.target_context_len || 32768) / 1024)}K)</option>`).join('')}
-                  </select>
+                <div class="field-group">
+                  <label class="field-label"><span>关联优化项目</span><span class="text-xs text-subtle">${f.campaign_id ? '已关联' : '独立任务（不关联）'}</span></label>
+                  <div class="choice-pills">
+                    <button type="button" class="choice-pill ${!f.campaign_id ? 'is-selected' : ''}" data-pick-task="campaign_id:">不关联（独立任务）</button>
+                    ${campaigns.map((c) => `
+                      <button type="button" class="choice-pill ${f.campaign_id === c.id ? 'is-selected' : ''}" data-pick-task="campaign_id:${escapeHtml(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.machine_name || '')})</button>
+                    `).join('')}
+                  </div>
                 </div>
               ` : ''}
 
-              <div class="form-grid-3">
+              <div class="choice-grid-3">
                 ${MODE_CARDS.map((mc) => {
                   const active = f.task_mode === mc.id;
                   return `
-                    <button type="button" class="mode-select-card ${active ? 'is-selected' : ''}" data-select-task-mode="${mc.id}">
+                    <button type="button" class="choice-card ${active ? 'is-selected' : ''}" data-select-task-mode="${mc.id}">
                       <div class="text-xs font-mono" style="color:var(--c-primary);font-weight:700;">${mc.badge}</div>
-                      <div style="font-size:13.5px;font-weight:700;margin:5px 0;color:var(--c-ink);">${mc.title}</div>
-                      <div class="text-xs text-muted" style="line-height:1.5;">${mc.desc}</div>
+                      <div class="choice-card-title" style="margin-top:2px;">${mc.title}</div>
+                      <div class="choice-card-desc">${mc.desc}</div>
                     </button>
                   `;
                 }).join('')}
               </div>
 
               ${f.task_mode === 'onboarding_baseline' ? `
-                <label class="flex-row" style="gap:8px;margin-top:12px;font-size:12.5px;color:var(--c-ink-2);cursor:pointer;">
+                <label class="flex-row" style="gap:8px;font-size:12.5px;color:var(--c-ink-2);cursor:pointer;">
                   <input type="checkbox" data-task-field="only_preflight" ${f.only_preflight ? 'checked' : ''} />
                   <span>仅执行离线能力预检（不启动容器、不占用 GPU，用于快速排查 Day-0 支持情况）</span>
                 </label>
               ` : ''}
 
-              <div class="field-group" style="margin-top:14px;">
-                <label class="field-label">任务名称</label>
+              <div class="field-group">
+                <label class="field-label">任务名称 *</label>
                 <input class="input-field" type="text" value="${escapeHtml(f.name || '')}" data-task-field="name" />
               </div>
             </div>
           </div>
 
-          <!-- 2. 算力机、GPU 卡槽与权重 -->
-          <div class="card-l2">
-            <div class="card-header"><h3 class="card-title">2. 目标算力机、GPU 卡槽与本地权重</h3></div>
-            <div class="card-body" style="display:flex;flex-direction:column;gap:14px;">
+          <!-- 2. 算力机、实时硬件检测、GPU 卡槽与权重 -->
+          <div class="eng-section">
+            <div class="eng-section-head">
+              <div class="form-section-title"><span class="form-section-num">2</span> 目标算力机、实时卡槽与本地权重</div>
+              <span class="form-section-sub">自动避开已占用 GPU，防止干扰宿主机业务</span>
+            </div>
+            <div class="eng-section-body flex-col" style="gap:14px;">
               <div class="field-group">
-                <label class="field-label">目标算力机器</label>
+                <label class="field-label">目标算力机器 *</label>
                 <div class="choice-grid-3">
                   ${allowedMachines.map((m) => {
                     const sel = f.machine_id === m.id;
@@ -1263,8 +1273,31 @@ function renderTaskCreateSubpage(ctx) {
 
               ${renderMachineHardwarePanel(ctx, selMachine, selectedGpuList.length)}
 
+              ${probedGpus.length ? `
+                <div class="field-group">
+                  <label class="field-label"><span>点选本次执行 GPU 卡槽（自动推导 TP=${Math.max(1, selectedGpuList.length)}）</span><span class="font-mono text-xs text-subtle">当前：GPU ${escapeHtml(f.gpu_indices || '0')}</span></label>
+                  <div class="choice-pills">
+                    ${probedGpus.map((g) => {
+                      const idxStr = String(g.index);
+                      const picked = selectedGpuList.includes(idxStr);
+                      const isFree = (g.memUsedMiB || 0) < 4096;
+                      return `
+                        <button type="button" class="choice-pill ${picked ? 'is-selected' : ''}" data-toggle-task-gpu="${idxStr}" style="font-family:var(--f-mono);${!picked && !isFree ? 'border-color:var(--c-warning);color:var(--c-warning-ink);' : ''}">
+                          GPU ${idxStr} · ${isFree ? '空闲' : `${Math.round((g.memUsedMiB || 0) / 1024)}G已占`}
+                        </button>
+                      `;
+                    }).join('')}
+                  </div>
+                </div>
+              ` : `
+                <div class="field-group">
+                  <label class="field-label">GPU 卡号（逗号分隔）</label>
+                  <input class="input-field font-mono" type="text" value="${escapeHtml(f.gpu_indices || '0')}" data-task-field="gpu_indices" />
+                </div>
+              `}
+
               <div class="field-group">
-                <label class="field-label">本地模型权重</label>
+                <label class="field-label">本地模型权重 *</label>
                 <div class="choice-pills">
                   ${weightOpts.map((w) => `
                     <button type="button" class="choice-pill ${f.weight_id === w.id ? 'is-selected' : ''}" data-pick-task="weight_id:${escapeHtml(w.id)}">${escapeHtml(w.name)}</button>
@@ -1272,46 +1305,25 @@ function renderTaskCreateSubpage(ctx) {
                 </div>
               </div>
 
-              <div class="form-grid-2">
-                <div class="field-group">
-                  <label class="field-label">基础运行镜像</label>
-                  <div class="choice-pills">
-                    ${images.map((i) => `
-                      <button type="button" class="choice-pill ${f.base_image_id === i.id ? 'is-selected' : ''}" data-pick-task="base_image_id:${escapeHtml(i.id)}">${escapeHtml(i.name)}</button>
-                    `).join('')}
-                  </div>
-                </div>
-                <div class="field-group">
-                  <label class="field-label">GPU 卡号（逗号分隔，自动推导 TP）</label>
-                  <input class="input-field font-mono" type="text" value="${escapeHtml(f.gpu_indices || '0')}" data-task-field="gpu_indices" />
+              <div class="field-group">
+                <label class="field-label">基础运行镜像 *</label>
+                <div class="choice-pills">
+                  ${images.map((i) => `
+                    <button type="button" class="choice-pill ${f.base_image_id === i.id ? 'is-selected' : ''}" data-pick-task="base_image_id:${escapeHtml(i.id)}">${escapeHtml(i.name)}</button>
+                  `).join('')}
                 </div>
               </div>
-
-              ${probedGpus.length ? `
-                <div>
-                  <div class="text-xs text-muted" style="margin-bottom:6px;">点选空闲卡槽（绿=空闲可安全拉起沙箱）：</div>
-                  <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
-                    ${probedGpus.map((g) => {
-                      const idxStr = String(g.index);
-                      const picked = selectedGpuList.includes(idxStr);
-                      const isFree = (g.memUsedMiB || 0) < 4096;
-                      return `
-                        <button type="button" class="btn btn-sm ${picked ? 'btn-primary' : ''}" data-toggle-task-gpu="${idxStr}" style="font-family:var(--f-mono);border-color:${isFree ? 'var(--c-success)' : 'var(--c-warning)'};">
-                          GPU ${idxStr} · ${Math.round((g.memUsedMiB || 0) / 1024)}/${Math.round((g.memTotalMiB || 0) / 1024)}GB
-                        </button>
-                      `;
-                    }).join('')}
-                  </div>
-                </div>
-              ` : ''}
             </div>
           </div>
 
-          <!-- 3. 评测套件、基线与沙箱策略 -->
+          <!-- 3. 评测套件、对标基线与沙箱参数 -->
           ${showEval ? `
-            <div class="card-l2">
-              <div class="card-header"><h3 class="card-title">3. Evalith 门控套件、对标基线与外置 Cache 参数</h3></div>
-              <div class="card-body" style="display:flex;flex-direction:column;gap:14px;">
+            <div class="eng-section">
+              <div class="eng-section-head">
+                <div class="form-section-title"><span class="form-section-num">3</span> Evalith 套件、基线与运行参数</div>
+                <span class="form-section-sub">运行参数可选，不选则沿用项目/引擎默认</span>
+              </div>
+              <div class="eng-section-body flex-col" style="gap:14px;">
                 <div class="field-group">
                   <label class="field-label">Evalith 内置评测套件</label>
                   <div class="choice-grid-3">
@@ -1325,41 +1337,33 @@ function renderTaskCreateSubpage(ctx) {
                 </div>
 
                 <div class="field-group">
-                  <label class="field-label">外置 KV Cache 池类型</label>
-                  <div class="choice-grid-4">
-                    ${Object.entries(EXT_CACHE_LABELS).map(([k, v]) => `
-                      <button type="button" class="choice-card ${f.external_cache_type === k ? 'is-selected' : ''}" data-pick-task="external_cache_type:${k}">
-                        <div class="choice-card-title">${escapeHtml(k === 'none' ? '纯 GPU HBM' : k === 'yanrong_yrcloudfile' ? '焱融存储' : k === 'dram_nvme' ? 'DRAM+NVMe' : '自定义存储')}</div>
-                        <div class="choice-card-desc">${escapeHtml(v)}</div>
-                      </button>
+                  <label class="field-label"><span>对比基线报告 (--incumbent)</span><span class="text-xs text-subtle">${f.baseline_receipt_id ? '已选基线' : '不对比（首次实测）'}</span></label>
+                  <div class="choice-pills">
+                    <button type="button" class="choice-pill ${!f.baseline_receipt_id ? 'is-selected' : ''}" data-pick-task="baseline_receipt_id:">无基线（首次实测）</button>
+                    ${receipts.slice(0, 8).map((r) => `
+                      <button type="button" class="choice-pill ${f.baseline_receipt_id === r.id ? 'is-selected' : ''}" data-pick-task="baseline_receipt_id:${escapeHtml(r.id)}">${r.isAgentBaseline ? '★ ' : ''}${escapeHtml(r.id)} · ${escapeHtml(r.model)}</button>
                     `).join('')}
                   </div>
                 </div>
 
-                <div class="form-grid-3">
+                <div class="form-grid-2">
                   <div class="field-group">
-                    <label class="field-label">最大上下文长度</label>
-                    <input class="input-field font-mono" type="number" value="${escapeHtml(String(f.max_model_len || 32768))}" data-task-field="max_model_len" />
+                    <label class="field-label"><span>最大上下文长度</span><span class="text-xs text-subtle">${f.max_model_len ? '已锁定' : '按默认'}</span></label>
+                    <div class="choice-pills">
+                      ${[[8192, '8K'], [32768, '32K'], [65536, '64K'], [131072, '128K']].map(([v, l]) => `
+                        <button type="button" class="choice-pill ${Number(f.max_model_len) === v ? 'is-selected' : ''}" data-pick-task="max_model_len:${v}">${l}</button>
+                      `).join('')}
+                    </div>
                   </div>
                   <div class="field-group">
-                    <label class="field-label">目标并发 / max_seqs</label>
-                    <input class="input-field font-mono" type="number" value="${escapeHtml(String(f.max_seqs || 16))}" data-task-field="max_seqs" />
-                  </div>
-                  <div class="field-group">
-                    <label class="field-label">对比基线报告 (--incumbent)</label>
-                    <select class="select-ctrl" data-task-field="baseline_receipt_id">
-                      <option value="">无基线（首次实测）</option>
-                      ${receipts.map((r) => `<option value="${escapeHtml(r.id)}" ${f.baseline_receipt_id === r.id ? 'selected' : ''}>${r.isAgentBaseline ? '★ ' : ''}${escapeHtml(r.id)} · ${escapeHtml(r.model)}</option>`).join('')}
-                    </select>
+                    <label class="field-label"><span>并发上限 (max_seqs)</span><span class="text-xs text-subtle">${f.max_seqs ? '已锁定' : '按默认'}</span></label>
+                    <div class="choice-pills">
+                      ${[1, 8, 16, 32, 64].map((c) => `
+                        <button type="button" class="choice-pill ${Number(f.max_seqs) === c ? 'is-selected' : ''}" data-pick-task="max_seqs:${c}">C=${c}</button>
+                      `).join('')}
+                    </div>
                   </div>
                 </div>
-
-                ${f.external_cache_type && f.external_cache_type !== 'none' ? `
-                  <div class="field-group">
-                    <label class="field-label">外置 Cache 宿主机挂载路径</label>
-                    <input class="input-field font-mono" type="text" value="${escapeHtml(f.external_cache_path || '')}" placeholder="/mnt/yrcloudfile/kvcache" data-task-field="external_cache_path" />
-                  </div>
-                ` : ''}
 
                 <div class="flex-row" style="gap:16px;flex-wrap:wrap;">
                   <label class="flex-row" style="gap:6px;font-size:12.5px;cursor:pointer;">
@@ -1391,55 +1395,77 @@ function renderTaskCreateSubpage(ctx) {
             </div>
           ` : ''}
 
-          <!-- 4. 组件版本锁定 -->
-          <div class="card-l2">
-            <div class="card-header"><h3 class="card-title">${showEval ? '4' : '3'}. 组件版本锁定（离线制品优先）</h3></div>
-            <div class="card-body">
-              <div class="form-grid-3">
-                <div class="field-group">
-                  <label class="field-label">XEngine 版本</label>
-                  <select class="select-ctrl" data-task-field="xengine_version_id">
-                    ${xengineVers.map((v) => `<option value="${escapeHtml(v.id)}" ${f.xengine_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)} (${escapeHtml(v.source_type || 'git')})</option>`).join('')}
-                  </select>
+          <!-- 4. 组件版本锁定（胶囊列举，零下拉框） -->
+          <div class="eng-section">
+            <div class="eng-section-head">
+              <div class="form-section-title"><span class="form-section-num">${showEval ? '4' : '3'}</span> 组件版本锁定（离线制品优先）</div>
+            </div>
+            <div class="eng-section-body flex-col" style="gap:12px;">
+              <div class="field-group">
+                <label class="field-label">XEngine 版本</label>
+                <div class="choice-pills">
+                  ${xengineVers.map((v) => `
+                    <button type="button" class="choice-pill ${f.xengine_version_id === v.id ? 'is-selected' : ''}" data-pick-task="xengine_version_id:${escapeHtml(v.id)}">${escapeHtml(v.name)} (${escapeHtml(v.source_type || 'git')})</button>
+                  `).join('')}
                 </div>
+              </div>
+              <div class="form-grid-2">
                 <div class="field-group">
                   <label class="field-label">Evalith 裁判版本</label>
-                  <select class="select-ctrl" data-task-field="evalith_version_id">
-                    ${evalithVers.map((v) => `<option value="${escapeHtml(v.id)}" ${f.evalith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('')}
-                  </select>
+                  <div class="choice-pills">
+                    ${evalithVers.map((v) => `
+                      <button type="button" class="choice-pill ${f.evalith_version_id === v.id ? 'is-selected' : ''}" data-pick-task="evalith_version_id:${escapeHtml(v.id)}">${escapeHtml(v.name)}</button>
+                    `).join('')}
+                  </div>
                 </div>
                 <div class="field-group">
                   <label class="field-label">Evolith 版本</label>
-                  <select class="select-ctrl" data-task-field="evolith_version_id">
-                    ${evolithVers.map((v) => `<option value="${escapeHtml(v.id)}" ${f.evolith_version_id === v.id ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('')}
-                  </select>
+                  <div class="choice-pills">
+                    ${evolithVers.map((v) => `
+                      <button type="button" class="choice-pill ${f.evolith_version_id === v.id ? 'is-selected' : ''}" data-pick-task="evolith_version_id:${escapeHtml(v.id)}">${escapeHtml(v.name)}</button>
+                    `).join('')}
+                  </div>
                 </div>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- 右侧粘性核对卡 -->
-        <div class="card-l2" style="position:sticky;top:16px;">
-          <div class="card-header"><h3 class="card-title">执行清单核对</h3></div>
-          <div class="card-body" style="display:flex;flex-direction:column;gap:10px;">
-            <div class="text-xs text-muted">本次将真实执行的步骤：</div>
-            <ol style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.75;color:var(--c-ink);">
-              <li>锁定离线制品 SHA256 / Git SHA 并零外网下发至目标机</li>
-              <li>挂载锁定版 Worker 执行 <code>capabilities --json</code> 能力校验</li>
-              ${!isOnlyPreflight ? `
-                <li>校验通过后自动分配空闲 GPU（${escapeHtml(f.gpu_indices || '0')}）拉起隔离沙箱${f.external_cache_type !== 'none' ? `并挂载 ${escapeHtml(EXT_CACHE_LABELS[f.external_cache_type])}` : ''}</li>
-                <li>执行 <code>evalith run --suite ${escapeHtml(f.suite_id)}</code>${f.baseline_receipt_id ? ' 对比基线' : ''}</li>
-                <li>真实 ReceiptV1 入库${selCamp ? `并回写优化项目「${escapeHtml(selCamp.name)}」及重算物理极限` : ''}${f.keep_sandbox_for_review ? '，保留沙箱直通人工验收台' : '，自动释放沙箱 GPU'}</li>
-              ` : '<li>仅输出预检与 Day-0 判定结果，不占卡</li>'}
-            </ol>
-            <div style="border-top:1px solid var(--c-border);padding-top:10px;font-size:12px;color:var(--c-muted);">
-              <div>算力机：<strong>${escapeHtml(selMachine?.name || '未选')}</strong></div>
-              <div>权重：<strong>${escapeHtml(selWeight?.name || '未选')}</strong></div>
-              <div>TP / 上下文：<strong class="font-mono">TP=${Math.max(1, selectedGpuList.length)} · ${Math.round((f.max_model_len || 32768) / 1024)}K</strong></div>
+        <!-- 右侧粘性执行核对面板 -->
+        <div class="eng-section" style="position:sticky;top:16px;">
+          <div class="eng-section-head">
+            <h3 style="font-size:14px;font-weight:700;margin:0;color:var(--c-ink);">执行清单与风险核对</h3>
+            ${busySelectedGpus.length ? statusTag('所选卡已占用', 'warning', false) : statusTag('可执行', 'success', false)}
+          </div>
+          <div class="eng-section-body flex-col" style="gap:12px;font-size:12.5px;">
+            <div class="eng-soft-block flex-col" style="gap:6px;">
+              <div class="flex-between"><span class="text-muted">算力机</span><strong class="font-mono">${escapeHtml(selMachine?.name || '未选')}</strong></div>
+              <div class="flex-between"><span class="text-muted">权重</span><strong class="truncate" style="max-width:170px;">${escapeHtml(selWeight?.name || '未选')}</strong></div>
+              <div class="flex-between"><span class="text-muted">GPU / TP</span><strong class="font-mono">GPU ${escapeHtml(f.gpu_indices || '0')} (TP=${Math.max(1, selectedGpuList.length)})</strong></div>
+              ${showEval ? `<div class="flex-between"><span class="text-muted">Suite</span><strong class="font-mono">${escapeHtml(f.suite_id || 'quick_smoke')}</strong></div>` : ''}
             </div>
-            <button type="button" class="btn btn-primary" style="width:100%;justify-content:center;" data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>
-            <button type="button" class="btn" style="width:100%;justify-content:center;" data-close-task-create="1">取消返回</button>
+
+            ${busySelectedGpus.length ? `
+              <div style="padding:8px 10px;border-radius:8px;background:var(--c-warning-bg);color:var(--c-warning-ink);font-size:12px;">
+                ⚠ GPU ${busySelectedGpus.map((g) => g.index).join(',')} 当前显存已占用，建议改选绿色空闲卡槽以免启动被阻断。
+              </div>
+            ` : ''}
+
+            <div class="text-xs text-muted">本次将真实执行的步骤：</div>
+            <ol style="margin:0;padding-left:18px;font-size:12px;line-height:1.75;color:var(--c-ink-2);">
+              <li>锁定离线制品 SHA256 / Git SHA 并零外网下发</li>
+              <li>挂载锁定版 Worker 执行 <code>capabilities --json</code></li>
+              ${!isOnlyPreflight ? `
+                <li>校验通过后在 GPU ${escapeHtml(f.gpu_indices || '0')} 拉起隔离沙箱</li>
+                <li>执行 <code>evalith run --suite ${escapeHtml(f.suite_id)}</code>${f.baseline_receipt_id ? ' 对比基线' : ''}</li>
+                <li>ReceiptV1 入库${selCamp ? `并回写项目「${escapeHtml(selCamp.name)}」` : ''}${f.keep_sandbox_for_review ? '，保留沙箱进验收台' : '，自动释卡'}</li>
+              ` : '<li>仅输出能力预检与 Day-0 判定，不占卡</li>'}
+            </ol>
+
+            <div style="border-top:1px solid var(--c-border-light, var(--c-border));padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+              <button type="button" class="btn btn-primary" style="width:100%;justify-content:center;" data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>
+              <button type="button" class="btn" style="width:100%;justify-content:center;" data-close-task-create="1">取消返回</button>
+            </div>
           </div>
         </div>
       </div>
@@ -1462,8 +1488,8 @@ function renderTaskQueue(ctx) {
   return `
     <div class="page-body">
       ${liveTask ? `
-        <div class="card-l2" style="margin-bottom:16px;">
-          <div class="card-header">
+        <div class="eng-section" style="margin-bottom:16px;">
+          <div class="eng-section-head">
             <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
               ${taskStatusTag(liveTask.status)}
               <strong style="font-size:14.5px;">${escapeHtml(liveTask.name)}</strong>
@@ -1475,22 +1501,25 @@ function renderTaskQueue(ctx) {
               ${liveTask.result_receipt_id ? `<button type="button" class="btn btn-sm btn-primary" data-goto-review="${escapeHtml(liveTask.result_receipt_id)}">去人工验收台</button>` : ''}
             </div>
           </div>
-          <div class="card-body">
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <div class="eng-section-body">
+            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;">
               ${deriveTaskSteps(liveTask).map((st, idx) => `
-                <div style="flex:1;min-width:130px;padding:8px 10px;border-radius:var(--r-md);border:1px solid ${st.state === 'error' ? 'var(--c-error)' : st.state === 'active' ? 'var(--c-accent)' : st.state === 'done' ? 'var(--c-success)' : 'var(--c-border)'};background:${st.state === 'active' ? 'rgba(37,99,235,0.06)' : st.state === 'done' ? 'rgba(16,185,129,0.06)' : st.state === 'error' ? 'rgba(239,68,68,0.06)' : 'var(--c-surface-2)'};">
-                  <div class="text-xs font-mono" style="color:${st.state === 'error' ? 'var(--c-error)' : st.state === 'done' ? 'var(--c-success)' : 'var(--c-muted)'};">步骤 ${idx + 1}</div>
-                  <div class="text-xs" style="font-weight:600;margin-top:2px;">${escapeHtml(st.label)}</div>
+                <div class="eng-flow-step is-${st.state === 'error' ? 'warning' : st.state}">
+                  <div class="flex-row" style="gap:6px;">
+                    <span class="eng-step-dot is-${st.state === 'error' ? 'warning' : st.state}"></span>
+                    <span class="font-mono text-xs text-subtle">0${idx + 1}</span>
+                  </div>
+                  <div class="text-xs" style="font-weight:600;color:var(--c-ink);">${escapeHtml(st.label)}</div>
                 </div>
               `).join('')}
             </div>
-            ${liveTask.error_message ? `<div class="text-xs" style="color:var(--c-error);margin-top:8px;">当前阻断：${escapeHtml(liveTask.error_message)}</div>` : ''}
+            ${liveTask.error_message ? `<div class="text-xs" style="color:var(--c-error-ink);margin-top:10px;">当前阻断：${escapeHtml(liveTask.error_message)}</div>` : ''}
           </div>
         </div>
       ` : ''}
 
-      <div class="card-l2">
-        <div class="card-header">
+      <div class="eng-section">
+        <div class="eng-section-head">
           <div class="pill-tabs">
             ${[['all', `全部 (${tasks.length})`], ['running', '执行中'], ['review', '待验收'], ['done', '已结束']].map(([k, l]) => `
               <button type="button" class="pill-tab ${filter === k ? 'active' : ''}" data-tf-tab="${k}">${l}</button>
@@ -1558,11 +1587,11 @@ function renderSandboxesTab(ctx) {
   const sandboxes = ctx.data.sandboxes || [];
   return `
     <div class="page-body">
-      <div class="card-l2">
-        <div class="card-header">
+      <div class="eng-section">
+        <div class="eng-section-head">
           <div>
-            <h3 class="card-title">受管沙箱容器（仅管理 xforge-sbx-* 前缀）</h3>
-            <div class="card-subtitle">自动隔离端口、4 小时超时自动释卡、人工签核通过立即释卡，绝不干扰宿主机已有业务容器</div>
+            <h3 style="font-size:14.5px;font-weight:700;margin:0;color:var(--c-ink);">受管沙箱容器（仅管理 xforge-sbx-* 前缀）</h3>
+            <div class="text-xs text-muted" style="margin-top:2px;">自动隔离端口、4 小时超时自动释卡、人工签核通过立即释卡，绝不干扰宿主机已有业务容器</div>
           </div>
           <button type="button" class="btn btn-primary btn-sm" data-open-sandbox-form="1">${icon('plus', 13)} 手动拉起受管沙箱</button>
         </div>
@@ -2348,93 +2377,97 @@ function renderCompetitorFormSubpage(ctx) {
       </div>
 
       <div class="form-grid-2" style="align-items:start;">
-        <div class="form-section-card">
-          <div class="form-section-head">
+        <div class="eng-section">
+          <div class="eng-section-head">
             <div class="form-section-title"><span class="form-section-num">1</span> 来源类型与原始报告解析</div>
           </div>
-          <div class="field-group">
-            <label class="field-label">报告来源</label>
-            <div class="choice-grid-2">
-              <button type="button" class="choice-card ${f.source_type === 'tester_report' ? 'is-selected' : ''}" data-pick-subform="competitor:source_type:tester_report">
-                <div class="choice-card-title">测试人员提交报告</div>
-                <div class="choice-card-desc">用于记录测试团队实测结果并驱动新一轮优化</div>
-              </button>
-              <button type="button" class="choice-card ${f.source_type === 'competitor' ? 'is-selected' : ''}" data-pick-subform="competitor:source_type:competitor">
-                <div class="choice-card-title">外部竞品引擎实测</div>
-                <div class="choice-card-desc">同硬件同权重下 vLLM / SGLang 等对标基线</div>
-              </button>
+          <div class="eng-section-body flex-col" style="gap:14px;">
+            <div class="field-group">
+              <label class="field-label">报告来源</label>
+              <div class="choice-grid-2">
+                <button type="button" class="choice-card ${f.source_type === 'tester_report' ? 'is-selected' : ''}" data-pick-subform="competitor:source_type:tester_report">
+                  <div class="choice-card-title">测试人员提交报告</div>
+                  <div class="choice-card-desc">记录测试团队实测结果并驱动新一轮优化</div>
+                </button>
+                <button type="button" class="choice-card ${f.source_type === 'competitor' ? 'is-selected' : ''}" data-pick-subform="competitor:source_type:competitor">
+                  <div class="choice-card-title">外部竞品引擎实测</div>
+                  <div class="choice-card-desc">同硬件同权重下 vLLM / SGLang 等对标基线</div>
+                </button>
+              </div>
             </div>
-          </div>
 
-          <div class="field-group">
-            <label class="field-label">引擎名称（点选常用或自定义）</label>
-            <div class="choice-pills" style="margin-bottom:6px;">
-              ${engines.map((eng) => `
-                <button type="button" class="choice-pill ${f.engine === eng ? 'is-selected' : ''}" data-pick-subform="competitor:engine:${escapeHtml(eng)}">${escapeHtml(eng)}</button>
-              `).join('')}
+            <div class="field-group">
+              <label class="field-label">引擎名称（点选常用或自定义）</label>
+              <div class="choice-pills" style="margin-bottom:6px;">
+                ${engines.map((eng) => `
+                  <button type="button" class="choice-pill ${f.engine === eng ? 'is-selected' : ''}" data-pick-subform="competitor:engine:${escapeHtml(eng)}">${escapeHtml(eng)}</button>
+                `).join('')}
+              </div>
+              <input class="input-field" type="text" value="${escapeHtml(f.engine || '')}" placeholder="输入引擎名与版本，如 vLLM 0.33" data-subform="competitor" data-sub-field="engine" />
             </div>
-            <input class="input-field" type="text" value="${escapeHtml(f.engine || '')}" placeholder="输入引擎名与版本，如 vLLM 0.33" data-subform="competitor" data-sub-field="engine" />
-          </div>
 
-          <div class="field-group">
-            <label class="field-label">报告标题 *</label>
-            <input class="input-field" type="text" value="${escapeHtml(f.title || '')}" data-subform="competitor" data-sub-field="title" />
-          </div>
-
-          <div class="field-group">
-            <div class="field-label">
-              <span>粘贴原始报告文本 / Evalith JSON</span>
-              <button type="button" class="btn btn-sm btn-primary" data-parse-tester-report="1">自动提取指标</button>
+            <div class="field-group">
+              <label class="field-label">报告标题 *</label>
+              <input class="input-field" type="text" value="${escapeHtml(f.title || '')}" data-subform="competitor" data-sub-field="title" />
             </div>
-            <textarea class="textarea-field font-mono" rows="5" placeholder="粘贴测试人员发来的 Markdown / 文本 / JSON…" data-subform="competitor" data-sub-field="raw_text">${escapeHtml(f.raw_text || '')}</textarea>
+
+            <div class="field-group">
+              <div class="field-label">
+                <span>粘贴原始报告文本 / Evalith JSON</span>
+                <button type="button" class="btn btn-sm btn-primary" data-parse-tester-report="1">自动提取指标</button>
+              </div>
+              <textarea class="textarea-field font-mono" rows="5" placeholder="粘贴测试人员发来的 Markdown / 文本 / JSON…" data-subform="competitor" data-sub-field="raw_text">${escapeHtml(f.raw_text || '')}</textarea>
+            </div>
           </div>
         </div>
 
-        <div class="form-section-card">
-          <div class="form-section-head">
-            <div class="form-section-title"><span class="form-section-num">2</span> 结构化对标指标</div>
+        <div class="eng-section">
+          <div class="eng-section-head">
+            <div class="form-section-title"><span class="form-section-num">2</span> 结构化对标指标（均可选）</div>
           </div>
-          <div class="form-grid-3">
-            <div class="field-group">
-              <label class="field-label">TTFT P50 (ms)</label>
-              <input class="input-field font-mono" type="number" step="0.1" value="${escapeHtml(String(f.ttft_ms ?? ''))}" data-subform="competitor" data-sub-field="ttft_ms" />
-            </div>
-            <div class="field-group">
-              <label class="field-label">TPOT P50 (ms)</label>
-              <input class="input-field font-mono" type="number" step="0.1" value="${escapeHtml(String(f.tpot_ms ?? ''))}" data-subform="competitor" data-sub-field="tpot_ms" />
-            </div>
-            <div class="field-group">
-              <label class="field-label">峰值吞吐 (tok/s)</label>
-              <input class="input-field font-mono" type="number" step="0.1" value="${escapeHtml(String(f.throughput_tps ?? ''))}" data-subform="competitor" data-sub-field="throughput_tps" />
-            </div>
-          </div>
-          <div class="form-grid-2">
-            <div class="field-group">
-              <label class="field-label">测试上下文长度</label>
-              <div class="choice-pills" style="margin-bottom:6px;">
-                ${[[8192, '8K'], [32768, '32K'], [131072, '128K']].map(([val, lbl]) => `
-                  <button type="button" class="choice-pill ${Number(f.context_len) === val ? 'is-selected' : ''}" data-pick-subform="competitor:context_len:${val}">${lbl}</button>
-                `).join('')}
+          <div class="eng-section-body flex-col" style="gap:14px;">
+            <div class="form-grid-3">
+              <div class="field-group">
+                <label class="field-label">TTFT P50 (ms)</label>
+                <input class="input-field font-mono" type="number" step="0.1" value="${escapeHtml(String(f.ttft_ms ?? ''))}" data-subform="competitor" data-sub-field="ttft_ms" />
               </div>
-              <input class="input-field font-mono" type="number" value="${escapeHtml(String(f.context_len ?? ''))}" data-subform="competitor" data-sub-field="context_len" />
+              <div class="field-group">
+                <label class="field-label">TPOT P50 (ms)</label>
+                <input class="input-field font-mono" type="number" step="0.1" value="${escapeHtml(String(f.tpot_ms ?? ''))}" data-subform="competitor" data-sub-field="tpot_ms" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">峰值吞吐 (tok/s)</label>
+                <input class="input-field font-mono" type="number" step="0.1" value="${escapeHtml(String(f.throughput_tps ?? ''))}" data-subform="competitor" data-sub-field="throughput_tps" />
+              </div>
+            </div>
+            <div class="form-grid-2">
+              <div class="field-group">
+                <label class="field-label">测试上下文长度</label>
+                <div class="choice-pills" style="margin-bottom:6px;">
+                  ${[[8192, '8K'], [32768, '32K'], [131072, '128K']].map(([val, lbl]) => `
+                    <button type="button" class="choice-pill ${f.context_len != null && Number(f.context_len) === val ? 'is-selected' : ''}" data-pick-subform="competitor:context_len:${val}">${lbl}</button>
+                  `).join('')}
+                </div>
+                <input class="input-field font-mono" type="number" placeholder="不限定" value="${f.context_len != null ? escapeHtml(String(f.context_len)) : ''}" data-subform="competitor" data-sub-field="context_len" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">测试并发数</label>
+                <div class="choice-pills" style="margin-bottom:6px;">
+                  ${[1, 16, 32, 64].map((c) => `
+                    <button type="button" class="choice-pill ${f.concurrency != null && Number(f.concurrency) === c ? 'is-selected' : ''}" data-pick-subform="competitor:concurrency:${c}">C=${c}</button>
+                  `).join('')}
+                </div>
+                <input class="input-field font-mono" type="number" placeholder="不限定" value="${f.concurrency != null ? escapeHtml(String(f.concurrency)) : ''}" data-subform="competitor" data-sub-field="concurrency" />
+              </div>
             </div>
             <div class="field-group">
-              <label class="field-label">测试并发数</label>
-              <div class="choice-pills" style="margin-bottom:6px;">
-                ${[1, 16, 32, 64].map((c) => `
-                  <button type="button" class="choice-pill ${Number(f.concurrency) === c ? 'is-selected' : ''}" data-pick-subform="competitor:concurrency:${c}">C=${c}</button>
-                `).join('')}
-              </div>
-              <input class="input-field font-mono" type="number" value="${escapeHtml(String(f.concurrency ?? ''))}" data-subform="competitor" data-sub-field="concurrency" />
+              <label class="field-label">测试诉求 / 优化目标备注</label>
+              <textarea class="textarea-field" rows="3" placeholder="例如：32K 并发 16 时 TPOT 偏高，要求压到 35ms 以内…" data-subform="competitor" data-sub-field="notes">${escapeHtml(f.notes || '')}</textarea>
             </div>
-          </div>
-          <div class="field-group">
-            <label class="field-label">测试诉求 / 优化目标备注</label>
-            <textarea class="textarea-field" rows="3" placeholder="例如：32K 并发 16 时 TPOT 偏高，要求压到 35ms 以内…" data-subform="competitor" data-sub-field="notes">${escapeHtml(f.notes || '')}</textarea>
-          </div>
-          <div class="flex-row" style="justify-content:flex-end;margin-top:6px;">
-            <button type="button" class="btn" data-task-view="campaigns">取消</button>
-            <button type="button" class="btn btn-primary" data-submit-competitor="${escapeHtml(f.campaignId)}">添加到项目对标标尺</button>
+            <div class="flex-row" style="justify-content:flex-end;">
+              <button type="button" class="btn" data-task-view="campaigns">取消</button>
+              <button type="button" class="btn btn-primary" data-submit-competitor="${escapeHtml(f.campaignId)}">添加到项目对标标尺</button>
+            </div>
           </div>
         </div>
       </div>
@@ -2445,11 +2478,16 @@ function renderCompetitorFormSubpage(ctx) {
 function renderRoundFormSubpage(ctx) {
   const f = ctx.ui.roundForm || initRoundForm(ctx, ctx.ui.activeCampaignId || '');
   ctx.ui.roundForm = f;
+  const camp = (ctx.data.campaigns || []).find((c) => c.id === f.campaignId);
+  const rf = camp?.roofline || {};
+  const dec = rf.decodeRoofline || {};
+  const deadEnds = (camp?.rounds || []).filter((r) => r.decision === 'reverted_dead_end' || (r.decision === 'rejected' && r.dead_end_reason));
+
   const ladders = [
-    { id: 'L1', title: 'L1 配置与调度层', desc: '分钟级 · TP/DP 切分、Chunked Prefill、CUDA Graph、KV 池配比' },
-    { id: 'L2', title: 'L2 缓存与存储架构层', desc: '小时级 · 焱融存储外置 KV 池分级卸载、APC 前缀复用、FP8/INT8 KV 量化' },
-    { id: 'L3', title: 'L3 算子与运行时层', desc: '天级 · Kernel 融合、SM120/昇腾定制算子、通信计算重叠、消除 Host 气泡' },
-    { id: 'L4', title: 'L4 算法与系统范式层', desc: '周级 · Speculative Decoding / MTP 突破带宽墙、PD 分离、稀疏注意力' },
+    { id: 'L1', title: 'L1 配置与调度层', desc: '分钟级 · TP/DP 切分、Chunked Prefill、CUDA Graph、KV 配比' },
+    { id: 'L2', title: 'L2 缓存与存储架构层', desc: '小时级 · CPU 内存 / 焱融外置 KV 分级卸载、APC 复用、FP8 KV' },
+    { id: 'L3', title: 'L3 算子与运行时层', desc: '天级 · Kernel 融合、SM120/昇腾定制算子、通信重叠' },
+    { id: 'L4', title: 'L4 算法与系统范式层', desc: '周级 · Speculative Decoding / MTP 突破带宽墙、PD 分离' },
     { id: 'Day0', title: 'Day-0 新模型架构适配', desc: '对齐 HF Eager 逐层参考并编写首个 StepRunner' },
   ];
   return `
@@ -2457,7 +2495,7 @@ function renderRoundFormSubpage(ctx) {
       <div class="subpage-header">
         <div>
           <h2 style="font-size:18px;font-weight:700;margin:0;">开启第 ${f.nextNo || 1} 轮优化</h2>
-          <div class="text-xs text-muted" style="margin-top:3px;">按 L1 → L4 优化梯度明确本轮瓶颈假设与本地 Git 分支，创建后可直接发起快检或正式验收。</div>
+          <div class="text-xs text-muted" style="margin-top:3px;">明确本轮优化梯度、瓶颈假设与本地 Git 分支，创建后可直接发起快检或正式验收。</div>
         </div>
         <div class="flex-row">
           <button type="button" class="btn" data-task-view="campaigns">返回优化项目</button>
@@ -2465,41 +2503,68 @@ function renderRoundFormSubpage(ctx) {
         </div>
       </div>
 
-      <div class="form-section-card" style="max-width:960px;">
-        <div class="field-group">
-          <label class="field-label">选择本轮优化梯度（按投入产出比从低成本到高成本）</label>
-          <div class="choice-grid-3">
-            ${ladders.map((ld) => `
-              <button type="button" class="choice-card ${f.ladder_level === ld.id ? 'is-selected' : ''}" data-pick-subform="round:ladder_level:${ld.id}">
-                <div class="choice-card-title">${escapeHtml(ld.title)}</div>
-                <div class="choice-card-desc">${escapeHtml(ld.desc)}</div>
-              </button>
-            `).join('')}
+      <div style="display:grid;grid-template-columns:minmax(0,1.95fr) minmax(300px,1.05fr);gap:18px;align-items:start;">
+        <div class="eng-section">
+          <div class="eng-section-head">
+            <div class="form-section-title"><span class="form-section-num">1</span> 本轮优化梯度与假设</div>
+          </div>
+          <div class="eng-section-body flex-col" style="gap:14px;">
+            <div class="field-group">
+              <label class="field-label">选择本轮优化梯度（按投入产出比递增）</label>
+              <div class="choice-grid-3">
+                ${ladders.map((ld) => `
+                  <button type="button" class="choice-card ${f.ladder_level === ld.id ? 'is-selected' : ''}" data-pick-subform="round:ladder_level:${ld.id}">
+                    <div class="choice-card-title">${escapeHtml(ld.title)}</div>
+                    <div class="choice-card-desc">${escapeHtml(ld.desc)}</div>
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="field-group">
+                <label class="field-label">本轮优化主题 *</label>
+                <input class="input-field" type="text" value="${escapeHtml(f.title || '')}" placeholder="如：启用 CPU 内存分级卸载 + FP8 KV 突破 128K 并发墙" data-subform="round" data-sub-field="title" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">本地 Git 演化分支（可选）</label>
+                <input class="input-field font-mono" type="text" value="${escapeHtml(f.git_branch || '')}" placeholder="xforge/evolve/sm120-opt" data-subform="round" data-sub-field="git_branch" />
+              </div>
+              <div class="field-group" style="grid-column:span 2;">
+                <label class="field-label">优化假设与瓶颈归因（可选）</label>
+                <textarea class="textarea-field" rows="3" placeholder="说明本轮改动预期解决哪道硬件物理墙、目标将 MBU/MFU 或 TTFT/TPOT 优化多少…" data-subform="round" data-sub-field="hypothesis">${escapeHtml(f.hypothesis || '')}</textarea>
+              </div>
+              <div class="field-group" style="grid-column:span 2;">
+                <label class="field-label">对应 Commit SHA（可选）</label>
+                <input class="input-field font-mono" type="text" value="${escapeHtml(f.git_commit || '')}" placeholder="留空或填本地 git rev-parse HEAD" data-subform="round" data-sub-field="git_commit" />
+              </div>
+            </div>
           </div>
         </div>
 
-        <div class="form-grid-2">
-          <div class="field-group">
-            <label class="field-label">本轮优化主题 *</label>
-            <input class="input-field" type="text" value="${escapeHtml(f.title || '')}" placeholder="如：启用焱融外置 KV Cache 池 + FP8 KV 量化突破 128K 并发墙" data-subform="round" data-sub-field="title" />
+        <!-- 右侧项目上下文与避坑提醒 -->
+        <div class="eng-section" style="position:sticky;top:16px;">
+          <div class="eng-section-head"><h3 style="font-size:14px;font-weight:700;margin:0;">所属项目与历史避坑参考</h3></div>
+          <div class="eng-section-body flex-col" style="gap:12px;font-size:12.5px;">
+            ${camp ? `
+              <div class="eng-soft-block flex-col" style="gap:6px;">
+                <div class="flex-between"><span class="text-muted">优化项目</span><strong>${escapeHtml(camp.name)}</strong></div>
+                <div class="flex-between"><span class="text-muted">当前最佳 TPOT</span><strong class="font-mono">${dec.currentTpotMs != null ? `${dec.currentTpotMs} ms` : '待首测'}</strong></div>
+                <div class="flex-between"><span class="text-muted">硬件实用极限</span><strong class="font-mono">${dec.practicalTpotMs ? `${dec.practicalTpotMs} ms` : '—'}</strong></div>
+                <div class="flex-between"><span class="text-muted">当前 MBU</span><strong class="font-mono">${dec.mbuPct != null ? `${dec.mbuPct}%` : '—'}</strong></div>
+              </div>
+            ` : ''}
+            ${deadEnds.length ? `
+              <div style="padding:9px 11px;border-radius:8px;background:var(--c-error-bg);font-size:12px;color:var(--c-error-ink);line-height:1.5;">
+                <div style="font-weight:600;margin-bottom:4px;">历史无效/回滚记录（避免重复试错）：</div>
+                ${deadEnds.map((de) => `<div>• 第 ${de.round_no} 轮 (${escapeHtml(de.ladder_level)})：${escapeHtml(de.dead_end_reason || de.title)}</div>`).join('')}
+              </div>
+            ` : `<div class="text-xs text-subtle">暂无无效/回滚记录。</div>`}
+            <div style="border-top:1px solid var(--c-border-light, var(--c-border));padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+              <button type="button" class="btn btn-primary" style="width:100%;justify-content:center;" data-submit-round="${escapeHtml(f.campaignId)}">创建第 ${f.nextNo || 1} 轮</button>
+              <button type="button" class="btn" style="width:100%;justify-content:center;" data-task-view="campaigns">取消返回</button>
+            </div>
           </div>
-          <div class="field-group">
-            <label class="field-label">本地 Git 演化分支</label>
-            <input class="input-field font-mono" type="text" value="${escapeHtml(f.git_branch || '')}" placeholder="xforge/evolve/sm120-opt" data-subform="round" data-sub-field="git_branch" />
-          </div>
-          <div class="field-group" style="grid-column:span 2;">
-            <label class="field-label">优化假设与瓶颈归因（针对哪道硬件物理墙？）</label>
-            <textarea class="textarea-field" rows="3" placeholder="说明本轮改动预期解决什么瓶颈、目标将 MBU/MFU 或 TTFT/TPOT 优化多少…" data-subform="round" data-sub-field="hypothesis">${escapeHtml(f.hypothesis || '')}</textarea>
-          </div>
-          <div class="field-group" style="grid-column:span 2;">
-            <label class="field-label">对应 Commit SHA（可选）</label>
-            <input class="input-field font-mono" type="text" value="${escapeHtml(f.git_commit || '')}" placeholder="留空或填本地 git rev-parse HEAD" data-subform="round" data-sub-field="git_commit" />
-          </div>
-        </div>
-
-        <div class="flex-row" style="justify-content:flex-end;">
-          <button type="button" class="btn" data-task-view="campaigns">取消</button>
-          <button type="button" class="btn btn-primary" data-submit-round="${escapeHtml(f.campaignId)}">创建第 ${f.nextNo || 1} 轮</button>
         </div>
       </div>
     </div>

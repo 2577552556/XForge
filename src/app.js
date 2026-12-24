@@ -1087,9 +1087,21 @@ document.addEventListener('click', async (e) => {
       const idx = el.dataset.pickTask.indexOf(':');
       const field = el.dataset.pickTask.slice(0, idx);
       const val = el.dataset.pickTask.slice(idx + 1);
+      if (field === 'campaign_id') {
+        ctx.ui.taskForm = initTaskForm(ctx, { campaign_id: val, task_mode: ctx.ui.taskForm?.task_mode || 'onboarding_baseline' });
+        renderPage();
+        return;
+      }
       const f = ctx.ui.taskForm || initTaskForm(ctx);
       ctx.ui.taskForm = f;
-      f[field] = val;
+      const numFields = new Set(['max_model_len', 'max_seqs']);
+      const toggleOffFields = new Set(['max_model_len', 'max_seqs']);
+      const parsed = numFields.has(field) ? Number(val) : val;
+      if (toggleOffFields.has(field) && f[field] === parsed) {
+        f[field] = null;
+      } else {
+        f[field] = parsed;
+      }
       if (field === 'machine_id') {
         const mw = (ctx.data.weights || []).filter((w) => w.machine_id === val);
         if (mw.length && !mw.some((w) => w.id === f.weight_id)) f.weight_id = mw[0].id;

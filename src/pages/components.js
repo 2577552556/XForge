@@ -37,6 +37,7 @@ const ENV_KIND_LABELS = {
   wheelhouse_archive: 'Wheelhouse 离线包',
   wheelhouse_dir: '本地 Wheelhouse 目录',
   prebuilt_python: '节点预装 Python',
+  docker_image_python: '镜像内置 Python',
 };
 
 function fmtBytes(bytes) {
@@ -284,7 +285,8 @@ function renderOfflineEnvsTab(ctx) {
           <select class="select-ctrl" data-env-deploy-machine="1" aria-label="部署目标算力机">
             ${machines.map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === deployMid ? 'selected' : ''}>部署目标：${escapeHtml(m.name)}</option>`).join('')}
           </select>
-          <button type="button" class="btn btn-sm" data-open-oenv-form="new" data-oenv-kind="prebuilt_python">${icon('plus', 13)} 绑定节点预装 Python / 本地目录</button>
+          <button type="button" class="btn btn-sm" data-open-oenv-form="new" data-oenv-kind="docker_image_python">${icon('plus', 13)} 使用镜像内置 Python</button>
+          <button type="button" class="btn btn-sm" data-open-oenv-form="new" data-oenv-kind="prebuilt_python">${icon('plus', 13)} 绑定节点预装 Python</button>
           <button type="button" class="btn btn-sm btn-primary" data-open-oenv-form="new" data-oenv-kind="wheelhouse_archive">${icon('upload', 13)} 上传 Wheelhouse 离线包</button>
         </div>
       </div>
@@ -293,8 +295,9 @@ function renderOfflineEnvsTab(ctx) {
         title: '尚未配置离线 Python 运行依赖',
         description: '客户服务器断网时，可在此上传包含 pydantic/pyyaml/rich/typer 的 Wheelhouse 压缩包（.tar.gz/.zip），或直接绑定目标算力机上已安装好的 Conda/Venv Python 路径。',
         actionHtml: `
-          <div class="flex-row">
-            <button type="button" class="btn btn-primary" data-open-oenv-form="new" data-oenv-kind="wheelhouse_archive">${icon('upload', 14)} 上传 Wheelhouse 离线包</button>
+          <div class="flex-row flex-wrap">
+            <button type="button" class="btn btn-primary" data-open-oenv-form="new" data-oenv-kind="docker_image_python">${icon('plus', 14)} 使用镜像内置 Python（推荐）</button>
+            <button type="button" class="btn" data-open-oenv-form="new" data-oenv-kind="wheelhouse_archive">${icon('upload', 14)} 上传 Wheelhouse 离线包</button>
             <button type="button" class="btn" data-open-oenv-form="new" data-oenv-kind="prebuilt_python">绑定节点预装 Python</button>
           </div>
         `,

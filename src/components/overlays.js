@@ -1236,19 +1236,24 @@ function buildImageLoadTarDrawer(ctx, d) {
 
 function buildOfflineEnvForm(ctx, d) {
   const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
+  const images = ctx.data.baseImages || [];
+  const initKind = d.kind || 'docker_image_python';
   const f = d.form || {
-    name: '',
-    env_kind: d.kind || 'wheelhouse_archive',
+    name: initKind === 'docker_image_python' && images[0] ? `${images[0].name} 内置 Python` : '',
+    env_kind: initKind,
     target_component: 'evalith',
     python_version: '3.12',
     arch: 'linux_x86_64',
-    machine_id: d.kind === 'prebuilt_python' ? (machines[0]?.id || '') : '',
-    path: '',
+    machine_id: (initKind === 'prebuilt_python' || initKind === 'docker_image_python') ? (machines[0]?.id || '') : '',
+    path: initKind === 'docker_image_python' && images[0] ? images[0].image_uri : '',
     is_default: true,
     notes: '',
     auto_verify: true,
   };
   d.form = f;
+  if ((f.env_kind === 'prebuilt_python' || f.env_kind === 'docker_image_python') && !f.machine_id && machines[0]) {
+    f.machine_id = machines[0].id;
+  }
   const busy = ctx.ui.busyKey === 'upload-oenv';
 
   return {
@@ -1259,23 +1264,24 @@ function buildOfflineEnvForm(ctx, d) {
       <div class="field-group">
         <label class="field-label">依赖方式 *</label>
         <select class="select-ctrl" style="height:40px;" data-form-field="env_kind" data-rerender-drawer="1">
+          <option value="docker_image_python" ${f.env_kind === 'docker_image_python' ? 'selected' : ''}>使用算力机本地 Docker 镜像内置 Python 环境（推荐，零宿主机依赖）</option>
           <option value="wheelhouse_archive" ${f.env_kind === 'wheelhouse_archive' ? 'selected' : ''}>上传 Wheelhouse 离线依赖包（.tar.gz / .zip，可跨节点分发）</option>
           <option value="wheelhouse_dir" ${f.env_kind === 'wheelhouse_dir' ? 'selected' : ''}>登记服务器本地 Wheelhouse 目录或压缩包路径</option>
-          <option value="prebuilt_python" ${f.env_kind === 'prebuilt_python' ? 'selected' : ''}>直接绑定算力机已预装的 Python 解释器路径（如 Conda/Venv）</option>
+          <option value="prebuilt_python" ${f.env_kind === 'prebuilt_python' ? 'selected' : ''}>直接绑定算力机已预装的宿主机 Python 解释器路径（如 Conda/Venv）</option>
         </select>
       </div>
 
       <div class="kv-grid cols-2">
         <div class="field-group">
           <label class="field-label">环境名称 *</label>
-          <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" placeholder="例如：Evalith Py3.12 x86_64 离线包" />
+          <input class="input-field" value="${escapeHtml(f.name)}" data-form-field="name" placeholder="${f.env_kind === 'docker_image_python' ? '例如：XEngine SM120 镜像内置 Python' : '例如：Evalith Py3.12 x86_64 离线包'}" />
         </div>
         <div class="field-group">
           <label class="field-label">适用组件</label>
           <select class="select-ctrl" style="height:40px;" data-form-field="target_component">
             <option value="evalith" ${f.target_component === 'evalith' ? 'selected' : ''}>Evalith 评测裁判（pydantic/yaml/rich/typer）</option>
             <option value="xengine_tools" ${f.target_component === 'xengine_tools' ? 'selected' : ''}>XEngine 辅助工具</option>
-            <option value="general" ${f.target_component === 'general' ? 'selected' : ''}>通用离线 Wheelhouse</option>
+            <option value="general" ${f.target_component === 'general' ? 'selected' : ''}>通用离线环境</option>
           </select>
         </div>
       </div>
@@ -1299,6 +1305,27 @@ function buildOfflineEnvForm(ctx, d) {
           <label class="field-label">选择 Wheelhouse 离线包 (.tar.gz / .zip) *</label>
           <input type="file" id="oenv-upload-file" class="input-field" style="padding:8px;" accept=".tar.gz,.tgz,.tar,.zip" />
           <span class="field-help">制作方法（在任意同架构联网机执行）：<code>pip download -d wheelhouse "pydantic>=2.7,<3" "pyyaml>=6.0" "rich>=13.7" "typer>=0.12" && tar -czf evalith-wheels.tar.gz wheelhouse</code></span>
+        </div>
+      ` : f.env_kind === 'docker_image_python' ? `
+        <div class="field-group">
+          <label class="field-label">所在算力机 *</label>
+          <select class="select-ctrl" style="height:40px;" data-form-field="machine_id">
+            ${machines.map((m) => `<option value="${escapeHtml(m.id)}" ${f.machine_id === m.id ? 'selected' : ''}>算力机：${escapeHtml(m.name)} (${escapeHtml(m.backend)})</option>`).join('')}
+          </select>
+        </div>
+        ${images.length > 0 ? `
+          <div class="field-group">
+            <label class="field-label">快速选择已登记基础镜像</label>
+            <select class="select-ctrl" style="height:40px;" data-form-field="path" data-rerender-drawer="1">
+              <option value="${escapeHtml(f.path)}">— 可从下方直接选用，或在下方输入框手动填写 —</option>
+              ${images.map((im) => `<option value="${escapeHtml(im.image_uri)}" ${f.path === im.image_uri ? 'selected' : ''}>${escapeHtml(im.name)} (${escapeHtml(im.image_uri)})</option>`).join('')}
+            </select>
+          </div>
+        ` : ''}
+        <div class="field-group">
+          <label class="field-label">Docker 镜像名（可选附加 ::python路径）*</label>
+          <input class="input-field font-mono" value="${escapeHtml(f.path)}" data-form-field="path" placeholder="例如：xengine:v1.7.4-agentic-sm120 或 image:tag::/opt/venv/bin/python" />
+          <span class="field-help">默认调用镜像内 <code>python3</code>；若需指定镜像内特定路径请用 <code>镜像名::/path/to/python</code>。部署时将在目标机生成轻量 <code>docker run --rm --network host</code> 代理脚本，彻底免除宿主机 Python 依赖。</span>
         </div>
       ` : `
         <div class="field-group">

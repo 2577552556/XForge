@@ -481,7 +481,7 @@ class LoadDockerTarRequest(BaseModel):
 
 class OfflineEnvCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=140)
-    env_kind: str = Field("wheelhouse_dir", pattern="^(wheelhouse_archive|wheelhouse_dir|prebuilt_python)$")
+    env_kind: str = Field("wheelhouse_dir", pattern="^(wheelhouse_archive|wheelhouse_dir|prebuilt_python|docker_image_python)$")
     target_component: str = Field("evalith", pattern="^(evalith|xengine_tools|general)$")
     python_version: str = "3.12"
     arch: str = "linux_x86_64"
@@ -494,7 +494,7 @@ class OfflineEnvCreate(BaseModel):
 
 class OfflineEnvUpdate(BaseModel):
     name: str | None = None
-    env_kind: str | None = Field(None, pattern="^(wheelhouse_archive|wheelhouse_dir|prebuilt_python)$")
+    env_kind: str | None = Field(None, pattern="^(wheelhouse_archive|wheelhouse_dir|prebuilt_python|docker_image_python)$")
     target_component: str | None = Field(None, pattern="^(evalith|xengine_tools|general)$")
     python_version: str | None = None
     arch: str | None = None

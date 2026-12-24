@@ -340,14 +340,108 @@ docker images --format "{{{{.Repository}}}}:{{{{.Tag}}}}|{{{{.Size}}}}"
     return True, items, ""
 
 
+def _parse_docker_python_spec(raw_path: str) -> tuple[str, str]:
+    """Parse '<image_uri>' or '<image_uri>::<python_bin>' into (image_uri, python_bin)."""
+    raw = (raw_path or "").strip()
+    if "::" in raw:
+        img, py_bin = raw.split("::", 1)
+        return img.strip(), (py_bin.strip() or "python3")
+    return raw, "python3"
+
+
 def inspect_offline_env(env_row: dict[str, Any], machine: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Verify an offline Python wheelhouse archive/directory or a prebuilt Python interpreter."""
+    """Verify an offline Python wheelhouse archive/directory, prebuilt Python, or Docker image Python."""
     kind = env_row.get("env_kind") or "wheelhouse_archive"
     raw_path = (env_row.get("path") or "").strip()
     if not raw_path:
         return {"ok": False, "size_bytes": 0, "sha256": "", "package_count": 0, "packages_summary": "", "detail": "路径为空"}
 
     required_pkgs = ("pydantic", "pyyaml", "rich", "typer")
+
+    if kind == "docker_image_python":
+        if not machine:
+            return {"ok": False, "size_bytes": 0, "sha256": "", "package_count": 0, "packages_summary": "", "detail": "镜像内置 Python 环境必须指定所属算力机"}
+        if machine.get("auth_status") == "forbidden":
+            return {"ok": False, "size_bytes": 0, "sha256": "", "package_count": 0, "packages_summary": "", "detail": "目标算力机禁止使用"}
+        image_uri, py_bin = _parse_docker_python_spec(raw_path)
+        if not image_uri:
+            return {"ok": False, "size_bytes": 0, "sha256": "", "package_count": 0, "packages_summary": "", "detail": "Docker 镜像名称为空"}
+        py_probe = (
+            "import sys, json; mods=[]; "
+            "exec('for m in (\"pydantic\",\"yaml\",\"rich\",\"typer\"):\\n try: __import__(m); mods.append(m)\\n except Exception: pass'); "
+            "print(json.dumps({'py': f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}', 'ok311': sys.version_info >= (3,11), 'mods': mods}))"
+        )
+        cmd = (
+            f"docker image inspect {shlex.quote(image_uri)} >/dev/null 2>&1 || {{ echo '__IMG_MISSING__'; exit 12; }}; "
+            f"docker run --rm --entrypoint {shlex.quote(py_bin)} {shlex.quote(image_uri)} -c {shlex.quote(py_probe)}"
+        )
+        ok, out, err = _run_remote_or_local(machine, cmd, timeout_s=35)
+        if "__IMG_MISSING__" in (out or ""):
+            return {"ok": False, "size_bytes": 0, "sha256": "", "package_count": 0, "packages_summary": "", "detail": f"目标机本地未找到镜像：{image_uri}"}
+        if not ok or not out.strip():
+            return {"ok": False, "size_bytes": 0, "sha256": "", "package_count": 0, "packages_summary": "", "detail": f"在镜像 {image_uri} 内执行 {py_bin} 失败：{(err or out)[-260:]}"}
+        try:
+            import json as _json
+            info = _json.loads(out.splitlines()[-1])
+        except Exception as exc:
+            return {"ok": False, "size_bytes": 0, "sha256": "", "package_count": 0, "packages_summary": "", "detail": f"解析镜像 Python 探针输出失败：{exc}"}
+        mods = info.get("mods") or []
+        ok311 = bool(info.get("ok311"))
+        py_ver = info.get("py") or ""
+        missing = [m for m in ("pydantic", "yaml", "rich", "typer") if m not in mods]
+        if env_row.get("target_component") != "evalith" and ok311:
+            return {
+                "ok": True,
+                "size_bytes": 0,
+                "sha256": "",
+                "package_count": len(mods),
+                "packages_summary": f"Docker({image_uri}) · Python {py_ver}",
+                "detail": f"镜像 {image_uri} 内置 Python {py_ver} 可用（{py_bin}）",
+            }
+        if ok311 and not missing:
+            return {
+                "ok": True,
+                "size_bytes": 0,
+                "sha256": "",
+                "package_count": len(mods),
+                "packages_summary": f"Docker({image_uri}) · Py {py_ver} · 已就绪: {', '.join(mods)}",
+                "detail": f"镜像 {image_uri} 内置 Python {py_ver} 离线校验通过（Evalith 4 项依赖齐备）",
+            }
+        return {
+            "ok": False,
+            "size_bytes": 0,
+            "sha256": "",
+            "package_count": len(mods),
+            "packages_summary": f"Docker({image_uri}) · Py {py_ver} · 缺失: {', '.join(missing) or 'Python<3.11'}",
+            "detail": f"镜像 {image_uri} 内置 Python {py_ver} 不满足 Evalith 要求（需 >=3.11 且包含 pydantic/yaml/rich/typer，当前缺失：{', '.join(missing) or '版本过低'}）",
+        }
+
+    if kind == "docker_image_python":
+        chk = inspect_offline_env(env_row, target_machine)
+        if not chk.get("ok"):
+            return False, "", chk.get("detail") or "镜像内置 Python 校验失败"
+        image_uri, py_bin = _parse_docker_python_spec(raw_path)
+        wrapper = f"{root}/evalith-docker-python.sh"
+        marker = f"{root}/evalith-python.path"
+        wrapper_body = (
+            "#!/usr/bin/env bash\n"
+            "set -e\n"
+            "ENV_ARGS=()\n"
+            'if [ -n "${PYTHONPATH:-}" ]; then ENV_ARGS+=(-e "PYTHONPATH=${PYTHONPATH}"); fi\n'
+            f"exec docker run --rm --network host -v {shlex.quote(root)}:{shlex.quote(root)} "
+            '"${ENV_ARGS[@]}" '
+            f"--entrypoint {shlex.quote(py_bin)} {shlex.quote(image_uri)} \"$@\"\n"
+        )
+        setup_cmd = (
+            f"cat <<'__XFORGE_EOF__' > {shlex.quote(wrapper)}\n"
+            f"{wrapper_body}"
+            "__XFORGE_EOF__\n"
+            f"chmod +x {shlex.quote(wrapper)} && printf '%s\\n' {shlex.quote(wrapper)} > {shlex.quote(marker)} && echo OK"
+        )
+        ok, out, err = _run_remote_or_local(target_machine, setup_cmd, timeout_s=20)
+        if not ok or "OK" not in out:
+            return False, "", f"写入镜像 Python 代理脚本失败：{(err or out)[-260:]}"
+        return True, wrapper, f"已将 {target_machine['name']} 的 Evalith 离线运行环境绑定为镜像内置 Python：{image_uri} ({py_bin})"
 
     if kind == "prebuilt_python":
         if not machine:
@@ -490,6 +584,33 @@ def deploy_offline_env_to_machine(
 
     kind = env_row.get("env_kind") or "wheelhouse_archive"
     raw_path = (env_row.get("path") or "").strip()
+
+    if kind == "docker_image_python":
+        chk = inspect_offline_env(env_row, target_machine)
+        if not chk.get("ok"):
+            return False, "", chk.get("detail") or "镜像内置 Python 校验失败"
+        image_uri, py_bin = _parse_docker_python_spec(raw_path)
+        wrapper = f"{root}/evalith-docker-python.sh"
+        marker = f"{root}/evalith-python.path"
+        wrapper_body = (
+            "#!/usr/bin/env bash\n"
+            "set -e\n"
+            "ENV_ARGS=()\n"
+            'if [ -n "${PYTHONPATH:-}" ]; then ENV_ARGS+=(-e "PYTHONPATH=${PYTHONPATH}"); fi\n'
+            f"exec docker run --rm --network host -v {shlex.quote(root)}:{shlex.quote(root)} "
+            '"${ENV_ARGS[@]}" '
+            f"--entrypoint {shlex.quote(py_bin)} {shlex.quote(image_uri)} \"$@\"\n"
+        )
+        setup_cmd = (
+            f"cat <<'__XFORGE_EOF__' > {shlex.quote(wrapper)}\n"
+            f"{wrapper_body}"
+            "__XFORGE_EOF__\n"
+            f"chmod +x {shlex.quote(wrapper)} && printf '%s\\n' {shlex.quote(wrapper)} > {shlex.quote(marker)} && echo OK"
+        )
+        ok, out, err = _run_remote_or_local(target_machine, setup_cmd, timeout_s=20)
+        if not ok or "OK" not in out:
+            return False, "", f"写入镜像 Python 代理脚本失败：{(err or out)[-260:]}"
+        return True, wrapper, f"已将 {target_machine['name']} 的 Evalith 离线运行环境绑定为镜像内置 Python：{image_uri} ({py_bin})"
 
     if kind == "prebuilt_python":
         chk = inspect_offline_env(env_row, target_machine)

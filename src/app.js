@@ -12,7 +12,7 @@ import { renderMachines } from './pages/machines.js';
 import { renderReleases } from './pages/releases.js';
 import { renderReports } from './pages/reports.js';
 import { PRESET_PROMPTS, renderReview } from './pages/review.js';
-import { initTaskForm, MODE_CARDS, renderTasks } from './pages/tasks.js';
+import { initCampaignForm, initCompetitorForm, initRoundForm, initTaskForm, MODE_CARDS, renderTasks } from './pages/tasks.js';
 import { renderWeights } from './pages/weights.js';
 
 const NAV_GROUPS = [
@@ -340,7 +340,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -931,7 +931,68 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
-    // Optimization Campaigns, Roofline Physics, Rounds & External Test Reports
+    // Enumerated choice card/pill pickers for full-width subpages
+    if (el.dataset.pickSubform) {
+      const parts = el.dataset.pickSubform.split(':');
+      const formKey = parts[0];
+      const field = parts[1];
+      const val = parts.slice(2).join(':');
+      const target = formKey === 'campaign'
+        ? ctx.ui.campaignForm
+        : formKey === 'competitor'
+          ? ctx.ui.competitorForm
+          : ctx.ui.roundForm;
+      if (target) {
+        const numericFields = new Set(['target_gpu_count', 'target_context_len', 'target_concurrency', 'context_len', 'concurrency']);
+        target[field] = numericFields.has(field) ? Number(val) : val;
+        if (formKey === 'campaign' && field === 'machine_id') {
+          const mw = (ctx.data.weights || []).filter((w) => w.machine_id === val);
+          if (mw.length && !mw.some((w) => w.id === target.weight_id)) {
+            target.weight_id = mw[0].id;
+            if (target.editId === 'new') target.name = `${mw[0].name} 性能优化`;
+          }
+          const m = (ctx.data.machines || []).find((x) => x.id === val);
+          const freeGpu = (m?.lastProbe?.gpus || []).find((g) => (g.memUsedMiB || 0) < 4096);
+          if (freeGpu) target.gpu_indices = String(freeGpu.index);
+        }
+        if (formKey === 'campaign' && field === 'weight_id' && target.editId === 'new') {
+          const w = (ctx.data.weights || []).find((x) => x.id === val);
+          if (w) target.name = `${w.name} 性能优化`;
+        }
+        if (formKey === 'campaign' && field === 'target_gpu_count') {
+          const cnt = Math.max(1, Number(val) || 1);
+          const m = (ctx.data.machines || []).find((x) => x.id === target.machine_id);
+          const freeGpus = (m?.lastProbe?.gpus || []).filter((g) => (g.memUsedMiB || 0) < 4096).slice(0, cnt);
+          if (freeGpus.length === cnt) target.gpu_indices = freeGpus.map((g) => g.index).join(',');
+        }
+        renderPage();
+      }
+      return;
+    }
+    if (el.dataset.pickTask) {
+      const idx = el.dataset.pickTask.indexOf(':');
+      const field = el.dataset.pickTask.slice(0, idx);
+      const val = el.dataset.pickTask.slice(idx + 1);
+      const f = ctx.ui.taskForm || initTaskForm(ctx);
+      ctx.ui.taskForm = f;
+      f[field] = val;
+      if (field === 'machine_id') {
+        const mw = (ctx.data.weights || []).filter((w) => w.machine_id === val);
+        if (mw.length && !mw.some((w) => w.id === f.weight_id)) f.weight_id = mw[0].id;
+        const m = (ctx.data.machines || []).find((x) => x.id === val);
+        const freeGpu = (m?.lastProbe?.gpus || []).find((g) => (g.memUsedMiB || 0) < 4096);
+        if (freeGpu) f.gpu_indices = String(freeGpu.index);
+      }
+      if (field === 'weight_id' && !f.nameTouched) {
+        const w = (ctx.data.weights || []).find((x) => x.id === val);
+        const mc = MODE_CARDS.find((c) => c.id === f.task_mode);
+        if (w && mc) f.name = `${w.name} · ${mc.defaultNameSuffix}`;
+      }
+      renderPage();
+      return;
+    }
+
+    // Optimization Campaigns, Roofline Physics, Rounds & External Test Reports (Full-Width Subpages)
     if (el.dataset.selectCampaign) {
       ctx.ui.activeCampaignId = el.dataset.selectCampaign;
       ctx.ui.taskView = 'campaigns';
@@ -940,12 +1001,15 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (el.dataset.openCampaignForm) {
-      ctx.ui.drawer = { type: 'campaign-form', id: el.dataset.openCampaignForm, trigger: el.dataset.campaignTrigger || 'initial_onboarding' };
-      renderOverlays(ctx);
+      ctx.ui.campaignForm = initCampaignForm(ctx, el.dataset.openCampaignForm, el.dataset.campaignTrigger || 'initial_onboarding');
+      ctx.ui.taskView = 'campaign-form';
+      ctx.ui.drawer = null;
+      if (ctx.ui.route !== 'tasks') navigate('tasks', null);
+      else renderPage();
       return;
     }
     if (el.dataset.submitCampaign) {
-      const f = ctx.ui.drawer?.form;
+      const f = ctx.ui.campaignForm || ctx.ui.drawer?.form;
       if (!f?.name?.trim() || !f?.machine_id || !f?.weight_id) { showToast('请填写项目名称、算力机器与模型权重', 'warning'); return; }
       const numOrNull = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
       const payload = {
@@ -985,6 +1049,7 @@ document.addEventListener('click', async (e) => {
         saved = await api.updateCampaign(el.dataset.submitCampaign, payload);
       }
       ctx.ui.drawer = null;
+      ctx.ui.campaignForm = null;
       ctx.ui.activeCampaignId = saved.id;
       ctx.ui.taskView = 'campaigns';
       await reloadBootstrap(true);
@@ -992,12 +1057,15 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (el.dataset.openCompetitorForm) {
-      ctx.ui.drawer = { type: 'competitor-form', campaignId: el.dataset.openCompetitorForm };
-      renderOverlays(ctx);
+      ctx.ui.competitorForm = initCompetitorForm(el.dataset.openCompetitorForm);
+      ctx.ui.taskView = 'competitor-form';
+      ctx.ui.drawer = null;
+      if (ctx.ui.route !== 'tasks') navigate('tasks', null);
+      else renderPage();
       return;
     }
     if (el.dataset.parseTesterReport) {
-      const f = ctx.ui.drawer?.form;
+      const f = ctx.ui.competitorForm || ctx.ui.drawer?.form;
       if (!f?.raw_text?.trim()) { showToast('请先粘贴测试报告内容', 'warning'); return; }
       const res = await api.parseTesterReport(f.raw_text);
       const p = res.parsed || {};
@@ -1007,12 +1075,12 @@ document.addEventListener('click', async (e) => {
       if (p.throughput_tps != null) f.throughput_tps = p.throughput_tps;
       if (p.context_len != null) f.context_len = p.context_len;
       if (p.concurrency != null) f.concurrency = p.concurrency;
-      renderOverlays(ctx);
+      renderPage();
       showToast(Object.keys(p).length ? `已自动提取 ${Object.keys(p).length} 项指标，可复核后保存` : '未识别到标准数值字段，请手动填写', Object.keys(p).length ? 'success' : 'info');
       return;
     }
     if (el.dataset.submitCompetitor) {
-      const f = ctx.ui.drawer?.form;
+      const f = ctx.ui.competitorForm || ctx.ui.drawer?.form;
       if (!f?.title?.trim()) { showToast('请填写报告标题', 'warning'); return; }
       const numOrNull = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
       await api.addCampaignCompetitor(el.dataset.submitCompetitor, {
@@ -1028,6 +1096,8 @@ document.addEventListener('click', async (e) => {
         raw_text: (f.raw_text || '').trim(),
       });
       ctx.ui.drawer = null;
+      ctx.ui.competitorForm = null;
+      ctx.ui.taskView = 'campaigns';
       await reloadBootstrap(true);
       showToast('已添加到项目对标标尺并重算差距分析', 'success');
       return;
@@ -1040,12 +1110,15 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (el.dataset.openRoundForm) {
-      ctx.ui.drawer = { type: 'round-form', campaignId: el.dataset.openRoundForm };
-      renderOverlays(ctx);
+      ctx.ui.roundForm = initRoundForm(ctx, el.dataset.openRoundForm);
+      ctx.ui.taskView = 'round-form';
+      ctx.ui.drawer = null;
+      if (ctx.ui.route !== 'tasks') navigate('tasks', null);
+      else renderPage();
       return;
     }
     if (el.dataset.submitRound) {
-      const f = ctx.ui.drawer?.form;
+      const f = ctx.ui.roundForm || ctx.ui.drawer?.form;
       if (!f?.title?.trim()) { showToast('请填写本轮优化主题', 'warning'); return; }
       const lvl = f.ladder_level || 'L1';
       const typeMap = { Baseline: 'onboarding_baseline', L1: 'l1_config', L2: 'l2_cache_storage', L3: 'l3_kernel_runtime', L4: 'l4_algorithm', Day0: 'day0_bringup' };
@@ -1058,6 +1131,8 @@ document.addEventListener('click', async (e) => {
         git_commit: (f.git_commit || '').trim(),
       });
       ctx.ui.drawer = null;
+      ctx.ui.roundForm = null;
+      ctx.ui.taskView = 'campaigns';
       await reloadBootstrap(true);
       showToast('已开启新一轮优化记录，可直接发起快检或正式验收', 'success');
       return;
@@ -1648,6 +1723,14 @@ document.addEventListener('input', (e) => {
   if (t.dataset.taskField && ctx.ui.taskForm) {
     ctx.ui.taskForm[t.dataset.taskField] = t.value;
     if (t.dataset.taskField === 'name') ctx.ui.taskForm.nameTouched = true;
+  }
+  if (t.dataset.subform && t.dataset.subField) {
+    const sf = t.dataset.subform === 'campaign'
+      ? ctx.ui.campaignForm
+      : t.dataset.subform === 'competitor'
+        ? ctx.ui.competitorForm
+        : ctx.ui.roundForm;
+    if (sf) sf[t.dataset.subField] = t.value;
   }
 });
 

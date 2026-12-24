@@ -153,19 +153,31 @@ export function renderMachines(ctx) {
             </div>
           `}
         </div>
-      ` : tab === 'matrix' ? `
+      ` : tab === 'matrix' ? (() => {
+        const xeMeta = (ctx.data.catalogMeta || {}).xengine || {};
+        const busyXe = ctx.ui.busyKey === 'catalog:xengine';
+        const srcText = xeMeta.status === 'ok'
+          ? `本地检测：${xeMeta.localPath}${xeMeta.sourceFile ? ` / ${xeMeta.sourceFile}` : ''} · ${fmtDate(xeMeta.detectedAt)}`
+          : (xeMeta.message || '尚未检测到本地 XEngine 代码');
+        return `
         <div class="card-l2">
           <div class="panel-layer2">
-            <div class="filter-left">
-              <div class="search-box" style="width:320px;">
+            <div class="filter-left flex-wrap">
+              <div class="search-box" style="width:300px;">
                 ${icon('search', 15)}
                 <input type="search" class="search-input" placeholder="检索 backend、model_type、Runner、精度…" value="${escapeHtml(ctx.ui.matrixQuery || '')}" data-matrix-search="1" />
               </div>
+              <span class="text-xs text-subtle font-mono truncate" style="max-width:460px;" title="${escapeHtml(srcText)}">${escapeHtml(srcText)}</span>
             </div>
             <div class="filter-right">
-              <span class="text-xs text-subtle font-mono">来源：XEngine/docs/guides/support-matrix.md (${filteredMatrix.length}/${matrix.length})</span>
+              <button type="button" class="btn btn-sm" ${busyXe ? 'disabled' : ''} data-refresh-local-catalog="xengine">${icon('refresh', 13)} ${busyXe ? '检测中…' : '重新检测本地代码'}</button>
             </div>
           </div>
+          ${matrix.length === 0 ? emptyState({
+            title: '未检测到本地 XEngine 支持矩阵',
+            description: xeMeta.message || '请先在「组件与环境」登记本地 XEngine 目录或上传离线源码包，然后点击重新检测。',
+            actionHtml: `<div class="flex-row"><button type="button" class="btn btn-primary" data-nav="components">前往「组件与环境」导入本地代码</button><button type="button" class="btn" data-refresh-local-catalog="xengine">重新检测</button></div>`,
+          }) : `
           <div class="table-scroll">
             <table class="data-table">
               <thead>
@@ -185,10 +197,30 @@ export function renderMachines(ctx) {
                 `).join('')}
               </tbody>
             </table>
-          </div>
+          </div>`}
         </div>
-      ` : `
+      `;
+      })() : (() => {
+        const evMeta = (ctx.data.catalogMeta || {}).evolith || {};
+        const busyEv = ctx.ui.busyKey === 'catalog:evolith';
+        const srcText = evMeta.status === 'ok'
+          ? `本地检测：${evMeta.localPath} / profiles/*.json · ${fmtDate(evMeta.detectedAt)}`
+          : (evMeta.message || '尚未检测到本地 Evolith 代码');
+        return `
         <div class="card-l2">
+          <div class="panel-layer2">
+            <div class="filter-left">
+              <span class="text-xs text-subtle font-mono truncate" style="max-width:600px;" title="${escapeHtml(srcText)}">${escapeHtml(srcText)}</span>
+            </div>
+            <div class="filter-right">
+              <button type="button" class="btn btn-sm" ${busyEv ? 'disabled' : ''} data-refresh-local-catalog="evolith">${icon('refresh', 13)} ${busyEv ? '检测中…' : '重新检测本地代码'}</button>
+            </div>
+          </div>
+          ${profiles.length === 0 ? emptyState({
+            title: '未检测到本地 Evolith Profiles',
+            description: evMeta.message || '请先在「组件与环境」登记本地 Evolith 目录或上传离线源码包，然后点击重新检测。',
+            actionHtml: `<div class="flex-row"><button type="button" class="btn btn-primary" data-nav="components">前往「组件与环境」导入本地代码</button><button type="button" class="btn" data-refresh-local-catalog="evolith">重新检测</button></div>`,
+          }) : `
           <div class="table-scroll">
             <table class="data-table">
               <thead><tr><th>Profile</th><th>硬件</th><th>模型族</th><th>Backend</th><th>Dockerfile</th><th>投机解码</th></tr></thead>
@@ -205,9 +237,10 @@ export function renderMachines(ctx) {
                 `).join('')}
               </tbody>
             </table>
-          </div>
+          </div>`}
         </div>
-      `}
+      `;
+      })()}
     </div>
   `;
 }

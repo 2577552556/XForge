@@ -332,9 +332,12 @@ function renderTaskCreateSubpage(ctx) {
                 <div class="field-group">
                   <label class="field-label">评测套件 (Suite) *</label>
                   <select class="select-ctrl" style="height:40px;" data-task-field="suite_id">
-                    ${suites.map((s) => `<option value="${escapeHtml(s.id)}" ${f.suite_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)} · ${s.gates}G/${s.scenarios}S</option>`).join('')}
+                    ${suites.length ? suites.map((s) => `<option value="${escapeHtml(s.id)}" ${f.suite_id === s.id ? 'selected' : ''}>${escapeHtml(s.name)} · ${s.gates}G/${s.scenarios}S</option>`).join('') : '<option value="">未检测到本地 Evalith 套件（请先导入本地 Evalith）</option>'}
                   </select>
-                  ${selSuite ? `<span class="field-help">${escapeHtml(selSuite.description)}</span>` : ''}
+                  <div class="flex-between" style="gap:8px;margin-top:4px;">
+                    <span class="field-help">${selSuite ? escapeHtml(selSuite.description) : escapeHtml(((ctx.data.catalogMeta || {}).evalith || {}).message || '直接从本地 Evalith 代码 builtin_suites/*.json 检测')}</span>
+                    <button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'catalog:evalith' ? 'disabled' : ''} data-refresh-local-catalog="evalith">${icon('refresh', 12)} 重检本地套件</button>
+                  </div>
                 </div>
                 ${f.task_mode === 'candidate_verify' ? `
                   <div class="field-group">

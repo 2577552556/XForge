@@ -40,6 +40,7 @@ async function uploadBinary(path, file) {
 
 export const api = {
   bootstrap: () => request('GET', '/api/bootstrap'),
+  refreshLocalCatalog: (component = 'all') => request('POST', '/api/local-catalog/refresh', { component }),
 
   // 1. Compute Machines
   createMachine: (payload) => request('POST', '/api/machines', payload),

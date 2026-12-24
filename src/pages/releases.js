@@ -184,7 +184,18 @@ function renderImageReleasesTab(ctx) {
     </div>
 
     <div class="card-l2">
-      <div class="card-header"><h2 class="card-title">XEngine 真实后端 Dockerfile 清单 (${dockerfiles.length})</h2></div>
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">XEngine 真实后端 Dockerfile 清单 (${dockerfiles.length})</h2>
+          <p class="card-subtitle font-mono">${escapeHtml(((ctx.data.catalogMeta || {}).xengine || {}).status === 'ok' ? `本地检测：${ctx.data.catalogMeta.xengine.localPath}/deploy/docker/` : (((ctx.data.catalogMeta || {}).xengine || {}).message || '未检测到本地 XEngine 代码目录'))}</p>
+        </div>
+        <button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'catalog:xengine' ? 'disabled' : ''} data-refresh-local-catalog="xengine">${icon('refresh', 13)} ${ctx.ui.busyKey === 'catalog:xengine' ? '检测中…' : '重新检测本地代码'}</button>
+      </div>
+      ${dockerfiles.length === 0 ? emptyState({
+        title: '未检测到本地 XEngine Dockerfile',
+        description: '请先在「组件与环境」登记本地 XEngine 目录或上传离线包，系统将自动扫描 deploy/docker/Dockerfile.*。',
+        actionHtml: `<button type="button" class="btn btn-primary" data-nav="components">前往「组件与环境」</button>`,
+      }) : `
       <div class="table-scroll">
         <table class="data-table">
           <thead><tr><th>Dockerfile</th><th>后端</th><th>首条 FROM 基础镜像</th><th class="col-num">行数</th><th class="col-actions">命令</th></tr></thead>
@@ -203,7 +214,7 @@ function renderImageReleasesTab(ctx) {
             }).join('')}
           </tbody>
         </table>
-      </div>
+      </div>`}
     </div>
   `;
 }

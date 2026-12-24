@@ -73,6 +73,8 @@ const ctx = {
     supportMatrix: [],
     profiles: [],
     dockerfiles: [],
+    catalogMeta: {},
+    catalogUpdatedAt: null,
   },
   ui: {
     loaded: false,
@@ -296,12 +298,35 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-task-view],[data-tf-tab],[data-open-task-form],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-task-view],[data-tf-tab],[data-open-task-form],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
     if (el.dataset.nav) { navigate(el.dataset.nav); return; }
     if (el.dataset.reloadAll) { await reloadBootstrap(); showToast('已刷新服务端最新数据', 'info'); return; }
+    if (el.dataset.refreshLocalCatalog) {
+      const comp = el.dataset.refreshLocalCatalog;
+      await withBusy(`catalog:${comp}`, async () => {
+        const res = await api.refreshLocalCatalog(comp);
+        await reloadBootstrap();
+        const m = (res.catalogMeta || {})[comp];
+        if (comp !== 'all' && m && m.status !== 'ok') {
+          showToast(m.message || '未检测到本地代码目录', 'warning', 4500);
+        } else {
+          showToast(
+            comp === 'xengine'
+              ? `已重新检测本地 XEngine：支持矩阵 ${res.supportMatrixCount} 条 · Dockerfile ${res.dockerfilesCount} 个`
+              : comp === 'evolith'
+                ? `已重新检测本地 Evolith：Profiles ${res.profilesCount} 条`
+                : comp === 'evalith'
+                  ? `已重新检测本地 Evalith：内置套件 ${res.evalithSuitesCount} 套`
+                  : `已重新检测本地全部组件代码`,
+            'success',
+          );
+        }
+      });
+      return;
+    }
     if (el.dataset.closeOverlay) {
       if (el.dataset.closeOverlay === 'modal') ctx.ui.modal = null;
       else ctx.ui.drawer = null;

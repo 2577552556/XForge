@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import json
 import shlex
+import subprocess
 import tarfile
 import zipfile
 from pathlib import Path
@@ -215,7 +216,56 @@ def parse_suite_entry(filename: str, text: str) -> dict[str, Any] | None:
 # Readers for (1) local directory, (2) local archive, (3) remote machine dir
 # ---------------------------------------------------------------------------
 
-def _scan_xengine_dir(root: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+def _git_pick_ref(root: Path, preferred_ref: str = "") -> str | None:
+    if not ((root / ".git").exists() or (root / "HEAD").is_file()):
+        return None
+    candidates = [r for r in (preferred_ref, "HEAD", "refs/heads/main", "refs/heads/master", "FETCH_HEAD") if r]
+    for ref in candidates:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()
+        except Exception:
+            continue
+    return None
+
+
+def _git_show_file(root: Path, ref: str, rel_path: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "show", f"{ref}:{rel_path}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            return proc.stdout
+    except Exception:
+        pass
+    return ""
+
+
+def _git_list_dir(root: Path, ref: str, rel_dir: str) -> list[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "ls-tree", "--name-only", ref, f"{rel_dir.rstrip('/')}/"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    except Exception:
+        pass
+    return []
+
+
+def _scan_xengine_dir(root: Path, preferred_ref: str = "") -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
     cap_path = root / "worker" / "xengine_worker" / "capabilities.py"
     md_path = root / "docs" / "guides" / "support-matrix.md"
     matrix: list[dict[str, Any]] = []
@@ -241,24 +291,55 @@ def _scan_xengine_dir(root: Path) -> tuple[list[dict[str, Any]], list[dict[str, 
                         f.read_text(encoding="utf-8", errors="ignore"),
                     )
                 )
+
+    # Fallback for no-checkout / bare local git repo caches (zero network)
+    if not matrix and not dockerfiles:
+        ref = _git_pick_ref(root, preferred_ref)
+        if ref:
+            cap_text = _git_show_file(root, ref, "worker/xengine_worker/capabilities.py")
+            if cap_text:
+                matrix = parse_capabilities_py(cap_text)
+                if matrix:
+                    source_file = f"git:{ref[:12]}:worker/xengine_worker/capabilities.py"
+            if not matrix:
+                md_text = _git_show_file(root, ref, "docs/guides/support-matrix.md")
+                if md_text:
+                    matrix = parse_support_matrix_md(md_text)
+                    if matrix:
+                        source_file = f"git:{ref[:12]}:docs/guides/support-matrix.md"
+            for rel in sorted(_git_list_dir(root, ref, "deploy/docker")):
+                fname = rel.rsplit("/", 1)[-1]
+                if fname.startswith("Dockerfile."):
+                    txt = _git_show_file(root, ref, rel)
+                    if txt:
+                        dockerfiles.append(parse_dockerfile_entry(fname, rel, txt))
     return matrix, dockerfiles, source_file
 
 
-def _scan_evolith_dir(root: Path) -> list[dict[str, Any]]:
+def _scan_evolith_dir(root: Path, preferred_ref: str = "") -> list[dict[str, Any]]:
     prof_dir = root / "profiles"
-    if not prof_dir.is_dir():
-        return []
-    out: list[dict[str, Any]] = []
-    for p in sorted(prof_dir.glob("*.json")):
-        if not p.is_file():
-            continue
-        entry = parse_profile_entry(p.name, p.read_text(encoding="utf-8", errors="ignore"))
-        if entry:
-            out.append(entry)
-    return out
+    if prof_dir.is_dir():
+        out: list[dict[str, Any]] = []
+        for p in sorted(prof_dir.glob("*.json")):
+            if not p.is_file():
+                continue
+            entry = parse_profile_entry(p.name, p.read_text(encoding="utf-8", errors="ignore"))
+            if entry:
+                out.append(entry)
+        return out
+    ref = _git_pick_ref(root, preferred_ref)
+    if ref:
+        out = []
+        for rel in sorted(_git_list_dir(root, ref, "profiles")):
+            if rel.endswith(".json"):
+                entry = parse_profile_entry(rel.rsplit("/", 1)[-1], _git_show_file(root, ref, rel))
+                if entry:
+                    out.append(entry)
+        return out
+    return []
 
 
-def _scan_evalith_dir(root: Path) -> list[dict[str, Any]]:
+def _scan_evalith_dir(root: Path, preferred_ref: str = "") -> list[dict[str, Any]]:
     for cand in (root / "src" / "evalith" / "builtin_suites", root / "evalith" / "builtin_suites"):
         if cand.is_dir():
             out: list[dict[str, Any]] = []
@@ -269,6 +350,17 @@ def _scan_evalith_dir(root: Path) -> list[dict[str, Any]]:
                 if entry:
                     out.append(entry)
             return out
+    ref = _git_pick_ref(root, preferred_ref)
+    if ref:
+        for rel_dir in ("src/evalith/builtin_suites", "evalith/builtin_suites"):
+            rels = [r for r in sorted(_git_list_dir(root, ref, rel_dir)) if r.endswith(".json")]
+            if rels:
+                out = []
+                for rel in rels:
+                    entry = parse_suite_entry(rel.rsplit("/", 1)[-1], _git_show_file(root, ref, rel))
+                    if entry:
+                        out.append(entry)
+                return out
     return []
 
 
@@ -550,23 +642,24 @@ def _scan_one_component(conn, component: str) -> tuple[dict[str, Any], dict[str,
             local_candidates.append(Path(repo_url).expanduser())
         local_candidates.append(_default_controller_cache(component))
 
+        pref_ref = (row["resolved_sha"] or row["git_ref"] or "").strip()
         for cand in local_candidates:
             if cand.is_dir():
                 meta["localPath"] = str(cand)
                 if component == "xengine":
-                    matrix, dockerfiles, src_f = _scan_xengine_dir(cand)
+                    matrix, dockerfiles, src_f = _scan_xengine_dir(cand, pref_ref)
                     meta["status"] = "ok"
                     meta["sourceFile"] = src_f
                     meta["message"] = f"已从控制面本地源码缓存实时检测（{cand}）"
                     return {"supportMatrix": matrix, "dockerfiles": dockerfiles}, meta
                 if component == "evolith":
-                    profiles = _scan_evolith_dir(cand)
+                    profiles = _scan_evolith_dir(cand, pref_ref)
                     meta["status"] = "ok"
                     meta["sourceFile"] = "profiles/*.json"
                     meta["message"] = f"已从控制面本地源码缓存实时检测（{cand}）"
                     return {"profiles": profiles}, meta
                 if component == "evalith":
-                    suites = _scan_evalith_dir(cand)
+                    suites = _scan_evalith_dir(cand, pref_ref)
                     meta["status"] = "ok"
                     meta["sourceFile"] = "src/evalith/builtin_suites/*.json"
                     meta["message"] = f"已从控制面本地源码缓存实时检测（{cand}）"
@@ -613,7 +706,7 @@ def load_cached_local_catalog(conn=None) -> dict[str, Any]:
     if own:
         conn = get_conn()
     try:
-        row = conn.execute("SELECT value FROM meta WHERE key = ?", (CATALOG_META_KEY,)).fetchone()
+        row = conn.execute("SELECT value FROM app_meta WHERE key = ?", (CATALOG_META_KEY,)).fetchone()
         if row and row["value"]:
             try:
                 data = json.loads(row["value"])
@@ -641,7 +734,7 @@ def refresh_local_catalog(component: str = "all", conn=None) -> dict[str, Any]:
             "meta": {},
             "updatedAt": utc_now(),
         }
-        row = conn.execute("SELECT value FROM meta WHERE key = ?", (CATALOG_META_KEY,)).fetchone()
+        row = conn.execute("SELECT value FROM app_meta WHERE key = ?", (CATALOG_META_KEY,)).fetchone()
         if row and row["value"]:
             try:
                 parsed = json.loads(row["value"])
@@ -662,8 +755,8 @@ def refresh_local_catalog(component: str = "all", conn=None) -> dict[str, Any]:
         current["meta"] = meta_map
         current["updatedAt"] = utc_now()
         conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-            (CATALOG_META_KEY, json.dumps(current, ensure_ascii=False)),
+            "INSERT OR REPLACE INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)",
+            (CATALOG_META_KEY, json.dumps(current, ensure_ascii=False), current["updatedAt"]),
         )
         if own:
             conn.commit()

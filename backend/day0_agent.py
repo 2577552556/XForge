@@ -25,7 +25,7 @@ import httpx
 
 from .db import get_conn, utc_now
 from .local_catalog import get_builtin_root
-from .prober import run_ssh_command
+from .prober import _run_remote_or_local
 
 DEFAULT_DAY0_PROMPT_KEY = "day0_runner"
 
@@ -525,7 +525,7 @@ def parse_generated_artifacts(raw_text: str, backend: str, model_type: str) -> t
 
 
 def _run_remote(machine: dict[str, Any], cmd: str, timeout_s: int = 45) -> tuple[bool, str, str]:
-    ok, out, err = run_ssh_command(machine, cmd, timeout_s=timeout_s)
+    ok, out, err = _run_remote_or_local(machine, cmd, timeout_s=timeout_s)
     return ok, out, err
 
 

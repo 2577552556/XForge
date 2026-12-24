@@ -100,7 +100,7 @@ function deriveTaskSteps(t) {
   const isPreflight = t.only_preflight || t.task_mode === 'deploy_preflight' || t.task_mode === 'preflight_only';
   const stepNames = isPreflight
     ? ['锁定本地代码', '离线 capabilities 预检', '输出预检结论']
-    : ['锁定本地代码', '能力预检', '自动首次部署/冷启沙箱', 'Evalith 门控与压测', '回写战役与基线'];
+    : ['锁定本地代码', '能力预检', '自动首次部署/冷启沙箱', 'Evalith 门控与压测', '回写项目与基线'];
 
   const cur = (t.current_step || '').toLowerCase();
   const logs = (t.logs || '').toLowerCase();

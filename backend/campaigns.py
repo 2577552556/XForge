@@ -235,10 +235,38 @@ def compute_roofline(
     hbm_max_kv_tokens = int((effective_hbm_kv_gb * (1024 ** 3)) / max(1.0, kv_bytes_per_token))
     hbm_max_concurrency_at_ctx = round(hbm_max_kv_tokens / max(1, ctx_len), 1)
 
+    offload = charter.get("offload_config") if isinstance(charter.get("offload_config"), dict) else {}
+    cpu_cfg = offload.get("cpu_ram") or {}
+    disk_cfg = offload.get("local_disk") or {}
+    shared_cfg = offload.get("shared_storage") or {}
+
+    tier_gb_sum = 0.0
+    tier_bws: list[float] = []
+    tier_labels: list[str] = []
+    if cpu_cfg.get("enabled") and float(cpu_cfg.get("quota_gb") or 0) > 0:
+        tier_gb_sum += float(cpu_cfg["quota_gb"])
+        tier_bws.append(40.0)
+        tier_labels.append(f"CPU内存 {float(cpu_cfg['quota_gb']):.0f}GB")
+    if disk_cfg.get("enabled") and float(disk_cfg.get("quota_gb") or 0) > 0:
+        tier_gb_sum += float(disk_cfg["quota_gb"])
+        tier_bws.append(6.0)
+        tier_labels.append(f"本地磁盘 {float(disk_cfg['quota_gb']):.0f}GB")
+    if shared_cfg.get("enabled") and float(shared_cfg.get("quota_gb") or 0) > 0:
+        tier_gb_sum += float(shared_cfg["quota_gb"])
+        tier_bws.append(float(shared_cfg.get("bw_gbps") or 25.0))
+        v_lbl = "焱融存储" if shared_cfg.get("vendor") == "yanrong_yrcloudfile" else "共享存储"
+        tier_labels.append(f"{v_lbl} {float(shared_cfg['quota_gb']):.0f}GB")
+
     ext_type = (charter.get("external_cache_type") or "none").lower()
-    ext_gb = float(charter.get("external_cache_gb") or 0)
-    ext_bw_gbps = float(charter.get("external_cache_bw_gbps") or (25.0 if ext_type == "yanrong_yrcloudfile" else 12.0))
-    ext_enabled = ext_type != "none" and ext_gb > 0
+    if tier_gb_sum > 0:
+        ext_enabled = True
+        ext_gb = tier_gb_sum
+        ext_bw_gbps = max(tier_bws) if tier_bws else 25.0
+        ext_type = " + ".join(tier_labels)
+    else:
+        ext_gb = float(charter.get("external_cache_gb") or 0)
+        ext_bw_gbps = float(charter.get("external_cache_bw_gbps") or (25.0 if ext_type == "yanrong_yrcloudfile" else 12.0))
+        ext_enabled = ext_type != "none" and ext_gb > 0
     ext_max_kv_tokens = int((ext_gb * (1024 ** 3)) / max(1.0, kv_bytes_per_token)) if ext_enabled else 0
     total_max_kv_tokens = hbm_max_kv_tokens + ext_max_kv_tokens
     ext_total_concurrency = round(total_max_kv_tokens / max(1, ctx_len), 1)

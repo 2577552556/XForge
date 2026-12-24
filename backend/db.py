@@ -487,6 +487,10 @@ def init_db() -> None:
             if col_name not in bi_cols:
                 conn.execute(f"ALTER TABLE base_images ADD COLUMN {col_name} {col_def}")
 
+        camp_cols = {r[1] for r in conn.execute("PRAGMA table_info(optimization_campaigns)").fetchall()}
+        if "offload_config_json" not in camp_cols:
+            conn.execute("ALTER TABLE optimization_campaigns ADD COLUMN offload_config_json TEXT NOT NULL DEFAULT '{}'")
+
         now = utc_now()
         # Seed fixed Agent role slots (with NULL models until user configures real AI models)
         default_roles = [

@@ -616,9 +616,30 @@ def start_managed_sandbox(
         "-e", "FLASHINFER_WORKSPACE_BASE=/root/.cache/flashinfer",
     ]
 
+    offload_cfg = cfg.get("offload_config") if isinstance(cfg.get("offload_config"), dict) else {}
+    mounted_paths: set[str] = set()
+    if offload_cfg:
+        cpu_c = offload_cfg.get("cpu_ram") or {}
+        if cpu_c.get("enabled") and cpu_c.get("quota_gb"):
+            docker_parts += ["-e", f"XENGINE_CPU_OFFLOAD_GB={cpu_c['quota_gb']}"]
+        disk_c = offload_cfg.get("local_disk") or {}
+        if disk_c.get("enabled") and (disk_c.get("path") or "").strip():
+            dp = disk_c["path"].strip()
+            if dp not in mounted_paths:
+                docker_parts += ["-v", f"{dp}:{dp}"]
+                mounted_paths.add(dp)
+            docker_parts += ["-e", f"XENGINE_DISK_KV_DIR={dp}"]
+        sh_c = offload_cfg.get("shared_storage") or {}
+        if sh_c.get("enabled") and (sh_c.get("path") or "").strip():
+            sp = sh_c["path"].strip()
+            if sp not in mounted_paths:
+                docker_parts += ["-v", f"{sp}:{sp}"]
+                mounted_paths.add(sp)
+            docker_parts += ["-e", f"XENGINE_SHARED_KV_DIR={sp}", "-e", f"XENGINE_EXTERNAL_KV_CACHE_TYPE={sh_c.get('vendor') or 'shared'}"]
+
     ext_cache_type = (cfg.get("external_cache_type") or "none").strip()
     ext_cache_path = (cfg.get("external_cache_path") or "").strip()
-    if ext_cache_type != "none" and ext_cache_path:
+    if ext_cache_type != "none" and ext_cache_path and ext_cache_path not in mounted_paths:
         docker_parts += [
             "-v", f"{ext_cache_path}:{ext_cache_path}",
             "-e", f"XENGINE_EXTERNAL_KV_CACHE_TYPE={ext_cache_type}",
@@ -635,9 +656,30 @@ def start_managed_sandbox(
         ]
 
     # Check if a matching pre-compiled xe-server exists in checkout target/release (optional override)
+    offload_cfg = cfg.get("offload_config") if isinstance(cfg.get("offload_config"), dict) else {}
+    mounted_paths: set[str] = set()
+    if offload_cfg:
+        cpu_c = offload_cfg.get("cpu_ram") or {}
+        if cpu_c.get("enabled") and cpu_c.get("quota_gb"):
+            docker_parts += ["-e", f"XENGINE_CPU_OFFLOAD_GB={cpu_c['quota_gb']}"]
+        disk_c = offload_cfg.get("local_disk") or {}
+        if disk_c.get("enabled") and (disk_c.get("path") or "").strip():
+            dp = disk_c["path"].strip()
+            if dp not in mounted_paths:
+                docker_parts += ["-v", f"{dp}:{dp}"]
+                mounted_paths.add(dp)
+            docker_parts += ["-e", f"XENGINE_DISK_KV_DIR={dp}"]
+        sh_c = offload_cfg.get("shared_storage") or {}
+        if sh_c.get("enabled") and (sh_c.get("path") or "").strip():
+            sp = sh_c["path"].strip()
+            if sp not in mounted_paths:
+                docker_parts += ["-v", f"{sp}:{sp}"]
+                mounted_paths.add(sp)
+            docker_parts += ["-e", f"XENGINE_SHARED_KV_DIR={sp}", "-e", f"XENGINE_EXTERNAL_KV_CACHE_TYPE={sh_c.get('vendor') or 'shared'}"]
+
     ext_cache_type = (cfg.get("external_cache_type") or "none").strip()
     ext_cache_path = (cfg.get("external_cache_path") or "").strip()
-    if ext_cache_type != "none" and ext_cache_path:
+    if ext_cache_type != "none" and ext_cache_path and ext_cache_path not in mounted_paths:
         docker_parts += [
             "-v", f"{ext_cache_path}:{ext_cache_path}",
             "-e", f"XENGINE_EXTERNAL_KV_CACHE_TYPE={ext_cache_type}",

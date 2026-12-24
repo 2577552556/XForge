@@ -211,111 +211,231 @@ function renderMachineHardwarePanel(ctx, machine, targetGpuCount = null) {
   `;
 }
 
-function renderExternalCacheProbePanel(ctx, machine, extType, extPath, extGb) {
-  if (!machine || !extType || extType === 'none') return '';
-  const st = (ctx.ui.storageProbes || {})[machine.id];
-  const isProbing = ctx.ui.busyKey === `probe-storage:${machine.id}`;
-  const mounts = st?.mounts || [];
-  const pathStr = (extPath || '').trim();
-  const quotaVal = Number(extGb || 0);
+function defaultOffloadConfig(existing = null) {
+  const oc = existing?.offload_config || {};
+  const extType = existing?.external_cache_type || 'none';
+  return {
+    cpu_ram: {
+      enabled: Boolean(oc.cpu_ram?.enabled || extType === 'dram_nvme'),
+      quota_gb: oc.cpu_ram?.quota_gb ?? '',
+    },
+    local_disk: {
+      enabled: Boolean(oc.local_disk?.enabled || extType === 'dram_nvme'),
+      path: oc.local_disk?.path ?? (extType === 'dram_nvme' ? (existing?.external_cache_path || '') : ''),
+      quota_gb: oc.local_disk?.quota_gb ?? '',
+    },
+    shared_storage: {
+      enabled: Boolean(oc.shared_storage?.enabled || extType === 'yanrong_yrcloudfile' || extType === 'custom'),
+      vendor: oc.shared_storage?.vendor || (extType === 'yanrong_yrcloudfile' ? 'yanrong_yrcloudfile' : 'yanrong_yrcloudfile'),
+      path: oc.shared_storage?.path ?? ((extType === 'yanrong_yrcloudfile' || extType === 'custom') ? (existing?.external_cache_path || '') : ''),
+      quota_gb: oc.shared_storage?.quota_gb ?? ((extType === 'yanrong_yrcloudfile' || extType === 'custom') ? (existing?.external_cache_gb ?? '') : ''),
+      bw_gbps: oc.shared_storage?.bw_gbps ?? ((extType === 'yanrong_yrcloudfile' || extType === 'custom') ? (existing?.external_cache_bw_gbps ?? 25) : 25),
+    },
+  };
+}
 
-  // Match typed path to deepest mountpoint
-  let matchedMount = null;
-  if (pathStr && mounts.length) {
-    let bestLen = -1;
-    for (const mp of mounts) {
-      const m = mp.mountpoint;
-      if (pathStr === m || pathStr.startsWith(m.replace(/\/$/, '') + '/') || m === '/') {
-        if (m.length > bestLen) {
-          bestLen = m.length;
-          matchedMount = mp;
-        }
-      }
+function summarizeOffloadConfig(oc, legacyType = 'none') {
+  const parts = [];
+  if (oc?.cpu_ram?.enabled) parts.push(`CPU 内存${oc.cpu_ram.quota_gb ? ` ${oc.cpu_ram.quota_gb}GB` : ''}`);
+  if (oc?.local_disk?.enabled) parts.push(`本地磁盘${oc.local_disk.quota_gb ? ` ${oc.local_disk.quota_gb}GB` : ''}`);
+  if (oc?.shared_storage?.enabled) {
+    const v = oc.shared_storage.vendor === 'yanrong_yrcloudfile' ? '焱融存储' : '共享存储';
+    parts.push(`${v}${oc.shared_storage.quota_gb ? ` ${oc.shared_storage.quota_gb}GB` : ''}`);
+  }
+  if (parts.length) return parts.join(' + ');
+  if (legacyType && legacyType !== 'none') return EXT_CACHE_LABELS[legacyType] || legacyType;
+  return '仅 GPU HBM 显存';
+}
+
+function matchPathMount(mounts, pathStr) {
+  const p = (pathStr || '').trim();
+  if (!p || !mounts?.length) return null;
+  let matched = null;
+  let bestLen = -1;
+  for (const mp of mounts) {
+    const m = mp.mountpoint;
+    if (p === m || p.startsWith(m.replace(/\/$/, '') + '/') || m === '/') {
+      if (m.length > bestLen) { bestLen = m.length; matched = mp; }
     }
   }
+  return matched;
+}
+
+function renderOffloadTiersSection(ctx, machine, oc) {
+  const st = machine ? (ctx.ui.storageProbes || {})[machine.id] : null;
+  const isProbing = machine && ctx.ui.busyKey === `probe-storage:${machine.id}`;
+  const mounts = st?.mounts || [];
+  const localMounts = mounts.filter((m) => !m.isNetworkFs);
+  const sharedMounts = mounts.filter((m) => m.isNetworkFs || m.isYanrong);
+
+  const cpuQuota = Number(oc.cpu_ram?.quota_gb || 0);
+  const cpuHardOver = st?.memAvailableGiB != null && cpuQuota > st.memAvailableGiB;
+  const cpuSoftOver = !cpuHardOver && st?.safeDramQuotaGiB != null && cpuQuota > st.safeDramQuotaGiB;
+
+  const diskMount = matchPathMount(mounts, oc.local_disk?.path);
+  const diskQuota = Number(oc.local_disk?.quota_gb || 0);
+  const diskHardOver = diskMount && diskQuota > diskMount.availGiB;
+  const diskSoftOver = !diskHardOver && diskMount && diskQuota > diskMount.safeQuotaGiB;
+
+  const shMount = matchPathMount(mounts, oc.shared_storage?.path);
+  const shQuota = Number(oc.shared_storage?.quota_gb || 0);
+  const shHardOver = shMount && shQuota > shMount.availGiB;
+  const shSoftOver = !shHardOver && shMount && shQuota > shMount.safeQuotaGiB;
   const hasYanrong = mounts.some((m) => m.isYanrong);
-  const availGb = matchedMount?.availGiB ?? null;
-  const safeGb = matchedMount?.safeQuotaGiB ?? null;
-  const isHardOverload = availGb != null && quotaVal > availGb;
-  const isSoftOverload = !isHardOverload && safeGb != null && quotaVal > safeGb;
-  const dramOverload = extType === 'dram_nvme' && st?.safeDramQuotaGiB != null && availGb == null && quotaVal > st.safeDramQuotaGiB;
 
   return `
-    <div style="border:1px solid ${isHardOverload || dramOverload ? 'var(--c-error)' : isSoftOverload ? 'var(--c-warning)' : 'var(--c-border)'};border-radius:var(--r-md);background:var(--c-surface);padding:12px 14px;">
-      <div class="flex-between" style="flex-wrap:wrap;gap:8px;margin-bottom:${st ? '10px' : '0'};">
-        <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
-          <span class="text-xs" style="font-weight:700;color:var(--c-ink);">存储与内存容量实时检测（防超载护栏）</span>
-          ${st
-            ? statusTag(`可用内存 ${st.memAvailableGiB ?? '—'} GiB · ${mounts.length} 个挂载点`, 'info', false)
-            : statusTag('尚未检测目标机存储', 'warning', false)}
+    <div class="field-group" style="gap:10px;">
+      <div class="flex-between" style="flex-wrap:wrap;gap:8px;">
+        <div>
+          <label class="field-label" style="margin:0;">分级 KV Cache 卸载与挂载（独立多选开关，可自由组合）</label>
+          <span class="field-help">GPU HBM 默认启用；按需独立勾选 CPU 内存、本地磁盘或分布式共享存储，系统自动检测本机余量防超载</span>
         </div>
-        <button type="button" class="btn btn-sm ${st ? '' : 'btn-primary'}" data-probe-storage="${escapeHtml(machine.id)}" ${isProbing ? 'disabled' : ''}>
-          ${icon('refresh', 13)} ${isProbing ? '正在检测存储与内存…' : '检测本机存储与挂载点'}
-        </button>
+        ${machine ? `
+          <button type="button" class="btn btn-sm ${st ? '' : 'btn-primary'}" data-probe-storage="${escapeHtml(machine.id)}" ${isProbing ? 'disabled' : ''}>
+            ${icon('refresh', 13)} ${isProbing ? '正在检测内存与磁盘…' : (st ? '重新检测本机内存/存储' : '检测本机内存与磁盘挂载')}
+          </button>
+        ` : ''}
       </div>
 
-      ${!st ? `
-        <div class="text-xs text-muted" style="margin-top:6px;">
-          未获取目标机真实存储余量与内存余量，切勿盲填过大配额以免打满磁盘或触发 OOM。点击右侧按钮实时检测并直接点选可用挂载点。
+      ${st ? `
+        <div class="flex-row" style="gap:12px;flex-wrap:wrap;font-size:12px;padding:7px 10px;border-radius:8px;background:var(--c-surface);border:1px solid var(--c-border);">
+          <span>本机可用内存：<strong class="font-mono">${st.memAvailableGiB ?? '—'} / ${st.memTotalGiB ?? '—'} GiB</strong>（安全上限 ${st.safeDramQuotaGiB ?? '—'} GiB）</span>
+          <span>本地磁盘分区：<strong class="font-mono">${localMounts.length} 个</strong></span>
+          <span>共享/分布式存储：<strong class="font-mono">${sharedMounts.length} 个${hasYanrong ? '（含焱融）' : ''}</strong></span>
         </div>
-      ` : `
-        <div class="flex-row" style="gap:12px;flex-wrap:wrap;font-size:12px;color:var(--c-ink-2);margin-bottom:8px;">
-          <span>宿主机可用内存：<strong class="font-mono">${st.memAvailableGiB ?? '—'} / ${st.memTotalGiB ?? '—'} GiB</strong>（安全 DRAM 配额 ≤ <strong class="font-mono">${st.safeDramQuotaGiB ?? '—'} GiB</strong>）</span>
-          ${matchedMount ? `<span>当前路径所在分区：<strong class="font-mono">${escapeHtml(matchedMount.mountpoint)}</strong> (${escapeHtml(matchedMount.fstype)} · 剩余 <strong class="font-mono">${matchedMount.availGiB} GB</strong> / 安全上限 <strong class="font-mono">${matchedMount.safeQuotaGiB} GB</strong>)</span>` : ''}
-        </div>
+      ` : ''}
 
-        ${mounts.length ? `
-          <div style="margin-bottom:8px;">
-            <div class="text-xs text-subtle" style="margin-bottom:5px;">点选目标机真实挂载点（自动填入路径并限制配额不超载）：</div>
-            <div class="choice-pills">
-              ${mounts.map((mp) => {
-                const isPicked = matchedMount && matchedMount.mountpoint === mp.mountpoint;
-                const tag = mp.isYanrong ? '焱融 ' : mp.isNvme ? 'NVMe ' : mp.isNetworkFs ? '共享 ' : '';
-                return `
-                  <button type="button" class="choice-pill ${isPicked ? 'is-selected' : ''}" data-pick-mount="${escapeHtml(mp.mountpoint)}:${mp.safeQuotaGiB}">
-                    ${tag}${escapeHtml(mp.mountpoint)} · 余 ${mp.availGiB}GB (${escapeHtml(mp.fstype)})
-                  </button>
-                `;
-              }).join('')}
+      <!-- 开关 1：CPU 内存卸载 (Host DRAM) -->
+      <div style="border:1.5px solid ${cpuHardOver ? 'var(--c-error)' : oc.cpu_ram.enabled ? 'var(--c-primary)' : 'var(--c-border)'};border-radius:var(--r-md);background:${oc.cpu_ram.enabled ? 'var(--c-surface)' : 'var(--c-surface-tray)'};padding:12px 14px;">
+        <div class="flex-between" style="gap:10px;">
+          <button type="button" class="flex-row" style="background:none;border:0;padding:0;cursor:pointer;text-align:left;gap:10px;flex:1;" data-toggle-offload="cpu_ram">
+            <input type="checkbox" ${oc.cpu_ram.enabled ? 'checked' : ''} style="pointer-events:none;width:16px;height:16px;" />
+            <div>
+              <div style="font-size:13px;font-weight:700;color:var(--c-ink);">CPU 内存挂载（Host DRAM Offload）</div>
+              <div class="text-xs text-subtle">将溢出的 KV Cache 卸载至宿主机内存，高速回迁（PCIe 带宽），突破单卡显存墙</div>
+            </div>
+          </button>
+          ${oc.cpu_ram.enabled ? statusTag('已开启', 'info', false) : neutralTag('未开启')}
+        </div>
+        ${oc.cpu_ram.enabled ? `
+          <div class="form-grid-2" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--c-border);">
+            <div class="field-group">
+              <label class="field-label">CPU 内存配额上限 (GB)</label>
+              <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
+                <input class="input-field font-mono" style="flex:1;min-width:110px;" type="number" value="${escapeHtml(String(oc.cpu_ram.quota_gb ?? ''))}" placeholder="${st?.safeDramQuotaGiB ? `建议 ≤ ${Math.floor(st.safeDramQuotaGiB)}` : '例如 256'}" data-offload-field="cpu_ram:quota_gb" />
+                ${st?.safeDramQuotaGiB ? `<button type="button" class="btn btn-sm" data-set-offload-val="cpu_ram:quota_gb:${Math.floor(st.safeDramQuotaGiB)}">按安全上限 (${Math.floor(st.safeDramQuotaGiB)}GB)</button>` : ''}
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label">本机内存状态</label>
+              <div class="text-xs text-muted" style="padding-top:8px;">
+                ${st ? `实时可用 <strong class="font-mono">${st.memAvailableGiB} GiB</strong> / 总 ${st.memTotalGiB} GiB（70% 安全线 ${st.safeDramQuotaGiB} GiB）` : '尚未检测本机内存余量，请点击上方「检测本机内存与磁盘挂载」'}
+              </div>
             </div>
           </div>
-        ` : '<div class="text-xs text-warning">目标机未发现 ≥5GB 的可用数据挂载点，请确认磁盘挂载状态。</div>'}
+          ${cpuHardOver ? `<div class="text-xs" style="color:var(--c-error);margin-top:8px;font-weight:600;">⚠ 内存超载拦截：配额 (${cpuQuota} GB) 超出本机当前可用内存 (${st.memAvailableGiB} GiB)，将触发 OOM！</div>` : ''}
+          ${cpuSoftOver ? `<div class="text-xs" style="color:var(--c-warning);margin-top:8px;">⚠ 接近内存上限：配额 (${cpuQuota} GB) 超出 70% 安全线 (${st.safeDramQuotaGiB} GiB)，建议预留系统与推理进程缓冲。</div>` : ''}
+        ` : ''}
+      </div>
 
-        ${extType === 'yanrong_yrcloudfile' && !hasYanrong ? `
-          <div class="text-xs" style="color:var(--c-warning);margin-top:6px;padding:6px 10px;border-radius:6px;background:rgba(245,158,11,0.08);">
-            ⚠ 当前机器未检测到焱融存储（yrfs / yrcloudfile）挂载点。如尚未挂载请先在宿主机挂载，或改选上方本地分区 / 切换为「主机 DRAM + NVMe」。
+      <!-- 开关 2：本地磁盘挂载 (Local Disk / NVMe) -->
+      <div style="border:1.5px solid ${diskHardOver ? 'var(--c-error)' : oc.local_disk.enabled ? 'var(--c-primary)' : 'var(--c-border)'};border-radius:var(--r-md);background:${oc.local_disk.enabled ? 'var(--c-surface)' : 'var(--c-surface-tray)'};padding:12px 14px;">
+        <div class="flex-between" style="gap:10px;">
+          <button type="button" class="flex-row" style="background:none;border:0;padding:0;cursor:pointer;text-align:left;gap:10px;flex:1;" data-toggle-offload="local_disk">
+            <input type="checkbox" ${oc.local_disk.enabled ? 'checked' : ''} style="pointer-events:none;width:16px;height:16px;" />
+            <div>
+              <div style="font-size:13px;font-weight:700;color:var(--c-ink);">本地磁盘挂载（Local Disk / NVMe）</div>
+              <div class="text-xs text-subtle">挂载宿主机本地 NVMe / SSD 目录持久化大体积 Prefix Cache，重启可复用</div>
+            </div>
+          </button>
+          ${oc.local_disk.enabled ? statusTag('已开启', 'info', false) : neutralTag('未开启')}
+        </div>
+        ${oc.local_disk.enabled ? `
+          <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--c-border);display:flex;flex-direction:column;gap:10px;">
+            ${localMounts.length ? `
+              <div>
+                <div class="text-xs text-subtle" style="margin-bottom:5px;">点选本机真实本地磁盘分区：</div>
+                <div class="choice-pills">
+                  ${localMounts.map((mp) => `
+                    <button type="button" class="choice-pill ${diskMount?.mountpoint === mp.mountpoint ? 'is-selected' : ''}" data-pick-tier-mount="local_disk:${escapeHtml(mp.mountpoint)}:${mp.safeQuotaGiB}">
+                      ${mp.isNvme ? 'NVMe ' : ''}${escapeHtml(mp.mountpoint)} · 余 ${mp.availGiB}GB (${escapeHtml(mp.fstype)})
+                    </button>
+                  `).join('')}
+                </div>
+              </div>
+            ` : ''}
+            <div class="form-grid-2">
+              <div class="field-group">
+                <label class="field-label">本地磁盘挂载路径</label>
+                <input class="input-field font-mono" type="text" value="${escapeHtml(oc.local_disk.path || '')}" placeholder="/data/xforge-kvcache" data-offload-field="local_disk:path" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">磁盘容量配额 (GB)</label>
+                <div class="flex-row" style="gap:6px;">
+                  <input class="input-field font-mono" style="flex:1;" type="number" value="${escapeHtml(String(oc.local_disk.quota_gb ?? ''))}" placeholder="${diskMount ? `建议 ≤ ${Math.floor(diskMount.safeQuotaGiB)}` : '例如 400'}" data-offload-field="local_disk:quota_gb" />
+                  ${diskMount ? `<button type="button" class="btn btn-sm" data-set-offload-val="local_disk:quota_gb:${Math.floor(diskMount.safeQuotaGiB)}">安全上限 (${Math.floor(diskMount.safeQuotaGiB)}GB)</button>` : ''}
+                </div>
+              </div>
+            </div>
+            ${diskHardOver ? `<div class="text-xs" style="color:var(--c-error);font-weight:600;">⚠ 磁盘超载拦截：配额 (${diskQuota} GB) 超出分区 ${escapeHtml(diskMount.mountpoint)} 实际剩余空间 (${diskMount.availGiB} GB)！</div>` : ''}
+            ${diskSoftOver ? `<div class="text-xs" style="color:var(--c-warning);">⚠ 磁盘预警：配额 (${diskQuota} GB) 超出 85% 安全阈值 (${diskMount.safeQuotaGiB} GB)。</div>` : ''}
           </div>
         ` : ''}
+      </div>
 
-        ${isHardOverload ? `
-          <div class="flex-between" style="margin-top:6px;padding:8px 10px;border-radius:6px;background:rgba(239,68,68,0.08);border:1px solid var(--c-error);gap:8px;flex-wrap:wrap;">
-            <span class="text-xs" style="color:var(--c-error);font-weight:600;">
-              ⚠ 严重超载拦截：所填外置配额 (${quotaVal} GB) 超出分区 ${escapeHtml(matchedMount.mountpoint)} 实际剩余空间 (${availGb} GB)，直接运行会写满磁盘！
-            </span>
-            <button type="button" class="btn btn-sm btn-primary" data-pick-subform="campaign:external_cache_gb:${Math.floor(safeGb)}">按安全上限回填 (${Math.floor(safeGb)} GB)</button>
-          </div>
-        ` : isSoftOverload ? `
-          <div class="flex-between" style="margin-top:6px;padding:7px 10px;border-radius:6px;background:rgba(245,158,11,0.08);border:1px solid var(--c-warning);gap:8px;flex-wrap:wrap;">
-            <span class="text-xs" style="color:var(--c-warning);font-weight:600;">
-              ⚠ 容量预警：配额 (${quotaVal} GB) 超过 85% 安全阈值 (${safeGb} GB)，建议预留 15% 余量防止系统/日志写满。
-            </span>
-            <button type="button" class="btn btn-sm" data-pick-subform="campaign:external_cache_gb:${Math.floor(safeGb)}">调整为 ${Math.floor(safeGb)} GB</button>
+      <!-- 开关 3：分布式 / 共享存储挂载 (焱融存储 YRCloudFile 等) -->
+      <div style="border:1.5px solid ${shHardOver ? 'var(--c-error)' : oc.shared_storage.enabled ? 'var(--c-primary)' : 'var(--c-border)'};border-radius:var(--r-md);background:${oc.shared_storage.enabled ? 'var(--c-surface)' : 'var(--c-surface-tray)'};padding:12px 14px;">
+        <div class="flex-between" style="gap:10px;">
+          <button type="button" class="flex-row" style="background:none;border:0;padding:0;cursor:pointer;text-align:left;gap:10px;flex:1;" data-toggle-offload="shared_storage">
+            <input type="checkbox" ${oc.shared_storage.enabled ? 'checked' : ''} style="pointer-events:none;width:16px;height:16px;" />
+            <div>
+              <div style="font-size:13px;font-weight:700;color:var(--c-ink);">分布式 / 共享存储挂载（如焱融存储 YRCloudFile）</div>
+              <div class="text-xs text-subtle">接入外部高速分布式文件存储做跨节点共享 KV 池，突破单机容量极限并提升长上下文 APC 命中</div>
+            </div>
+          </button>
+          ${oc.shared_storage.enabled ? statusTag('已开启', 'info', false) : neutralTag('未开启')}
+        </div>
+        ${oc.shared_storage.enabled ? `
+          <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--c-border);display:flex;flex-direction:column;gap:10px;">
+            <div class="field-group">
+              <label class="field-label">共享存储类型</label>
+              <div class="choice-pills">
+                ${[['yanrong_yrcloudfile', '焱融存储 (YRCloudFile)'], ['nfs_lustre', 'NFS / Lustre / GPFS'], ['custom', '其他共享存储']].map(([k, lbl]) => `
+                  <button type="button" class="choice-pill ${oc.shared_storage.vendor === k ? 'is-selected' : ''}" data-set-offload-val="shared_storage:vendor:${k}">${lbl}</button>
+                `).join('')}
+              </div>
+            </div>
+            ${sharedMounts.length ? `
+              <div>
+                <div class="text-xs text-subtle" style="margin-bottom:5px;">点选本机已挂载的共享存储：</div>
+                <div class="choice-pills">
+                  ${sharedMounts.map((mp) => `
+                    <button type="button" class="choice-pill ${shMount?.mountpoint === mp.mountpoint ? 'is-selected' : ''}" data-pick-tier-mount="shared_storage:${escapeHtml(mp.mountpoint)}:${mp.safeQuotaGiB}">
+                      ${mp.isYanrong ? '焱融 ' : ''}${escapeHtml(mp.mountpoint)} · 余 ${mp.availGiB}GB (${escapeHtml(mp.fstype)})
+                    </button>
+                  `).join('')}
+                </div>
+              </div>
+            ` : (st ? `<div class="text-xs" style="color:var(--c-warning);padding:6px 10px;border-radius:6px;background:rgba(245,158,11,0.08);">⚠ 当前机器未检测到已挂载的${oc.shared_storage.vendor === 'yanrong_yrcloudfile' ? '焱融存储 (yrfs)' : '分布式共享存储'}挂载点，请确认宿主机是否已完成挂载。</div>` : '')}
+            <div class="form-grid-3">
+              <div class="field-group">
+                <label class="field-label">共享存储挂载路径</label>
+                <input class="input-field font-mono" type="text" value="${escapeHtml(oc.shared_storage.path || '')}" placeholder="/mnt/yrcloudfile/kvcache" data-offload-field="shared_storage:path" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">共享池配额 (GB)</label>
+                <input class="input-field font-mono" type="number" value="${escapeHtml(String(oc.shared_storage.quota_gb ?? ''))}" placeholder="${shMount ? `建议 ≤ ${Math.floor(shMount.safeQuotaGiB)}` : '例如 2048'}" data-offload-field="shared_storage:quota_gb" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">预期读带宽 (GB/s)</label>
+                <input class="input-field font-mono" type="number" step="0.5" value="${escapeHtml(String(oc.shared_storage.bw_gbps ?? 25))}" data-offload-field="shared_storage:bw_gbps" />
+              </div>
+            </div>
+            ${shHardOver ? `<div class="text-xs" style="color:var(--c-error);font-weight:600;">⚠ 存储超载拦截：配额 (${shQuota} GB) 超出挂载点 ${escapeHtml(shMount.mountpoint)} 实际剩余空间 (${shMount.availGiB} GB)！</div>` : ''}
+            ${shSoftOver ? `<div class="text-xs" style="color:var(--c-warning);">⚠ 存储预警：配额 (${shQuota} GB) 超出 85% 安全阈值 (${shMount.safeQuotaGiB} GB)。</div>` : ''}
           </div>
         ` : ''}
-
-        ${dramOverload ? `
-          <div class="flex-between" style="margin-top:6px;padding:8px 10px;border-radius:6px;background:rgba(239,68,68,0.08);border:1px solid var(--c-error);gap:8px;flex-wrap:wrap;">
-            <span class="text-xs" style="color:var(--c-error);font-weight:600;">
-              ⚠ 内存超载风险：所填配额 (${quotaVal} GB) 超出宿主机安全可用 DRAM 上限 (${st.safeDramQuotaGiB} GiB)，可能触发 OOM！
-            </span>
-            <button type="button" class="btn btn-sm btn-primary" data-pick-subform="campaign:external_cache_gb:${Math.floor(st.safeDramQuotaGiB)}">按安全上限回填 (${Math.floor(st.safeDramQuotaGiB)} GB)</button>
-          </div>
-        ` : ''}
-
-        ${st.checkedPath && !st.checkedPath.writable ? `
-          <div class="text-xs" style="color:var(--c-error);margin-top:6px;">⚠ 权限告警：目标路径 ${escapeHtml(st.checkedPath.path)}（最近父目录 ${escapeHtml(st.checkedPath.nearestExisting)}）当前用户不可写。</div>
-        ` : ''}
-      `}
+      </div>
     </div>
   `;
 }
@@ -668,10 +788,10 @@ function renderCampaignOverview(ctx) {
               <div class="text-xs text-subtle">HBM KV 池容量由显存余量动态推导</div>
             </div>
             <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
-              <div class="text-xs text-muted">外置 KV Cache 管理方式</div>
-              <div style="font-size:13px;font-weight:700;margin-top:3px;">${escapeHtml(EXT_CACHE_LABELS[camp.external_cache_type] || '仅 HBM')}</div>
-              <div class="text-xs text-subtle truncate" title="${escapeHtml(camp.external_cache_path || '')}">
-                ${camp.external_cache_type !== 'none' ? `${camp.external_cache_gb || 0} GB @ ${camp.external_cache_bw_gbps || 25} GB/s · ${escapeHtml(camp.external_cache_path || '未填挂载路径')}` : '纯 GPU 显存模式'}
+              <div class="text-xs text-muted">分级 KV 卸载与挂载</div>
+              <div style="font-size:13px;font-weight:700;margin-top:3px;">${escapeHtml(summarizeOffloadConfig(camp.offload_config, camp.external_cache_type))}</div>
+              <div class="text-xs text-subtle truncate">
+                ${camp.offload_config?.shared_storage?.enabled ? escapeHtml(camp.offload_config.shared_storage.path || '') : camp.offload_config?.local_disk?.enabled ? escapeHtml(camp.offload_config.local_disk.path || '') : 'GPU HBM 默认常开'}
               </div>
             </div>
           </div>
@@ -1415,8 +1535,9 @@ export function initCampaignForm(ctx, id = 'new', trigger = 'initial_onboarding'
       kv_cache_dtype: existing.kv_cache_dtype || 'bf16',
       external_cache_type: existing.external_cache_type || 'none',
       external_cache_path: existing.external_cache_path || '',
-      external_cache_gb: existing.external_cache_gb ?? 512,
+      external_cache_gb: existing.external_cache_gb ?? '',
       external_cache_bw_gbps: existing.external_cache_bw_gbps ?? 25,
+      offload_config: defaultOffloadConfig(existing),
       target_concurrency: existing.target_concurrency || 16,
       slo_ttft_ms: existing.slo_ttft_ms ?? '',
       slo_tpot_ms: existing.slo_tpot_ms ?? '',
@@ -1447,6 +1568,7 @@ export function initCampaignForm(ctx, id = 'new', trigger = 'initial_onboarding'
     external_cache_path: '',
     external_cache_gb: '',
     external_cache_bw_gbps: 25,
+    offload_config: defaultOffloadConfig(null),
     target_concurrency: 16,
     charter_notes: '',
     evo_repo_path: '',
@@ -1660,35 +1782,7 @@ function renderCampaignFormSubpage(ctx) {
               <span class="field-help">GPU 空闲卡槽与 HBM KV 池容量将在每次实际执行时按显存余量动态分配</span>
             </div>
 
-            <div class="field-group">
-              <label class="field-label">外置 KV Cache 管理方式</label>
-              <div class="choice-grid-4">
-                ${extCaches.map((ec) => `
-                  <button type="button" class="choice-card ${f.external_cache_type === ec.id ? 'is-selected' : ''}" data-pick-subform="campaign:external_cache_type:${ec.id}">
-                    <div class="choice-card-title">${escapeHtml(ec.title)}</div>
-                    <div class="choice-card-desc">${escapeHtml(ec.desc)}</div>
-                  </button>
-                `).join('')}
-              </div>
-            </div>
-
-            ${f.external_cache_type && f.external_cache_type !== 'none' ? `
-              ${renderExternalCacheProbePanel(ctx, selMachine, f.external_cache_type, f.external_cache_path, f.external_cache_gb)}
-              <div class="form-grid-3">
-                <div class="field-group">
-                  <label class="field-label">外置 Cache 挂载路径</label>
-                  <input class="input-field font-mono" type="text" value="${escapeHtml(f.external_cache_path || '')}" placeholder="${f.external_cache_type === 'yanrong_yrcloudfile' ? '/mnt/yrcloudfile/kvcache' : '/data/xforge-kvcache'}" data-subform="campaign" data-sub-field="external_cache_path" />
-                </div>
-                <div class="field-group">
-                  <label class="field-label">外置容量配额 (GB)</label>
-                  <input class="input-field font-mono" type="number" value="${escapeHtml(String(f.external_cache_gb ?? ''))}" placeholder="点击上方挂载点自动安全填充" data-subform="campaign" data-sub-field="external_cache_gb" />
-                </div>
-                <div class="field-group">
-                  <label class="field-label">预期读带宽 (GB/s)</label>
-                  <input class="input-field font-mono" type="number" step="0.5" value="${escapeHtml(String(f.external_cache_bw_gbps ?? 25))}" data-subform="campaign" data-sub-field="external_cache_bw_gbps" />
-                </div>
-              </div>
-            ` : ''}
+            ${renderOffloadTiersSection(ctx, selMachine, f.offload_config || (f.offload_config = defaultOffloadConfig(null)))}
           </div>
 
           ${!isEdit && f.trigger_source === 'tester_report' ? `
@@ -1741,7 +1835,7 @@ function renderCampaignFormSubpage(ctx) {
             <div><span class="text-muted">模型权重：</span><strong>${escapeHtml(selWeight?.name || '未选')}</strong></div>
             <div><span class="text-muted">卡数与拓扑：</span><strong class="font-mono">${f.target_gpu_count} 卡 · ${escapeHtml(f.parallel_strategy)}</strong></div>
             <div><span class="text-muted">上下文与并发：</span><strong class="font-mono">${Math.round((f.target_context_len || 32768) / 1024)}K · C=${f.target_concurrency} · ${escapeHtml((f.kv_cache_dtype || 'bf16').toUpperCase())}</strong></div>
-            <div><span class="text-muted">外置 Cache：</span><strong>${escapeHtml(EXT_CACHE_LABELS[f.external_cache_type] || '纯 HBM')}</strong></div>
+            <div><span class="text-muted">分级挂载：</span><strong>${escapeHtml(summarizeOffloadConfig(f.offload_config, f.external_cache_type))}</strong></div>
             <div class="text-xs text-subtle">GPU 卡槽、HBM KV 池容量及性能对标目标均在运行与迭代阶段动态计算。</div>
             <div style="border-top:1px solid var(--c-border);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
               <button type="button" class="btn btn-primary" style="width:100%;justify-content:center;" data-submit-campaign="${isEdit ? escapeHtml(f.editId) : 'new'}">${isEdit ? '保存并重算物理极限' : '创建优化项目并测算物理极限'}</button>

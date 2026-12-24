@@ -340,7 +340,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -446,17 +446,52 @@ document.addEventListener('click', async (e) => {
       renderPage();
       return;
     }
-    if (el.dataset.pickMount && ctx.ui.campaignForm) {
-      const idx = el.dataset.pickMount.lastIndexOf(':');
-      const mp = el.dataset.pickMount.slice(0, idx);
-      const safeGb = Math.floor(Number(el.dataset.pickMount.slice(idx + 1)) || 0);
-      const base = mp === '/' ? '/data/xforge-kvcache' : `${mp.replace(/\/$/, '')}/xforge-kvcache`;
-      ctx.ui.campaignForm.external_cache_path = base;
-      if (safeGb > 0) {
-        const cur = Number(ctx.ui.campaignForm.external_cache_gb || 0);
-        if (!cur || cur > safeGb) ctx.ui.campaignForm.external_cache_gb = Math.min(safeGb, 512);
+    if (el.dataset.toggleOffload && ctx.ui.campaignForm) {
+      const tier = el.dataset.toggleOffload;
+      const oc = ctx.ui.campaignForm.offload_config;
+      if (oc && oc[tier]) {
+        oc[tier].enabled = !oc[tier].enabled;
+        const mid = ctx.ui.campaignForm.machine_id;
+        if (oc[tier].enabled && mid && !(ctx.ui.storageProbes || {})[mid]) {
+          ctx.ui.busyKey = `probe-storage:${mid}`;
+          renderPage();
+          api.probeMachineStorage(mid, '').then((res) => {
+            ctx.ui.busyKey = null;
+            if (res.ok && res.storage) {
+              ctx.ui.storageProbes = { ...(ctx.ui.storageProbes || {}), [mid]: res.storage };
+            }
+            renderPage();
+          }).catch(() => { ctx.ui.busyKey = null; renderPage(); });
+          return;
+        }
+        renderPage();
       }
-      renderPage();
+      return;
+    }
+    if (el.dataset.setOffloadVal && ctx.ui.campaignForm) {
+      const [tier, field, ...rest] = el.dataset.setOffloadVal.split(':');
+      const val = rest.join(':');
+      const oc = ctx.ui.campaignForm.offload_config;
+      if (oc && oc[tier]) {
+        oc[tier][field] = (field === 'quota_gb' || field === 'bw_gbps') ? Number(val) : val;
+        renderPage();
+      }
+      return;
+    }
+    if (el.dataset.pickTierMount && ctx.ui.campaignForm) {
+      const firstColon = el.dataset.pickTierMount.indexOf(':');
+      const lastColon = el.dataset.pickTierMount.lastIndexOf(':');
+      const tier = el.dataset.pickTierMount.slice(0, firstColon);
+      const mp = el.dataset.pickTierMount.slice(firstColon + 1, lastColon);
+      const safeGb = Math.floor(Number(el.dataset.pickTierMount.slice(lastColon + 1)) || 0);
+      const oc = ctx.ui.campaignForm.offload_config;
+      if (oc && oc[tier]) {
+        oc[tier].path = mp === '/' ? '/data/xforge-kvcache' : `${mp.replace(/\/$/, '')}/xforge-kvcache`;
+        if (safeGb > 0 && (!oc[tier].quota_gb || Number(oc[tier].quota_gb) > safeGb)) {
+          oc[tier].quota_gb = Math.min(safeGb, 512);
+        }
+        renderPage();
+      }
       return;
     }
 
@@ -1064,23 +1099,59 @@ document.addEventListener('click', async (e) => {
         showToast(`部署卡数 (${f.target_gpu_count}) 超出机器 ${selM.name} 物理总卡数 (${totalGpus} 卡)，请调小后再创建`, 'error');
         return;
       }
-      if (f.external_cache_type && f.external_cache_type !== 'none' && Number(f.external_cache_gb || 0) > 0) {
-        const st = (ctx.ui.storageProbes || {})[f.machine_id];
-        const mounts = st?.mounts || [];
-        const pStr = (f.external_cache_path || '').trim();
+      const oc = f.offload_config || {};
+      const st = (ctx.ui.storageProbes || {})[f.machine_id];
+      const mounts = st?.mounts || [];
+      const findMount = (pStr) => {
+        const p = (pStr || '').trim();
         let matched = null;
         let bestLen = -1;
         for (const mp of mounts) {
-          if (pStr && (pStr === mp.mountpoint || pStr.startsWith(mp.mountpoint.replace(/\/$/, '') + '/') || mp.mountpoint === '/')) {
+          if (p && (p === mp.mountpoint || p.startsWith(mp.mountpoint.replace(/\/$/, '') + '/') || mp.mountpoint === '/')) {
             if (mp.mountpoint.length > bestLen) { bestLen = mp.mountpoint.length; matched = mp; }
           }
         }
-        if (matched && Number(f.external_cache_gb) > matched.availGiB) {
-          showToast(`外置 KV 配额 (${f.external_cache_gb} GB) 超出分区 ${matched.mountpoint} 实际剩余空间 (${matched.availGiB} GB)，已阻断防止磁盘打满`, 'error');
+        return matched;
+      };
+      if (oc.cpu_ram?.enabled && st?.memAvailableGiB != null && Number(oc.cpu_ram.quota_gb || 0) > st.memAvailableGiB) {
+        showToast(`CPU 内存配额 (${oc.cpu_ram.quota_gb} GB) 超出本机可用内存 (${st.memAvailableGiB} GiB)，已阻断防止 OOM`, 'error');
+        return;
+      }
+      if (oc.local_disk?.enabled && Number(oc.local_disk.quota_gb || 0) > 0) {
+        const dm = findMount(oc.local_disk.path);
+        if (dm && Number(oc.local_disk.quota_gb) > dm.availGiB) {
+          showToast(`本地磁盘配额 (${oc.local_disk.quota_gb} GB) 超出分区 ${dm.mountpoint} 实际剩余 (${dm.availGiB} GB)，已阻断`, 'error');
+          return;
+        }
+      }
+      if (oc.shared_storage?.enabled && Number(oc.shared_storage.quota_gb || 0) > 0) {
+        const sm = findMount(oc.shared_storage.path);
+        if (sm && Number(oc.shared_storage.quota_gb) > sm.availGiB) {
+          showToast(`共享存储配额 (${oc.shared_storage.quota_gb} GB) 超出挂载点 ${sm.mountpoint} 实际剩余 (${sm.availGiB} GB)，已阻断`, 'error');
           return;
         }
       }
       const numOrNull = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
+      const cleanOffload = {
+        cpu_ram: { enabled: Boolean(oc.cpu_ram?.enabled), quota_gb: numOrNull(oc.cpu_ram?.quota_gb) },
+        local_disk: { enabled: Boolean(oc.local_disk?.enabled), path: (oc.local_disk?.path || '').trim(), quota_gb: numOrNull(oc.local_disk?.quota_gb) },
+        shared_storage: {
+          enabled: Boolean(oc.shared_storage?.enabled),
+          vendor: oc.shared_storage?.vendor || 'yanrong_yrcloudfile',
+          path: (oc.shared_storage?.path || '').trim(),
+          quota_gb: numOrNull(oc.shared_storage?.quota_gb),
+          bw_gbps: numOrNull(oc.shared_storage?.bw_gbps),
+        },
+      };
+      const extSumGb = (cleanOffload.cpu_ram.enabled ? (cleanOffload.cpu_ram.quota_gb || 0) : 0)
+        + (cleanOffload.local_disk.enabled ? (cleanOffload.local_disk.quota_gb || 0) : 0)
+        + (cleanOffload.shared_storage.enabled ? (cleanOffload.shared_storage.quota_gb || 0) : 0);
+      const primaryExtType = cleanOffload.shared_storage.enabled
+        ? cleanOffload.shared_storage.vendor
+        : (cleanOffload.cpu_ram.enabled || cleanOffload.local_disk.enabled ? 'dram_nvme' : 'none');
+      const primaryExtPath = cleanOffload.shared_storage.enabled
+        ? cleanOffload.shared_storage.path
+        : (cleanOffload.local_disk.enabled ? cleanOffload.local_disk.path : '');
       const payload = {
         name: f.name.trim(),
         trigger_source: f.trigger_source || 'initial_onboarding',
@@ -1096,10 +1167,11 @@ document.addEventListener('click', async (e) => {
         target_context_len: Math.max(1024, Number(f.target_context_len) || 32768),
         kv_pool_gb: null,
         kv_cache_dtype: f.kv_cache_dtype || 'bf16',
-        external_cache_type: f.external_cache_type || 'none',
-        external_cache_path: (f.external_cache_path || '').trim(),
-        external_cache_gb: numOrNull(f.external_cache_gb),
-        external_cache_bw_gbps: numOrNull(f.external_cache_bw_gbps),
+        external_cache_type: primaryExtType,
+        external_cache_path: primaryExtPath,
+        external_cache_gb: extSumGb > 0 ? extSumGb : null,
+        external_cache_bw_gbps: cleanOffload.shared_storage.enabled ? cleanOffload.shared_storage.bw_gbps : null,
+        offload_config: cleanOffload,
         target_concurrency: Math.max(1, Number(f.target_concurrency) || 16),
         slo_ttft_ms: null,
         slo_tpot_ms: null,
@@ -1793,6 +1865,12 @@ document.addEventListener('input', (e) => {
     ctx.ui.taskForm[t.dataset.taskField] = t.value;
     if (t.dataset.taskField === 'name') ctx.ui.taskForm.nameTouched = true;
   }
+  if (t.dataset.offloadField && ctx.ui.campaignForm?.offload_config) {
+    const [tier, field] = t.dataset.offloadField.split(':');
+    if (ctx.ui.campaignForm.offload_config[tier]) {
+      ctx.ui.campaignForm.offload_config[tier][field] = t.value;
+    }
+  }
   if (t.dataset.subform && t.dataset.subField) {
     const sf = t.dataset.subform === 'campaign'
       ? ctx.ui.campaignForm
@@ -1890,6 +1968,14 @@ document.addEventListener('change', async (e) => {
     if (t.dataset.taskCheck && ctx.ui.taskForm) {
       ctx.ui.taskForm[t.dataset.taskCheck] = t.checked;
       renderPage();
+      return;
+    }
+    if (t.dataset.offloadField && ctx.ui.campaignForm?.offload_config) {
+      const [tier, field] = t.dataset.offloadField.split(':');
+      if (ctx.ui.campaignForm.offload_config[tier]) {
+        ctx.ui.campaignForm.offload_config[tier][field] = t.value;
+        renderPage();
+      }
       return;
     }
     if (t.dataset.subform && t.dataset.subField) {

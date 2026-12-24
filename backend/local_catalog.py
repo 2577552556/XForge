@@ -942,41 +942,43 @@ def scan_and_register_builtin_versions(conn, *, promote_builtin_default: bool = 
                 m_row = conn.execute(
                     "SELECT * FROM machines WHERE auth_status != 'forbidden' ORDER BY last_probe_ok DESC, created_at ASC LIMIT 1"
                 ).fetchone()
-                img_row = conn.execute(
-                    "SELECT * FROM base_images ORDER BY is_default DESC, created_at ASC LIMIT 1"
-                ).fetchone()
-                if m_row and img_row:
+                img_rows = conn.execute(
+                    "SELECT * FROM base_images ORDER BY is_default DESC, created_at ASC"
+                ).fetchall()
+                if m_row and img_rows:
                     m_dict = dict(m_row)
-                    img_uri = img_row["image_uri"]
-                    chk = inspect_offline_env(
-                        {"env_kind": "docker_image_python", "target_component": "evalith", "path": img_uri},
-                        m_dict,
-                    )
-                    if chk.get("ok"):
-                        oid = "oenv-builtin-docker-py"
-                        conn.execute(
-                            """
-                            INSERT OR REPLACE INTO offline_envs
-                            (id, name, env_kind, target_component, python_version, arch, machine_id, path,
-                             sha256, size_bytes, package_count, packages_summary, verify_status, verify_detail, verified_at,
-                             is_default, notes, created_at, updated_at)
-                            VALUES (?, ?, 'docker_image_python', 'evalith', '3.12', 'linux_x86_64', ?, ?,
-                                    '', 0, ?, ?, 'ok', ?, ?, 1, '自动绑定基础镜像内置 Python 环境，免宿主机依赖', ?, ?)
-                            """,
-                            (
-                                oid,
-                                f"{img_row['name']} 内置 Python（默认）",
-                                m_dict["id"],
-                                img_uri,
-                                int(chk.get("package_count") or 0),
-                                chk.get("packages_summary") or "",
-                                chk.get("detail") or "",
-                                now,
-                                now,
-                                now,
-                            ),
+                    for img_row in img_rows:
+                        img_uri = img_row["image_uri"]
+                        chk = inspect_offline_env(
+                            {"env_kind": "docker_image_python", "target_component": "evalith", "path": img_uri},
+                            m_dict,
                         )
-                        offline_env_registered = {"id": oid, "kind": "docker_image_python", "ok": True, "detail": chk.get("detail") or ""}
+                        if chk.get("ok"):
+                            oid = "oenv-builtin-docker-py"
+                            conn.execute(
+                                """
+                                INSERT OR REPLACE INTO offline_envs
+                                (id, name, env_kind, target_component, python_version, arch, machine_id, path,
+                                 sha256, size_bytes, package_count, packages_summary, verify_status, verify_detail, verified_at,
+                                 is_default, notes, created_at, updated_at)
+                                VALUES (?, ?, 'docker_image_python', 'evalith', '3.12', 'linux_x86_64', ?, ?,
+                                        '', 0, ?, ?, 'ok', ?, ?, 1, '自动绑定基础镜像内置 Python 环境，免宿主机依赖', ?, ?)
+                                """,
+                                (
+                                    oid,
+                                    f"{img_row['name']} 内置 Python（默认）",
+                                    m_dict["id"],
+                                    img_uri,
+                                    int(chk.get("package_count") or 0),
+                                    chk.get("packages_summary") or "",
+                                    chk.get("detail") or "",
+                                    now,
+                                    now,
+                                    now,
+                                ),
+                            )
+                            offline_env_registered = {"id": oid, "kind": "docker_image_python", "ok": True, "detail": chk.get("detail") or ""}
+                            break
 
     catalog = refresh_local_catalog("all", conn=conn)
     conn.commit()

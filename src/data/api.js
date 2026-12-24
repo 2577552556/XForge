@@ -94,6 +94,8 @@ export const api = {
   deleteComponent: (id) => request('DELETE', `/api/components/${encodeURIComponent(id)}`),
   resolveComponent: (id) => request('POST', `/api/components/${encodeURIComponent(id)}/verify`),
   verifyComponent: (id) => request('POST', `/api/components/${encodeURIComponent(id)}/verify`),
+  syncComponentLocal: (id) => request('POST', `/api/components/${encodeURIComponent(id)}/sync-local`),
+  loadBuiltinComponents: () => request('POST', '/api/components/load-builtin'),
 
   createImage: (payload) => request('POST', '/api/images', payload),
   updateImage: (id, payload) => request('PUT', `/api/images/${encodeURIComponent(id)}`, payload),

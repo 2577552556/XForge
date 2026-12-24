@@ -78,9 +78,10 @@ function renderPackagesTab(ctx) {
 
       <div class="panel-layer2">
         <div class="filter-left">
-          <span class="text-xs text-subtle">客户服务器断网时，优先使用「上传离线包」或「登记服务器本地目录」，任务执行时由控制面零外网直推目标算力机。</span>
+          <span class="text-xs text-subtle">兼容离线与在线双模：断网优先「载入内置版本 / 上传离线包 / 本地目录」；在线可点「同步到本地」将远端代码拉入控制面本地缓存并自动更新支持矩阵与 Profiles。</span>
         </div>
-        <div class="filter-right">
+        <div class="filter-right flex-wrap">
+          <button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'load-builtin' ? 'disabled' : ''} data-load-builtin-comps="1">${icon('refresh', 13)} ${ctx.ui.busyKey === 'load-builtin' ? '载入中…' : '载入内置版本'}</button>
           <button type="button" class="btn btn-sm" data-open-comp-form="new" data-comp-kind="${filter === 'all' ? 'xengine' : filter}" data-comp-source="local_path">${icon('plus', 13)} 登记本地路径 / 内网 Git</button>
           <button type="button" class="btn btn-sm btn-primary" data-open-comp-form="new" data-comp-kind="${filter === 'all' ? 'xengine' : filter}" data-comp-source="offline_archive">${icon('upload', 13)} 上传离线包</button>
         </div>
@@ -157,6 +158,7 @@ function renderPackagesTab(ctx) {
                     </td>
                     <td class="col-actions">
                       <div class="row-actions">
+                        ${st === 'git' ? `<button type="button" class="btn btn-sm" ${ctx.ui.busyKey === `sync-local:${v.id}` ? 'disabled' : ''} data-sync-comp-local="${escapeHtml(v.id)}" title="在线/内网拉取至控制面本地缓存并刷新支持矩阵/Profiles/套件">${ctx.ui.busyKey === `sync-local:${v.id}` ? '同步中…' : '同步到本地'}</button>` : ''}
                         <button type="button" class="btn btn-sm" data-open-init-evo-ws="${escapeHtml(v.id)}" title="基于该版本拉出本地 Git 演化分支">拉出演化分支</button>
                         <button type="button" class="btn btn-sm" ${busy ? 'disabled' : ''} data-verify-comp="${escapeHtml(v.id)}">${busy ? '校验中…' : (st === 'git' ? '解析 SHA' : '完整性校验')}</button>
                         <button type="button" class="btn btn-sm" data-open-comp-form="${escapeHtml(v.id)}" data-comp-kind="${v.component}">编辑</button>

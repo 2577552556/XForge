@@ -17,7 +17,14 @@ from pydantic import BaseModel, Field
 
 from .ai_tester import BUILTIN_PROVIDER_PRESETS, discover_provider_models, test_ai_model, test_ai_provider
 from .db import REPO_ROOT, get_conn, get_db_path, init_db, mask_secret, utc_now
-from .local_catalog import load_cached_local_catalog, refresh_local_catalog
+from .local_catalog import (
+    _COMP_CACHE_DIRNAME,
+    compute_asset_readiness,
+    get_builtin_root,
+    load_cached_local_catalog,
+    refresh_local_catalog,
+    scan_and_register_builtin_versions,
+)
 from .evolution import (
     create_offline_export_bundle,
     get_exports_root,
@@ -39,6 +46,7 @@ from .release import map_publish_backend, start_release_job
 from .runner import cancel_pipeline_task, start_pipeline_task
 from .sandbox import (
     BUILTIN_EVALITH_SUITES,
+    _ensure_controller_repo_commit,
     check_sandbox_health,
     compute_expiry_utc,
     get_sandbox_logs,
@@ -564,6 +572,7 @@ def api_bootstrap() -> dict[str, Any]:
     try:
         catalog = load_cached_local_catalog(conn)
         conn.commit()
+        asset_readiness = compute_asset_readiness(conn, catalog)
         machines = [_row_to_machine(r) for r in conn.execute("SELECT * FROM machines ORDER BY created_at DESC").fetchall()]
         weights = [
             _row_to_weight(r)
@@ -690,6 +699,8 @@ def api_bootstrap() -> dict[str, Any]:
         "dockerfiles": catalog.get("dockerfiles", []),
         "catalogMeta": catalog.get("meta", {}),
         "catalogUpdatedAt": catalog.get("updatedAt"),
+        "assetReadiness": asset_readiness,
+        "builtinRoot": str(get_builtin_root()),
     }
 
 
@@ -2260,6 +2271,70 @@ def api_verify_component(ver_id: str) -> dict[str, Any]:
         conn.commit()
         updated = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
         return {**res, "version": _row_to_component_version(updated)}
+    finally:
+        conn.close()
+
+
+@app.post("/api/components/{ver_id}/sync-local")
+def api_sync_component_local(ver_id: str) -> dict[str, Any]:
+    """Online/Intranet Git mode: fetch component into controller local cache and re-scan local catalog."""
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到组件版本")
+        comp = row["component"]
+        if (row["source_type"] or "git") != "git":
+            res = _verify_component_row(conn, dict(row))
+            catalog = refresh_local_catalog(comp, conn=conn)
+            conn.commit()
+            return {"ok": bool(res.get("ok")), "detail": res.get("detail") or "已校验本地制品并刷新目录", "catalogMeta": catalog.get("meta", {})}
+
+        repo_url = (row["repo_url"] or "").strip()
+        git_ref = (row["git_ref"] or "main").strip()
+        ok_ref, sha, err_ref = resolve_git_ref(repo_url, git_ref, timeout_s=20)
+        target_sha = sha if (ok_ref and sha) else (row["resolved_sha"] or "")
+        comp_dir = _COMP_CACHE_DIRNAME.get(comp, comp)
+        ok_sync, cache_dir, synced_sha, err_sync = _ensure_controller_repo_commit(comp_dir, repo_url, git_ref, target_sha)
+        now = utc_now()
+        if not ok_sync:
+            conn.execute(
+                "UPDATE component_versions SET verify_status = 'error', verify_detail = ?, verified_at = ?, updated_at = ? WHERE id = ?",
+                (err_sync or err_ref or "同步本地缓存失败", now, now, ver_id),
+            )
+            conn.commit()
+            return {"ok": False, "error": err_sync or err_ref or "同步本地缓存失败"}
+
+        conn.execute(
+            """
+            UPDATE component_versions
+            SET resolved_sha = ?, resolved_at = ?, has_git_history = 1, base_commit = ?,
+                verify_status = 'ok', verify_detail = ?, verified_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (synced_sha, now, synced_sha, f"已同步至控制面本地缓存 ({synced_sha[:12]} · {cache_dir})", now, now, ver_id),
+        )
+        catalog = refresh_local_catalog(comp, conn=conn)
+        conn.commit()
+        updated = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
+        return {
+            "ok": True,
+            "sha": synced_sha,
+            "localPath": str(cache_dir),
+            "detail": f"已同步至本地缓存 {cache_dir} ({synced_sha[:12]}) 并刷新本地代码目录",
+            "version": _row_to_component_version(updated),
+            "catalogMeta": catalog.get("meta", {}),
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/components/load-builtin")
+def api_load_builtin_components() -> dict[str, Any]:
+    """Scan <data>/builtin for bundled offline XEngine/Evolith/Evalith packages and register them."""
+    conn = get_conn()
+    try:
+        return scan_and_register_builtin_versions(conn)
     finally:
         conn.close()
 

@@ -538,8 +538,34 @@ print(json.dumps({"ok": True, "files": files}))
 # Locate active local component source & refresh persisted SQLite catalog
 # ---------------------------------------------------------------------------
 
+def get_builtin_root() -> Path:
+    root = get_db_path().parent / "builtin"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
 def _default_controller_cache(component: str) -> Path:
     return get_db_path().parent / "repos" / _COMP_CACHE_DIRNAME[component]
+
+
+def _find_builtin_artifact(component: str) -> Path | None:
+    """Locate a built-in directory or archive under <data>/builtin for air-gapped out-of-the-box usage."""
+    broot = get_builtin_root()
+    names = [_COMP_CACHE_DIRNAME[component], component, component.upper()]
+    for n in names:
+        d = broot / n
+        if d.is_dir():
+            return d
+        for ext in (".tar.gz", ".tgz", ".tar", ".zip", ".bundle"):
+            f = broot / f"{n}{ext}"
+            if f.is_file():
+                return f
+    # Also match prefixed archive names like xengine-v1.8.tar.gz / evolith-*.tar.gz
+    for p in sorted(broot.iterdir()):
+        low = p.name.lower()
+        if low.startswith(component) and (p.is_dir() or low.endswith((".tar.gz", ".tgz", ".tar", ".zip"))):
+            return p
+    return None
 
 
 def _scan_one_component(conn, component: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -641,6 +667,9 @@ def _scan_one_component(conn, component: str) -> tuple[dict[str, Any], dict[str,
         if repo_url and not repo_url.startswith(("http://", "https://", "git@", "ssh://")):
             local_candidates.append(Path(repo_url).expanduser())
         local_candidates.append(_default_controller_cache(component))
+        builtin_cand = _find_builtin_artifact(component)
+        if builtin_cand is not None:
+            local_candidates.append(builtin_cand)
 
         pref_ref = (row["resolved_sha"] or row["git_ref"] or "").strip()
         for cand in local_candidates:
@@ -664,11 +693,23 @@ def _scan_one_component(conn, component: str) -> tuple[dict[str, Any], dict[str,
                     meta["sourceFile"] = "src/evalith/builtin_suites/*.json"
                     meta["message"] = f"已从控制面本地源码缓存实时检测（{cand}）"
                     return {"evalithSuites": suites}, meta
+            elif cand.is_file():
+                meta["localPath"] = str(cand)
+                try:
+                    data = _scan_archive(component, cand)
+                    meta["status"] = "ok"
+                    meta["sourceFile"] = data.pop("sourceFile", "")
+                    meta["message"] = f"已从内置离线包实时检测（{cand.name}）"
+                    return data, meta
+                except Exception as exc:
+                    meta["status"] = "error"
+                    meta["message"] = f"解析内置离线包失败：{exc}"
+                    return empty_data, meta
 
         meta["status"] = "not_found"
         meta["message"] = (
-            f"未检测到 {component} 的本地源码目录或离线包（控制面缓存 {_default_controller_cache(component)} 不存在）。"
-            f"请在「组件与环境」登记本地目录或上传离线归档包。"
+            f"未检测到 {component} 的本地源码目录或离线包。"
+            f"在线环境可在「组件与环境」点击「同步到本地」；离线环境请上传离线包或放入 {get_builtin_root()} 后点「载入内置版本」。"
         )
         return empty_data, meta
 
@@ -764,3 +805,192 @@ def refresh_local_catalog(component: str = "all", conn=None) -> dict[str, Any]:
     finally:
         if own:
             conn.close()
+
+
+def scan_and_register_builtin_versions(conn) -> dict[str, Any]:
+    """Discover built-in offline artifacts under <data>/builtin and idempotently register them."""
+    from .offline import inspect_local_component_artifact
+
+    broot = get_builtin_root()
+    now = utc_now()
+    found: list[dict[str, Any]] = []
+    missing: list[str] = []
+
+    for comp in ("xengine", "evolith", "evalith"):
+        art = _find_builtin_artifact(comp)
+        if art is None:
+            missing.append(comp)
+            continue
+        source_type = "local_path" if art.is_dir() else "offline_archive"
+        res = inspect_local_component_artifact(comp, str(art))
+        vid = f"ver-builtin-{comp}"
+        display = f"{_COMP_CACHE_DIRNAME[comp]} 内置版本"
+        existing = conn.execute("SELECT id, is_default FROM component_versions WHERE id = ?", (vid,)).fetchone()
+        # Check if this component already has a locally verified default; if not, promote built-in as default
+        cur_def = conn.execute(
+            "SELECT id, source_type, verify_status FROM component_versions WHERE component = ? AND is_default = 1 LIMIT 1",
+            (comp,),
+        ).fetchone()
+        promote_default = cur_def is None or (cur_def["source_type"] == "git" and not _default_controller_cache(comp).is_dir())
+        if promote_default:
+            conn.execute("UPDATE component_versions SET is_default = 0 WHERE component = ?", (comp,))
+
+        rsha = res.get("resolved_sha") or (res.get("sha256") or "")[:40]
+        if existing:
+            conn.execute(
+                """
+                UPDATE component_versions
+                SET source_type = ?, artifact_path = ?, artifact_machine_id = '',
+                    sha256 = ?, size_bytes = ?, detected_version = ?, resolved_sha = ?,
+                    resolved_at = ?, has_git_history = ?, base_commit = ?,
+                    verify_status = ?, verify_detail = ?, verified_at = ?,
+                    is_default = CASE WHEN ? = 1 THEN 1 ELSE is_default END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    source_type,
+                    str(art),
+                    res.get("sha256") or "",
+                    int(res.get("size_bytes") or 0),
+                    res.get("detected_version") or "",
+                    rsha,
+                    now if res.get("ok") else None,
+                    1 if res.get("has_git_history") else 0,
+                    res.get("base_commit") or "",
+                    "ok" if res.get("ok") else "error",
+                    res.get("detail") or "",
+                    now,
+                    1 if promote_default else 0,
+                    now,
+                    vid,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO component_versions
+                (id, component, name, source_type, repo_url, git_ref, artifact_path, artifact_machine_id,
+                 sha256, size_bytes, detected_version, resolved_sha, resolved_at,
+                 has_git_history, base_commit, is_default, notes, verify_status, verify_detail, verified_at,
+                 created_at, updated_at)
+                VALUES (?, ?, ?, ?, '', 'builtin', ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    vid,
+                    comp,
+                    display,
+                    source_type,
+                    str(art),
+                    res.get("sha256") or "",
+                    int(res.get("size_bytes") or 0),
+                    res.get("detected_version") or "",
+                    rsha,
+                    now if res.get("ok") else None,
+                    1 if res.get("has_git_history") else 0,
+                    res.get("base_commit") or "",
+                    1 if promote_default else 0,
+                    f"随控制面内置目录自动发现（{broot}），断网环境开箱即用",
+                    "ok" if res.get("ok") else "error",
+                    res.get("detail") or "",
+                    now,
+                    now,
+                    now,
+                ),
+            )
+        found.append({"component": comp, "id": vid, "path": str(art), "ok": bool(res.get("ok")), "detail": res.get("detail") or ""})
+
+    catalog = refresh_local_catalog("all", conn=conn)
+    conn.commit()
+    return {
+        "ok": True,
+        "builtinRoot": str(broot),
+        "found": found,
+        "missing": missing,
+        "catalogMeta": catalog.get("meta", {}),
+    }
+
+
+def compute_asset_readiness(conn, catalog: dict[str, Any]) -> dict[str, Any]:
+    """Compute Stage 0 Asset Preparation readiness across all 5 pillars (air-gapped & online compatible)."""
+    machines = [dict(r) for r in conn.execute("SELECT id, name, auth_status, last_probe_ok FROM machines").fetchall()]
+    avail_machines = [m for m in machines if m.get("auth_status") != "forbidden"]
+    online_machines = [m for m in avail_machines if m.get("last_probe_ok") == 1]
+
+    weights = [dict(r) for r in conn.execute("SELECT id, inspect_status FROM model_weights").fetchall()]
+    ok_weights = [w for w in weights if w.get("inspect_status") == "ok"]
+
+    images = [dict(r) for r in conn.execute("SELECT id FROM base_images").fetchall()]
+    oenvs = [dict(r) for r in conn.execute("SELECT id, verify_status FROM offline_envs").fetchall()]
+    ok_oenvs = [e for e in oenvs if e.get("verify_status") == "ok"]
+
+    ai_models = [dict(r) for r in conn.execute("SELECT id, enabled, last_test_ok FROM ai_models").fetchall()]
+    enabled_ai = [m for m in ai_models if m.get("enabled") == 1]
+    tested_ai = [m for m in enabled_ai if m.get("last_test_ok") == 1]
+
+    cmeta = catalog.get("meta") or {}
+    comp_status = {
+        c: (cmeta.get(c) or {}).get("status") == "ok"
+        for c in ("xengine", "evalith", "evolith")
+    }
+    comp_ready_cnt = sum(1 for v in comp_status.values() if v)
+    missing_comps = [c for c, ok in comp_status.items() if not ok]
+
+    checks = [
+        {
+            "key": "machines",
+            "title": "算力机器",
+            "route": "machines",
+            "status": "ready" if online_machines else ("warning" if avail_machines else "missing"),
+            "summary": f"{len(online_machines)} 台在线 / 共 {len(avail_machines)} 台可用",
+            "detail": "已完成 SSH/本地 GPU 探测，可直接分配空闲卡" if online_machines else "请先登记算力机器并执行一次硬件探测",
+            "required": True,
+        },
+        {
+            "key": "weights",
+            "title": "模型权重",
+            "route": "weights",
+            "status": "ready" if ok_weights else ("warning" if weights else "missing"),
+            "summary": f"{len(ok_weights)} 份已解析 / 共 {len(weights)} 份",
+            "detail": "已读取 config.json 并匹配本地 XEngine 支持矩阵" if ok_weights else "请扫描或登记模型权重并执行关键信息解析",
+            "required": True,
+        },
+        {
+            "key": "components",
+            "title": "三组件本地代码",
+            "route": "components",
+            "status": "ready" if comp_ready_cnt == 3 else ("warning" if comp_ready_cnt > 0 else "missing"),
+            "summary": f"{comp_ready_cnt}/3 本地就绪（矩阵 {len(catalog.get('supportMatrix', []))} · Profiles {len(catalog.get('profiles', []))} · 套件 {len(catalog.get('evalithSuites', []))}）",
+            "detail": "XEngine / Evalith / Evolith 均已本地就绪，兼容离线与在线执行" if comp_ready_cnt == 3 else f"缺少本地代码：{', '.join(missing_comps)}（在线可点「同步到本地」，离线可上传包或「载入内置版本」）",
+            "required": True,
+        },
+        {
+            "key": "runtime",
+            "title": "基础镜像与离线依赖",
+            "route": "components",
+            "status": "ready" if (images and ok_oenvs) else ("warning" if images else "missing"),
+            "summary": f"镜像 {len(images)} 个 · 离线 Python/Wheelhouse {len(ok_oenvs)} 套",
+            "detail": "基础镜像与离线 Python 依赖均已就绪" if (images and ok_oenvs) else (
+                "基础镜像已就绪；纯断网节点建议在「离线运行依赖」补充 Wheelhouse 或预装 Python" if images else "请扫描节点本地 Docker 镜像或从离线 tar 加载基础镜像"
+            ),
+            "required": True,
+        },
+        {
+            "key": "ai",
+            "title": "AI 模型与角色路由",
+            "route": "ai-models",
+            "status": "ready" if tested_ai else ("warning" if enabled_ai else "optional"),
+            "summary": f"已测通 {len(tested_ai)} / 启用 {len(enabled_ai)} 个",
+            "detail": "支持 Agent 自动修复、Day-0 Runner 与 Evolith 自优化" if tested_ai else "仅跑基线/人工验收时可选；启用 Agent 自优化前请配置并测通本地或在线 AI 模型",
+            "required": False,
+        },
+    ]
+
+    required_checks = [c for c in checks if c["required"]]
+    ready_required = sum(1 for c in required_checks if c["status"] == "ready")
+    return {
+        "readyRequired": ready_required,
+        "totalRequired": len(required_checks),
+        "allRequiredReady": ready_required == len(required_checks),
+        "checks": checks,
+    }

@@ -45,6 +45,47 @@ export function renderDashboard(ctx) {
     </div>
 
     <div class="page-body">
+      <!-- Stage 0 资产筹备就绪检查（离线 & 在线双模） -->
+      ${(() => {
+        const ar = ctx.data.assetReadiness;
+        if (!ar || !Array.isArray(ar.checks)) return '';
+        return `
+          <div class="card-l2-padded flex-col" style="gap:12px;">
+            <div class="flex-between flex-wrap" style="gap:8px;">
+              <div>
+                <h2 class="card-title">Stage 0 · 资产筹备就绪检查（兼容离线 & 在线双模）</h2>
+                <p class="card-subtitle">必选前置资产已就绪 <strong>${ar.readyRequired}/${ar.totalRequired}</strong> 项；点击任意卡片直达配置或修复</p>
+              </div>
+              <div class="flex-row">
+                ${ar.allRequiredReady ? statusTag('全部前置资产就绪', 'success') : statusTag('存在待完善项', 'warning')}
+                <button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'catalog:all' ? 'disabled' : ''} data-refresh-local-catalog="all">${icon('refresh', 13)} 重新检测本地代码</button>
+              </div>
+            </div>
+            <div class="kv-grid cols-5" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;">
+              ${ar.checks.map((ck) => {
+                const badge = ck.status === 'ready'
+                  ? statusTag('就绪', 'success', false)
+                  : ck.status === 'warning'
+                    ? statusTag('待完善', 'warning', false)
+                    : ck.status === 'optional'
+                      ? neutralTag('可选')
+                      : statusTag('缺失', 'error', false);
+                return `
+                  <button type="button" class="card-l3 flex-col" style="gap:6px;text-align:left;cursor:pointer;" data-nav="${escapeHtml(ck.route)}">
+                    <div class="flex-between" style="width:100%;">
+                      <span class="text-sm fw-600">${escapeHtml(ck.title)}</span>
+                      ${badge}
+                    </div>
+                    <div class="font-mono text-xs fw-500">${escapeHtml(ck.summary)}</div>
+                    <div class="text-xs text-muted">${escapeHtml(ck.detail)}</div>
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        `;
+      })()}
+
       <!-- 6 阶段真实资产与交付计数 -->
       <div class="card-l1">
         <div class="flex-between">

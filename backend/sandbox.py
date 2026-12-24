@@ -260,7 +260,7 @@ def sync_component_version(
         return False, "", f"组件 {comp_row.get('name')} 未配置离线包或本地路径"
 
     # Case 1: Path already resides on the target compute machine -> zero network transfer
-    if source_type == "local_path" and art_mid and art_mid == machine.get("id"):
+    if source_type in ("local_path", "remote_path") and art_mid and art_mid == machine.get("id"):
         if log_cb:
             log_cb(f"复用目标机本地 {display_dir_name} 路径 {art_path} -> {target_dir}（零外网）…")
         script = f"""set -e

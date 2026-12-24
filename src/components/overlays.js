@@ -1529,6 +1529,29 @@ function buildTaskDetail(ctx, d) {
               <strong>本轮人工改进要求：</strong>${escapeHtml(activeRun.user_feedback)}
             </div>
           ` : ''}
+          ${(activeRun.agent_trace || []).length ? `
+            <div class="eng-soft-block" style="padding:10px 12px;">
+              <div class="text-xs fw-600" style="margin-bottom:8px;color:var(--c-ink);">多 Agent 协同流水线（Architect → Coder → Reviewer 自动闭环修复）</div>
+              <div class="flex-col" style="gap:6px;">
+                ${activeRun.agent_trace.map((st) => {
+                  const tone = st.status === 'completed' ? 'success' : st.status === 'running' ? 'navy' : st.status === 'warning' ? 'warning' : 'error';
+                  const lbl = st.status === 'completed' ? '完成' : st.status === 'running' ? '执行中' : st.status === 'warning' ? '触发修复' : '失败';
+                  return `
+                    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:7px 9px;border-radius:var(--r-sm);background:var(--c-surface);border:1px solid var(--c-border-subtle);">
+                      <div style="min-width:0;flex:1;">
+                        <div class="flex-row flex-wrap" style="gap:6px;">
+                          <strong class="text-xs">${escapeHtml(st.title || st.agent)}</strong>
+                          ${statusTag(lbl, tone, st.status === 'running')}
+                          <span class="font-mono text-xs text-subtle">${escapeHtml(st.model || '')}${st.elapsed_s ? ` · ${st.elapsed_s}s` : ''}</span>
+                        </div>
+                        ${st.summary ? `<div class="text-xs text-muted" style="margin-top:4px;white-space:pre-wrap;line-height:1.45;">${escapeHtml(st.summary.slice(0, 280))}${st.summary.length > 280 ? '…' : ''}</div>` : ''}
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          ` : ''}
           ${(activeRun.generated_files || []).length ? `
             <details class="card-l3" open>
               <summary class="text-xs fw-600" style="cursor:pointer;">

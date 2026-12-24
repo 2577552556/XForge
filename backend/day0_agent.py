@@ -1,13 +1,19 @@
-"""Autonomous & user-steerable Day-0 StepRunner AI coding agent for XForge.
+"""Multi-Agent Day-0 StepRunner AI coding, verification & surgical repair pipeline for XForge.
 
-When offline preflight (`xengine_worker.capabilities --json`) reports that the target
-`(backend, model_type)` lacks a verified StepRunner:
-1. Automatically triggers an AI coding run using the bound `day0_runner` model
-   (falling back to any enabled coding/general AI model).
-2. Allows users to inspect generated code, view py_compile + capabilities re-check
-   validation, edit the system/user prompt template (globally or per-attempt), provide
-   structured feedback when the result is unsatisfactory, and manually re-trigger
-   subsequent iterations.
+Architecture (3 Collaborative Agents):
+  1. Architect Agent (`evalith_triage` role binding):
+     Inspects model config.json, quantization/precision, target backend, and existing
+     XEngine StepRunner conventions to produce a concrete adaptation blueprint.
+  2. Coder Agent (`day0_runner` role binding):
+     Uses the Architect blueprint + user-editable System/User prompts (+ user feedback
+     or Reviewer repair instructions) to write the complete StepRunner Python module
+     and `BackendCapability` registration entry.
+  3. Reviewer / Verifier Agent (`evolith_proposer` role binding):
+     Applies generated files to the target machine's isolated XEngine workspace
+     (safely restoring `capabilities.py.orig` before each patch), executes real
+     `py_compile` + `docker run ... python3 -m xengine_worker.capabilities --json`.
+     If verification fails, Reviewer diagnoses the exact root cause and automatically
+     loops back to Coder for surgical repair (up to MAX_AUTO_REPAIR_ROUNDS).
 """
 from __future__ import annotations
 
@@ -28,6 +34,19 @@ from .local_catalog import get_builtin_root
 from .prober import _run_remote_or_local
 
 DEFAULT_DAY0_PROMPT_KEY = "day0_runner"
+MAX_AUTO_REPAIR_ROUNDS = 2
+
+ARCHITECT_SYSTEM_PROMPT = """你是 XEngine 推理引擎架构分析 Agent（Architect Agent）。
+你的职责是根据目标模型的 config.json 元数据、量化精度、目标硬件后端（SM120/Ascend/DCU/Sail）以及 XEngine 能力矩阵规范，输出一份精炼、准确、可执行的 Day-0 StepRunner 适配蓝图（不超过 600 字）：
+1. 明确 `BackendCapability` 的精确字段：`backend`、`model_types`、`runner_class`、`supported_precisions`（必须包含实测 precision）、`supported_world_sizes`（必须包含当前 world_size）、`supported_pp_sizes`。
+2. 指出模型架构要点（Dense / MoE / MLA / Hybrid、层数、Attention/GQA、RoPE、量化格式如 modelopt/NVFP4/FP8/BF16）与权重加载注意事项。
+3. 指出与参考 Runner 的核心差异及最容易导致 `py_compile` 或 `capabilities --json` 失败的坑。"""
+
+REVIEWER_SYSTEM_PROMPT = """你是 XEngine 代码审查与自动修复诊断 Agent（Reviewer / Verifier Agent）。
+刚才的代码编写 Agent 生成了 Day-0 StepRunner 与 BackendCapability 注册项，但在目标机自动校验（`py_compile` 或 `xengine_worker.capabilities --json`）中未通过。
+请根据报错日志给出极度具体、可直接执行的 Surgical Repair 修复指令（不超过 400 字）：
+1. 定位精确根因（例如语法错误行号、缺失字段、`supported_precisions` 未包含 `modelopt`、`supported_world_sizes` 未包含 `1`、`model_types` 拼写不一致等）；
+2. 明确告诉代码编写 Agent 需要修改哪几处代码和 `BackendCapability` 字段，确保下一轮校验 100% 通过。"""
 
 DEFAULT_DAY0_SYSTEM_PROMPT = """你是一位精通 XEngine 推理引擎架构（SM120 / Ascend / DCU / Sail）的资深 GPU/NPU 推理系统工程师，负责为新模型编写 Day-0 StepRunner。
 
@@ -36,7 +55,7 @@ DEFAULT_DAY0_SYSTEM_PROMPT = """你是一位精通 XEngine 推理引擎架构（
 2. 优先对齐 Hugging Face Eager 逐层前向语义（Embedding → Transformer Layers / MoE / Attention / RoPE / Norm → LM Head），确保 greedy logits 与参考实现一致。
 3. 必须同时提供：
    - 新的 StepRunner 实现文件（放在 `worker/xengine_worker/models/<slug>_<backend>.py`）；
-   - 需要添加到 `worker/xengine_worker/capabilities.py` 中 `CAPABILITY_MATRIX` 的 `BackendCapability(...)` 声明片段（放在 `===CAPABILITY_ENTRY=== ... ===END_CAPABILITY_ENTRY===` 块中，便于平台自动注册并复检 `capabilities --json`）。
+   - 需要添加到 `worker/xengine_worker/capabilities.py` 中 `CAPABILITY_MATRIX` 的 `BackendCapability(...)` 声明片段（放在 `===CAPABILITY_ENTRY=== ... ===END_CAPABILITY_ENTRY===` 块中，其中 `supported_precisions` 必须包含当前模型实测 precision，`supported_world_sizes` 必须包含当前 world_size，`model_types` 必须包含当前 model_type）。
 4. 输出格式必须严格使用以下文件定界符，方便系统自动落盘与语法校验：
 
 ===FILE: worker/xengine_worker/models/<filename>.py===
@@ -111,6 +130,18 @@ def _append_run_log(run_id: str, line: str) -> None:
         conn.execute(
             "UPDATE day0_runs SET log_text = ?, updated_at = ? WHERE id = ?",
             (new_log, utc_now(), run_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _save_agent_trace(run_id: str, trace: list[dict[str, Any]]) -> None:
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE day0_runs SET agent_trace_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(trace, ensure_ascii=False), utc_now(), run_id),
         )
         conn.commit()
     finally:
@@ -229,7 +260,11 @@ def save_day0_prompt_template(
         conn.close()
 
 
-def resolve_day0_ai_model(conn, override_model_pk: str = "") -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+def resolve_role_ai_model(
+    conn,
+    role_key: str = "day0_runner",
+    override_model_pk: str = "",
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     def _load_pair(model_pk: str):
         if not model_pk:
             return None, None
@@ -252,15 +287,17 @@ def resolve_day0_ai_model(conn, override_model_pk: str = "") -> tuple[dict[str, 
         if p and m:
             return p, m
 
-    role = conn.execute(
-        "SELECT primary_model_id, fallback_model_id FROM agent_role_bindings WHERE role_key = 'day0_runner'"
-    ).fetchone()
-    if role:
-        for cand in (role["primary_model_id"], role["fallback_model_id"]):
-            if cand:
-                p, m = _load_pair(cand)
-                if p and m:
-                    return p, m
+    for rk in (role_key, "day0_runner"):
+        role = conn.execute(
+            "SELECT primary_model_id, fallback_model_id FROM agent_role_bindings WHERE role_key = ?",
+            (rk,),
+        ).fetchone()
+        if role:
+            for cand in (role["primary_model_id"], role["fallback_model_id"]):
+                if cand:
+                    p, m = _load_pair(cand)
+                    if p and m:
+                        return p, m
 
     rows = conn.execute(
         """
@@ -285,6 +322,10 @@ def resolve_day0_ai_model(conn, override_model_pk: str = "") -> tuple[dict[str, 
         if p and m:
             return p, m
     return None, None
+
+
+def resolve_day0_ai_model(conn, override_model_pk: str = "") -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    return resolve_role_ai_model(conn, "day0_runner", override_model_pk)
 
 
 def _read_reference_excerpt(backend: str) -> str:
@@ -320,12 +361,8 @@ def _extract_diag_from_task(task: dict[str, Any], weight: dict[str, Any] | None,
             meta = json.loads(weight["metadata_json"])
         except Exception:
             meta = {}
-    m_type = (
-        (re.search(r"model_type='([^']+)'", log) or re.search(r"model_type=([a-zA-Z0-9_.-]+)", log))
-    )
-    backend_m = (
-        (re.search(r"backend='([^']+)'", log) or re.search(r"backend=([a-zA-Z0-9_.-]+)", log))
-    )
+    m_type = re.search(r"model_type='([^']+)'", log) or re.search(r"model_type=([a-zA-Z0-9_.-]+)", log)
+    backend_m = re.search(r"backend='([^']+)'", log) or re.search(r"backend=([a-zA-Z0-9_.-]+)", log)
     prec_m = re.search(r"precision=([a-zA-Z0-9_.-]+)", log)
     tp_m = re.search(r"tp=(\d+)", log)
     cap_err_lines = [l.strip() for l in log.splitlines() if "[capabilities ERROR]" in l or "BLOCKED:" in l]
@@ -393,8 +430,8 @@ def build_rendered_day0_prompt(
         "{{suggested_file_path}}": suggested_file,
         "{{suggested_class_name}}": suggested_class,
         "{{capabilities_error}}": str(d.get("capabilities_error") or ""),
-        "{{model_config_json}}": json.dumps(d.get("model_config") or {}, ensure_ascii=False, indent=2)[:4000],
-        "{{reference_excerpt}}": _read_reference_excerpt(backend)[:5000],
+        "{{model_config_json}}": json.dumps(d.get("model_config") or {}, ensure_ascii=False, indent=2)[:2500],
+        "{{reference_excerpt}}": _read_reference_excerpt(backend)[:2800],
         "{{previous_attempt_summary}}": prev_summary,
         "{{user_feedback}}": fb_block,
     }
@@ -409,14 +446,14 @@ def call_llm_sync(
     model: dict[str, Any],
     system_prompt: str,
     user_prompt: str,
-    max_tokens: int = 8192,
+    max_tokens: int = 16384,
 ) -> tuple[bool, str, str]:
     """Call configured AI provider (OpenAI-compatible / Anthropic / Gemini / local_xengine)."""
     ptype = provider.get("provider_type", "openai_compatible")
     base_url = (provider.get("base_url") or "").rstrip("/")
     api_key = provider.get("api_key") or ""
     proxy_url = (provider.get("proxy_url") or "").strip()
-    timeout_s = max(float(provider.get("timeout_s") or 60), 180.0)
+    timeout_s = max(float(provider.get("timeout_s") or 60), 240.0)
     model_id = model["model_id"]
 
     if not base_url:
@@ -426,7 +463,8 @@ def call_llm_sync(
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
 
-    try:
+    def _invoke(tok_limit: int, extra_nudge: str = "") -> tuple[bool, str, str, str]:
+        up = f"{user_prompt}\n\n{extra_nudge}" if extra_nudge else user_prompt
         with httpx.Client(**client_kwargs) as client:
             if ptype == "anthropic":
                 url = f"{base_url}/messages" if base_url.endswith("/v1") else f"{base_url}/v1/messages"
@@ -439,9 +477,9 @@ def call_llm_sync(
                     },
                     json={
                         "model": model_id,
-                        "max_tokens": max_tokens,
+                        "max_tokens": min(tok_limit, 8192),
                         "system": system_prompt,
-                        "messages": [{"role": "user", "content": user_prompt}],
+                        "messages": [{"role": "user", "content": up}],
                     },
                 )
             elif ptype == "gemini":
@@ -451,8 +489,8 @@ def call_llm_sync(
                     headers={"Content-Type": "application/json"},
                     json={
                         "systemInstruction": {"parts": [{"text": system_prompt}]},
-                        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                        "generationConfig": {"temperature": 0.2, "maxOutputTokens": max_tokens},
+                        "contents": [{"role": "user", "parts": [{"text": up}]}],
+                        "generationConfig": {"temperature": 0.2, "maxOutputTokens": tok_limit},
                     },
                 )
             else:
@@ -466,30 +504,53 @@ def call_llm_sync(
                         "model": model_id,
                         "messages": [
                             {"role": "system", "content": system_prompt},
-                            {"role": "user", "content": user_prompt},
+                            {"role": "user", "content": up},
                         ],
                         "temperature": 0.2,
-                        "max_tokens": max_tokens,
+                        "max_tokens": tok_limit,
                     },
                 )
 
         if resp.status_code >= 400:
-            return False, "", f"HTTP {resp.status_code}: {resp.text[:320]}"
+            return False, "", f"HTTP {resp.status_code}: {resp.text[:320]}", ""
 
         data = resp.json()
         text = ""
+        reasoning = ""
+        finish_reason = ""
         if "choices" in data and data["choices"]:
-            msg = data["choices"][0].get("message") or {}
+            ch0 = data["choices"][0]
+            finish_reason = str(ch0.get("finish_reason") or "")
+            msg = ch0.get("message") or {}
             text = str(msg.get("content") or "")
+            reasoning = str(msg.get("reasoning_content") or "")
         elif "content" in data and isinstance(data["content"], list):
             text = "\n".join(str(b.get("text") or "") for b in data["content"] if b.get("type") == "text")
         elif "candidates" in data and data["candidates"]:
             parts = (data["candidates"][0].get("content") or {}).get("parts") or []
             text = "\n".join(str(p.get("text") or "") for p in parts)
 
-        if not text.strip():
-            return False, "", "AI 模型返回内容为空"
-        return True, text, ""
+        if text.strip():
+            return True, text, "", finish_reason
+        if reasoning.strip():
+            return False, reasoning, f"思考过程耗尽 max_tokens={tok_limit} (finish_reason={finish_reason})，未输出最终正文", finish_reason
+        return False, "", f"AI 模型返回内容为空 (finish_reason={finish_reason or 'unknown'})", finish_reason
+
+    try:
+        ok, text, err, fin = _invoke(max_tokens)
+        if ok:
+            return True, text, ""
+        # Auto-retry once with larger token budget & concise-reasoning nudge when reasoning exhausts max_tokens
+        if fin == "length" or "耗尽 max_tokens" in err:
+            retry_tokens = min(max(max_tokens * 2, 16384), 32768)
+            ok2, text2, err2, _ = _invoke(
+                retry_tokens,
+                extra_nudge="【重要】请大幅精简内部思考过程，立即直接输出最终结果与代码，不要冗长推演。",
+            )
+            if ok2:
+                return True, text2, ""
+            return False, "", err2 or err
+        return False, "", err
     except Exception as exc:
         return False, "", f"调用 AI 模型失败：{exc}"
 
@@ -499,7 +560,6 @@ def parse_generated_artifacts(raw_text: str, backend: str, model_type: str) -> t
     for m in re.finditer(r"===FILE:\s*([^\n=]+?)\s*===\s*\n(.*?)===END_FILE===", raw_text, re.S):
         rel = m.group(1).strip().lstrip("/")
         code = m.group(2).strip()
-        # Strip optional markdown code fences inside FILE block
         fence = re.match(r"^```[a-zA-Z0-9_-]*\n(.*?)\n```$", code, re.S)
         if fence:
             code = fence.group(1).strip()
@@ -513,7 +573,6 @@ def parse_generated_artifacts(raw_text: str, backend: str, model_type: str) -> t
         if fence:
             cap_entry = fence.group(1).strip()
 
-    # Fallback: if the model used standard ```python fences instead of ===FILE:===
     if not files:
         py_blocks = re.findall(r"```python\s*\n(.*?)```", raw_text, re.S)
         if py_blocks:
@@ -569,14 +628,16 @@ def _apply_and_validate(
         if rel.endswith(".py"):
             written_py.append(target_path)
 
-    # Optionally inject BackendCapability entry into work_dir/XEngine/worker/xengine_worker/capabilities.py
+    # Patch capabilities.py cleanly from a preserved .orig backup so retries never duplicate entries
     if cap_entry and "BackendCapability(" in cap_entry:
         cap_path = f"{xengine_dir}/worker/xengine_worker/capabilities.py"
         b64_cap = base64.b64encode(cap_entry.encode("utf-8")).decode("ascii")
         patch_script = (
             "import base64, pathlib, re; "
             f"p=pathlib.Path({cap_path!r}); "
-            "src=p.read_text(encoding='utf-8'); "
+            "orig=p.with_suffix('.py.orig'); "
+            "src=orig.read_text(encoding='utf-8') if orig.is_file() else p.read_text(encoding='utf-8'); "
+            "orig.is_file() or orig.write_text(src, encoding='utf-8'); "
             f"entry=base64.b64decode({b64_cap!r}).decode('utf-8').strip().rstrip(',') + ',\\n'; "
             "m=re.search(r'(CAPABILITY_MATRIX\\s*:\\s*tuple\\[BackendCapability,\\s*\\.\\.\\.\\]\\s*=\\s*\\()', src); "
             "assert m, 'CAPABILITY_MATRIX anchor not found'; "
@@ -598,7 +659,7 @@ def _apply_and_validate(
         ok_syn, out_syn, err_syn = _run_remote(machine, f"python3 -m py_compile {py_args}", timeout_s=20)
         if not ok_syn:
             logs.append(f"[PY_COMPILE FAIL] {err_syn or out_syn}")
-            return True, xengine_dir, False, "Python 语法校验未通过（请查看校验日志并再次触发 AI 修复）", "\n".join(logs)
+            return True, xengine_dir, False, "Python 语法校验未通过", "\n".join(logs)
         logs.append(f"[PY_COMPILE OK] 已通过 {len(written_py)} 个 Python 文件语法校验")
 
     # Step B: Re-run capabilities --json inside base image
@@ -617,7 +678,7 @@ def _apply_and_validate(
         raw_json = out_cap.strip() if out_cap.strip().startswith("{") else ""
         if not raw_json and "{" in out_cap:
             raw_json = out_cap[out_cap.find("{") :]
-        logs.append(f"[CAPABILITIES RE-CHECK] {(raw_json or err_cap or out_cap)[:500]}")
+        logs.append(f"[CAPABILITIES RE-CHECK] {(raw_json or err_cap or out_cap)[:700]}")
         if raw_json:
             try:
                 diag = json.loads(raw_json)
@@ -655,7 +716,9 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
         if task_d.get("base_image_id"):
             bi = conn.execute("SELECT * FROM base_images WHERE id = ?", (task_d["base_image_id"],)).fetchone()
             base_image = dict(bi) if bi else None
-        provider, model = resolve_day0_ai_model(conn, run_d.get("ai_model_pk") or "")
+        arch_prov, arch_model = resolve_role_ai_model(conn, "evalith_triage", run_d.get("ai_model_pk") or "")
+        coder_prov, coder_model = resolve_role_ai_model(conn, "day0_runner", run_d.get("ai_model_pk") or "")
+        rev_prov, rev_model = resolve_role_ai_model(conn, "evolith_proposer", run_d.get("ai_model_pk") or "")
         now = utc_now()
         conn.execute(
             "UPDATE day0_runs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ?",
@@ -665,7 +728,7 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
     finally:
         conn.close()
 
-    if not provider or not model:
+    if not coder_prov or not coder_model:
         msg = "尚未配置或启用可用 AI 模型，请前往「AI 模型配置」添加模型并绑定至 Day-0 StepRunner 编写 Agent 后重试。"
         _append_run_log(run_id, f"BLOCKED: {msg}")
         conn = get_conn()
@@ -679,86 +742,206 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
             conn.close()
         return
 
-    model_label = f"{model.get('display_name') or model['model_id']} ({provider.get('name') or ''})"
+    trace: list[dict[str, Any]] = []
+    coder_label = f"{coder_model.get('display_name') or coder_model['model_id']} ({coder_prov.get('name') or ''})"
+    arch_label = f"{arch_model.get('display_name') or arch_model['model_id']} ({arch_prov.get('name') or ''})" if (arch_prov and arch_model) else coder_label
+    rev_label = f"{rev_model.get('display_name') or rev_model['model_id']} ({rev_prov.get('name') or ''})" if (rev_prov and rev_model) else coder_label
+
     _append_run_log(
         run_id,
-        f"开始第 {run_d['attempt_no']} 次 Day-0 StepRunner AI 编写（模型={model_label}，backend={run_d['backend']}，model_type={run_d['model_type']}）…",
+        f"启动第 {run_d['attempt_no']} 次多 Agent Day-0 协同编写（Architect={arch_label} → Coder={coder_label} → Reviewer={rev_label}）",
     )
 
-    t0 = time.perf_counter()
-    ok_llm, raw_text, err_llm = call_llm_sync(
-        provider=provider,
-        model=model,
-        system_prompt=run_d["system_prompt"],
-        user_prompt=run_d["user_prompt"],
-    )
-    elapsed_s = round(time.perf_counter() - t0, 1)
+    # ── Stage 1: Architect Agent ──
+    blueprint = ""
+    if arch_prov and arch_model:
+        step_arch = {
+            "agent": "architect",
+            "title": "Agent 1 · 架构分析 Agent",
+            "model": arch_label,
+            "status": "running",
+            "elapsed_s": 0.0,
+            "summary": "正在分析模型 config.json、精度与 XEngine 能力矩阵约束…",
+        }
+        trace.append(step_arch)
+        _save_agent_trace(run_id, trace)
+        _append_run_log(run_id, f"[Agent 1 · Architect] 开始分析 {run_d['model_type']} ({run_d['backend']}, precision={run_d['precision']})…")
+        t0 = time.perf_counter()
+        ok_a, txt_a, err_a = call_llm_sync(
+            provider=arch_prov,
+            model=arch_model,
+            system_prompt=ARCHITECT_SYSTEM_PROMPT,
+            user_prompt=run_d["user_prompt"][:7000] + "\n\n请直接输出精炼的架构蓝图（不要冗长思考）。",
+            max_tokens=6144,
+        )
+        step_arch["elapsed_s"] = round(time.perf_counter() - t0, 1)
+        if ok_a:
+            blueprint = txt_a.strip()
+            step_arch["status"] = "completed"
+            step_arch["summary"] = blueprint[:600]
+            _append_run_log(run_id, f"[Agent 1 · Architect] 架构蓝图完成 ({step_arch['elapsed_s']}s，{len(blueprint)} 字符)")
+        else:
+            step_arch["status"] = "warning"
+            step_arch["summary"] = f"架构分析跳过（{err_a}），直接进入编写阶段"
+            _append_run_log(run_id, f"[Agent 1 · Architect WARN] {err_a}")
+        _save_agent_trace(run_id, trace)
 
-    if not ok_llm:
-        _append_run_log(run_id, f"AI 调用失败 ({elapsed_s}s)：{err_llm}")
-        _append_task_log_note(run_d["task_id"], f"[Day-0 AI #{run_d['attempt_no']}] 调用失败：{err_llm}")
-        conn = get_conn()
-        try:
-            conn.execute(
-                "UPDATE day0_runs SET status = 'failed', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?",
-                (err_llm, utc_now(), utc_now(), run_id),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        return
-
-    _append_run_log(run_id, f"AI 生成完成 ({elapsed_s}s，返回 {len(raw_text)} 字符)，解析生成文件…")
-    files, cap_entry = parse_generated_artifacts(raw_text, run_d["backend"], run_d["model_type"])
-    if cap_entry:
-        files.append({"path": "worker/xengine_worker/capabilities.patch.py", "content": cap_entry + "\n"})
-
-    if not files:
-        msg = "AI 返回内容中未解析到 Python 代码块，可修改提示词后手动再次触发。"
-        _append_run_log(run_id, f"WARN: {msg}")
-        conn = get_conn()
-        try:
-            conn.execute(
-                """
-                UPDATE day0_runs
-                SET status = 'failed', raw_response = ?, error_message = ?, finished_at = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (raw_text, msg, utc_now(), utc_now(), run_id),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        return
-
-    _append_run_log(run_id, f"解析到 {len(files)} 个生成文件：" + ", ".join(f["path"] for f in files))
-
+    # ── Stage 2 & 3: Coder Agent <-> Reviewer/Verifier Agent (Auto Surgical Repair Loop) ──
+    repair_instruction = ""
+    final_raw_text = ""
+    final_files: list[dict[str, str]] = []
     applied = False
     apply_dir = ""
     val_ok: bool | None = None
-    val_summary = "已生成源码（未自动写入目标机）"
+    val_summary = "未执行校验"
     val_log = ""
 
-    if auto_apply:
-        _append_run_log(run_id, "正在写入目标机隔离工作区并执行 py_compile + capabilities 复检…")
-        code_files = [f for f in files if f["path"] != "worker/xengine_worker/capabilities.patch.py"]
-        applied, apply_dir, val_ok, val_summary, val_log = _apply_and_validate(
-            run_id=run_id,
-            task=task_d,
-            machine=machine_d,
-            weight=weight_d,
-            base_image=base_image,
-            files=code_files,
-            cap_entry=cap_entry,
-            backend=run_d["backend"],
-            world_size=int(run_d.get("world_size") or 1),
+    max_loops = (1 + MAX_AUTO_REPAIR_ROUNDS) if auto_apply else 1
+    for loop_idx in range(1, max_loops + 1):
+        # Agent 2: Coder
+        step_coder = {
+            "agent": "coder",
+            "title": f"Agent 2 · 代码编写 Agent（第 {loop_idx} 轮）",
+            "model": coder_label,
+            "status": "running",
+            "elapsed_s": 0.0,
+            "summary": "正在生成 StepRunner 源码与 BackendCapability 注册项…" if loop_idx == 1 else "正在根据 Reviewer 诊断执行自动修复…",
+        }
+        trace.append(step_coder)
+        _save_agent_trace(run_id, trace)
+        _append_run_log(run_id, f"[Agent 2 · Coder #{loop_idx}] 调用 {coder_label} 生成 StepRunner 代码…")
+
+        coder_prompt = run_d["user_prompt"]
+        if blueprint:
+            coder_prompt += f"\n\n### Architect Agent 架构蓝图\n{blueprint}\n"
+        if repair_instruction:
+            coder_prompt += (
+                f"\n\n### Reviewer Agent 自动修复指令（第 {loop_idx - 1} 轮校验未通过，请严格按此修正）\n"
+                f"{repair_instruction}\n"
+                f"上轮校验日志：\n```\n{val_log[-1500:]}\n```\n"
+            )
+
+        t1 = time.perf_counter()
+        ok_c, raw_text, err_c = call_llm_sync(
+            provider=coder_prov,
+            model=coder_model,
+            system_prompt=run_d["system_prompt"],
+            user_prompt=coder_prompt + "\n\n【重要】请精简思考过程，直接输出完整的 ===FILE:...=== 与 ===CAPABILITY_ENTRY=== 代码块。",
+            max_tokens=16384,
         )
-        _append_run_log(run_id, f"校验结果：{val_summary}")
+        step_coder["elapsed_s"] = round(time.perf_counter() - t1, 1)
+        if not ok_c:
+            step_coder["status"] = "failed"
+            step_coder["summary"] = f"AI 调用失败：{err_c}"
+            _save_agent_trace(run_id, trace)
+            _append_run_log(run_id, f"[Agent 2 · Coder #{loop_idx}] 调用失败 ({step_coder['elapsed_s']}s)：{err_c}")
+            _append_task_log_note(run_d["task_id"], f"[Day-0 多Agent #{run_d['attempt_no']}] Coder 调用失败：{err_c}")
+            conn = get_conn()
+            try:
+                conn.execute(
+                    "UPDATE day0_runs SET status = 'failed', error_message = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+                    (err_c, utc_now(), utc_now(), run_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            return
+
+        final_raw_text = raw_text
+        files, cap_entry = parse_generated_artifacts(raw_text, run_d["backend"], run_d["model_type"])
+        if cap_entry:
+            files.append({"path": "worker/xengine_worker/capabilities.patch.py", "content": cap_entry + "\n"})
+        final_files = files
+
+        if not files:
+            step_coder["status"] = "failed"
+            step_coder["summary"] = "返回内容中未解析到 Python 代码块"
+            _save_agent_trace(run_id, trace)
+            _append_run_log(run_id, f"[Agent 2 · Coder #{loop_idx}] 未解析到代码块")
+            val_ok = False
+            val_summary = "AI 返回内容中未解析到 Python 代码块"
+            val_log = raw_text[:800]
+        else:
+            step_coder["status"] = "completed"
+            step_coder["summary"] = f"已生成 {len(files)} 个文件：" + ", ".join(f["path"] for f in files)
+            _save_agent_trace(run_id, trace)
+            _append_run_log(run_id, f"[Agent 2 · Coder #{loop_idx}] 生成完成 ({step_coder['elapsed_s']}s)：{step_coder['summary']}")
+
+            if not auto_apply:
+                val_ok = None
+                val_summary = "已生成源码（未开启自动落盘校验）"
+                break
+
+            # Agent 3: Reviewer & Target-Machine Verifier
+            step_rev = {
+                "agent": "reviewer",
+                "title": f"Agent 3 · 审查与验证 Agent（第 {loop_idx} 轮）",
+                "model": rev_label,
+                "status": "running",
+                "elapsed_s": 0.0,
+                "summary": "正在写入目标机隔离工作区并执行 py_compile + capabilities --json 复检…",
+            }
+            trace.append(step_rev)
+            _save_agent_trace(run_id, trace)
+            t2 = time.perf_counter()
+            code_files = [f for f in files if f["path"] != "worker/xengine_worker/capabilities.patch.py"]
+            applied, apply_dir, val_ok, val_summary, val_log = _apply_and_validate(
+                run_id=run_id,
+                task=task_d,
+                machine=machine_d,
+                weight=weight_d,
+                base_image=base_image,
+                files=code_files,
+                cap_entry=cap_entry,
+                backend=run_d["backend"],
+                world_size=int(run_d.get("world_size") or 1),
+            )
+            _append_run_log(run_id, f"[Agent 3 · Reviewer #{loop_idx}] 校验结果：{val_summary}")
+
+            if val_ok is not False:
+                step_rev["elapsed_s"] = round(time.perf_counter() - t2, 1)
+                step_rev["status"] = "completed"
+                step_rev["summary"] = val_summary
+                _save_agent_trace(run_id, trace)
+                break
+
+            # Validation failed -> ask Reviewer LLM for Surgical Repair diagnosis if more loops remain
+            if loop_idx < max_loops and rev_prov and rev_model:
+                _append_run_log(run_id, f"[Agent 3 · Reviewer #{loop_idx}] 校验未通过，正在生成自动修复诊断并回传 Coder…")
+                ok_r, diag_txt, err_r = call_llm_sync(
+                    provider=rev_prov,
+                    model=rev_model,
+                    system_prompt=REVIEWER_SYSTEM_PROMPT,
+                    user_prompt=(
+                        f"目标：backend={run_d['backend']}, model_type={run_d['model_type']}, "
+                        f"precision={run_d['precision']}, world_size={run_d['world_size']}\n"
+                        f"校验结论：{val_summary}\n"
+                        f"校验日志：\n```\n{val_log[-2000:]}\n```\n"
+                        f"生成的 Capability Entry：\n```python\n{cap_entry}\n```\n"
+                        "请精简思考，直接输出精炼的 Surgical Repair 修复指令。"
+                    ),
+                    max_tokens=6144,
+                )
+                step_rev["elapsed_s"] = round(time.perf_counter() - t2, 1)
+                step_rev["status"] = "warning"
+                repair_instruction = diag_txt.strip() if ok_r else f"校验失败：{val_summary}。请直接修复上述错误并确保 capabilities --json 返回 ok=True。"
+                step_rev["summary"] = f"{val_summary} → 已生成修复指令并触发第 {loop_idx + 1} 轮自动修复"
+                _save_agent_trace(run_id, trace)
+                _append_run_log(run_id, f"[Agent 3 · Reviewer #{loop_idx}] 修复指令已下发，自动进入第 {loop_idx + 1} 轮编写")
+            else:
+                step_rev["elapsed_s"] = round(time.perf_counter() - t2, 1)
+                step_rev["status"] = "failed"
+                step_rev["summary"] = val_summary
+                _save_agent_trace(run_id, trace)
+                break
+
+        if loop_idx < max_loops and not files:
+            repair_instruction = "上一轮输出缺少 `===FILE: ...===` 与 `===CAPABILITY_ENTRY===` 定界符，请严格按格式输出完整 Python 代码块。"
 
     final_status = "completed" if val_ok is not False else "needs_retry"
     _append_task_log_note(
         run_d["task_id"],
-        f"[Day-0 AI #{run_d['attempt_no']}] 已结束（状态={final_status}，{val_summary}）",
+        f"[Day-0 多Agent #{run_d['attempt_no']}] 已结束（状态={final_status}，{val_summary}）",
     )
 
     conn = get_conn()
@@ -769,18 +952,20 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
             SET status = ?, raw_response = ?, generated_files_json = ?,
                 apply_dir = ?, applied = ?, validation_ok = ?,
                 validation_summary = ?, validation_log = ?,
+                agent_trace_json = ?,
                 finished_at = ?, updated_at = ?
             WHERE id = ?
             """,
             (
                 final_status,
-                raw_text,
-                json.dumps(files, ensure_ascii=False),
+                final_raw_text,
+                json.dumps(final_files, ensure_ascii=False),
                 apply_dir,
                 1 if applied else 0,
                 None if val_ok is None else (1 if val_ok else 0),
                 val_summary,
                 val_log,
+                json.dumps(trace, ensure_ascii=False),
                 utc_now(),
                 utc_now(),
                 run_id,
@@ -797,6 +982,10 @@ def row_to_day0_run(row) -> dict[str, Any]:
         d["generated_files"] = json.loads(d.pop("generated_files_json", "[]") or "[]")
     except Exception:
         d["generated_files"] = []
+    try:
+        d["agent_trace"] = json.loads(d.pop("agent_trace_json", "[]") or "[]")
+    except Exception:
+        d["agent_trace"] = []
     d["applied"] = bool(d.get("applied"))
     d["validation_ok"] = None if d.get("validation_ok") is None else bool(d["validation_ok"])
     return d
@@ -859,9 +1048,9 @@ def trigger_day0_run(
         run_id = f"day0-{uuid.uuid4().hex[:8]}"
         now = utc_now()
         init_log = (
-            f"[{_now_hhmmss()}] 创建第 {attempt_no} 次 Day-0 AI 编写任务（来源={trigger_source}，"
+            f"[{_now_hhmmss()}] 创建第 {attempt_no} 次多 Agent Day-0 编写任务（来源={trigger_source}，"
             f"backend={resolved_diag['backend']}，model_type={resolved_diag['model_type']}"
-            + (f"，模型={ai_model_label}" if ai_model_label else "，未绑定可用 AI 模型")
+            + (f"，主模型={ai_model_label}" if ai_model_label else "，未绑定可用 AI 模型")
             + "）"
         )
         conn.execute(
@@ -869,8 +1058,8 @@ def trigger_day0_run(
             INSERT INTO day0_runs
             (id, task_id, campaign_id, machine_id, weight_id, attempt_no, trigger_source, status,
              backend, model_type, precision, world_size, ai_model_pk, ai_model_label,
-             system_prompt, user_prompt, user_feedback, error_message, log_text, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             system_prompt, user_prompt, user_feedback, error_message, log_text, agent_trace_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)
             """,
             (
                 run_id,

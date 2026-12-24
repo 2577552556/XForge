@@ -420,6 +420,7 @@ def init_db() -> None:
                 result_receipt_id TEXT NOT NULL DEFAULT '',
                 error_message TEXT NOT NULL DEFAULT '',
                 log_text TEXT NOT NULL DEFAULT '',
+                agent_trace_json TEXT NOT NULL DEFAULT '[]',
                 started_at TEXT,
                 finished_at TEXT,
                 created_at TEXT NOT NULL,
@@ -463,6 +464,7 @@ def init_db() -> None:
                 validation_log TEXT NOT NULL DEFAULT '',
                 error_message TEXT NOT NULL DEFAULT '',
                 log_text TEXT NOT NULL DEFAULT '',
+                agent_trace_json TEXT NOT NULL DEFAULT '[]',
                 started_at TEXT,
                 finished_at TEXT,
                 created_at TEXT NOT NULL,
@@ -534,6 +536,9 @@ def init_db() -> None:
                 conn.execute(f"ALTER TABLE component_versions ADD COLUMN {col_name} {col_def}")
 
         bi_cols = {r[1] for r in conn.execute("PRAGMA table_info(base_images)").fetchall()}
+        d0_cols = {r[1] for r in conn.execute("PRAGMA table_info(day0_runs)").fetchall()}
+        if d0_cols and "agent_trace_json" not in d0_cols:
+            conn.execute("ALTER TABLE day0_runs ADD COLUMN agent_trace_json TEXT NOT NULL DEFAULT '[]'")
         for col_name, col_def in (
             ("source_type", "TEXT NOT NULL DEFAULT 'manual'"),
             ("source_tar_path", "TEXT NOT NULL DEFAULT ''"),

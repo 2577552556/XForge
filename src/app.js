@@ -169,14 +169,21 @@ function renderSidebar() {
     <div class="nav-group">
       ${g.label ? `<div class="nav-group-label">${escapeHtml(g.label)}</div>` : ''}
       ${g.items.map((item) => {
-        const active = ctx.ui.route === item.id;
+        const active = ctx.ui.route === item.id && !(item.id === 'tasks' && ctx.ui.taskSubpage === 'new');
         const cnt = item.badgeKey ? badges[item.badgeKey] : 0;
+        const subHtml = item.id === 'tasks' ? `
+          <button type="button" class="nav-item nav-subitem ${ctx.ui.route === 'tasks' && ctx.ui.taskSubpage === 'new' ? 'active' : ''}" data-open-task-form="1" title="新建并启动任务" aria-current="${ctx.ui.route === 'tasks' && ctx.ui.taskSubpage === 'new' ? 'page' : 'false'}">
+            ${icon('play', 13)}
+            <span class="nav-item-label">新建并启动任务</span>
+          </button>
+        ` : '';
         return `
           <button type="button" class="nav-item ${active ? 'active' : ''}" data-nav="${item.id}" title="${escapeHtml(item.label)}" aria-current="${active ? 'page' : 'false'}">
             ${icon(item.icon, 16)}
             <span class="nav-item-label">${escapeHtml(item.label)}</span>
             ${cnt ? `<span class="nav-item-badge ${item.badgeInfo ? 'is-info' : ''}">${cnt}</span>` : ''}
           </button>
+          ${subHtml}
         `;
       }).join('')}
     </div>
@@ -187,7 +194,7 @@ function renderTopbar() {
   const item = ALL_NAV_ITEMS.find((i) => i.id === ctx.ui.route) || ALL_NAV_ITEMS[0];
   const bc = document.getElementById('topbar-breadcrumb');
   if (ctx.ui.route === 'tasks' && ctx.ui.taskSubpage === 'new') {
-    bc.innerHTML = `<span>${escapeHtml(item.groupTitle)}</span><span class="topbar-breadcrumb-sep">/</span><button type="button" class="cell-primary-link" style="font-size:inherit;" data-close-task-create="1">${escapeHtml(item.label)}</button><span class="topbar-breadcrumb-sep">/</span><span class="topbar-breadcrumb-current">新建验证任务</span>`;
+    bc.innerHTML = `<span>${escapeHtml(item.groupTitle)}</span><span class="topbar-breadcrumb-sep">/</span><button type="button" class="cell-primary-link" style="font-size:inherit;" data-close-task-create="1">${escapeHtml(item.label)}</button><span class="topbar-breadcrumb-sep">/</span><span class="topbar-breadcrumb-current">新建并启动任务</span>`;
   } else {
     bc.innerHTML = item.groupTitle === item.label
       ? `<span class="topbar-breadcrumb-current">${escapeHtml(item.label)}</span>`
@@ -551,15 +558,16 @@ document.addEventListener('click', async (e) => {
     }
 
     // Pipeline Tasks & Create Subpage (#tasks/new)
+    if (el.dataset.closeTaskCreate) {
+      if (el.dataset.taskView) ctx.ui.taskViewTab = el.dataset.taskView;
+      navigate('tasks', null);
+      return;
+    }
     if (el.dataset.taskView) { ctx.ui.taskViewTab = el.dataset.taskView; renderPage(); return; }
     if (el.dataset.tfTab) { ctx.ui.taskFilter = el.dataset.tfTab; renderPage(); return; }
     if (el.dataset.openTaskForm) {
-      initTaskForm(ctx);
+      if (!ctx.ui.taskForm || ctx.ui.taskSubpage !== 'new') initTaskForm(ctx);
       navigate('tasks', 'new');
-      return;
-    }
-    if (el.dataset.closeTaskCreate) {
-      navigate('tasks', null);
       return;
     }
     if (el.dataset.selectTaskMode) {

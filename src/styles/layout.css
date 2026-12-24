@@ -199,6 +199,17 @@ a:hover {
   font-weight: 500;
 }
 
+.nav-subitem {
+  height: 28px;
+  padding: 0 8px 0 34px;
+  font-size: 13px;
+  gap: 8px;
+}
+
+.app-shell.sidebar-collapsed .nav-subitem {
+  display: none;
+}
+
 .nav-item svg {
   width: 16px;
   height: 16px;

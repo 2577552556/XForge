@@ -40,7 +40,7 @@ export function renderDashboard(ctx) {
       </div>
       <div class="flex-row">
         <button type="button" class="btn" data-nav="components">${icon('gitCommit', 14)} 组件与环境</button>
-        <button type="button" class="btn btn-primary" data-nav="tasks">${icon('play', 14)} 发起验证任务</button>
+        <button type="button" class="btn btn-primary" data-open-task-form="1">${icon('play', 14)} 新建并启动任务</button>
       </div>
     </div>
 

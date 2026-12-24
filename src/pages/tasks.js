@@ -167,12 +167,22 @@ function renderTaskCreateSubpage(ctx) {
         '5. 报告入库、保持沙箱在线并推送至「人工验收台」直测签核',
       ];
 
+  const tasks = ctx.data.tasks || [];
+  const runningSandboxes = (ctx.data.sandboxes || []).filter((s) => s.status === 'running' || s.status === 'starting');
+  const totalSandboxes = (ctx.data.sandboxes || []).length;
+
   return `
     <div class="page-subnav">
-      <div class="flex-row flex-wrap">
-        <button type="button" class="btn btn-sm" data-close-task-create="1">← 返回任务列表</button>
-        <span class="text-sm fw-600">新建并启动验证任务</span>
-        ${neutralTag('真实 SSH 隔离执行')}
+      <div class="pill-tabs" role="tablist">
+        <button type="button" class="pill-tab" data-close-task-create="1" data-task-view="tasks">
+          验证与基线任务 <span class="tab-count">${tasks.length}</span>
+        </button>
+        <button type="button" class="pill-tab" data-close-task-create="1" data-task-view="sandboxes">
+          受管沙箱容器 <span class="tab-count">${runningSandboxes.length}/${totalSandboxes}</span>
+        </button>
+        <button type="button" class="pill-tab active" data-open-task-form="1">
+          ${icon('play', 13)} 新建并启动任务
+        </button>
       </div>
       <div class="flex-row">
         <button type="button" class="btn btn-primary" ${canSubmit ? '' : 'disabled'} data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>
@@ -487,6 +497,9 @@ export function renderTasks(ctx) {
         </button>
         <button type="button" class="pill-tab ${viewTab === 'sandboxes' ? 'active' : ''}" data-task-view="sandboxes">
           受管沙箱容器 <span class="tab-count">${runningSandboxes.length}/${sandboxes.length}</span>
+        </button>
+        <button type="button" class="pill-tab" ${canLaunch ? '' : 'disabled title="请先配置可用算力机与至少 1 个模型权重"'} data-open-task-form="1">
+          ${icon('play', 13)} 新建并启动任务
         </button>
       </div>
       <div class="flex-row">

@@ -34,7 +34,7 @@ const NAV_GROUPS = [
   {
     label: '任务与验收',
     items: [
-      { id: 'tasks', label: '任务流水线', icon: 'pipelines', groupTitle: '任务与验收', badgeKey: 'runningTasks', badgeInfo: true },
+      { id: 'tasks', label: '优化战役与任务', icon: 'pipelines', groupTitle: '任务与验收', badgeKey: 'runningTasks', badgeInfo: true },
       { id: 'review', label: '人工验收台', icon: 'review', groupTitle: '任务与验收', badgeKey: 'pendingReview' },
       { id: 'reports', label: '验证报告库', icon: 'reports', groupTitle: '任务与验收' },
       { id: 'agent', label: '问题库与 Agent', icon: 'agent', groupTitle: '任务与验收', badgeKey: 'openIssues' },
@@ -98,6 +98,7 @@ const ctx = {
     baseImages: [],
     offlineEnvs: [],
     evolutionExports: [],
+    campaigns: [],
     tasks: [],
     sandboxes: [],
     releases: [],
@@ -138,8 +139,9 @@ const ctx = {
     readinessMachineId: '',
     readinessResults: {},
     releaseTab: 'evolution',
-    taskViewTab: 'tasks',
+    taskView: parseTaskSubpage() === 'new' ? 'create' : 'campaigns',
     taskSubpage: parseTaskSubpage(),
+    activeCampaignId: null,
     taskForm: null,
     taskFilter: 'all',
     reportFilters: { tab: 'all', schema: 'all', q: '' },
@@ -293,6 +295,10 @@ function navigate(routeId, subpage = null) {
   if (!ALL_NAV_ITEMS.some((i) => i.id === routeId)) return;
   ctx.ui.route = routeId;
   ctx.ui.taskSubpage = routeId === 'tasks' ? subpage : null;
+  if (routeId === 'tasks') {
+    if (subpage === 'new') ctx.ui.taskView = 'create';
+    else if (ctx.ui.taskView === 'create') ctx.ui.taskView = 'campaigns';
+  }
   ctx.ui.mobileMenuOpen = false;
   const targetHash = routeId === 'tasks' && subpage === 'new' ? '#tasks/new' : `#${routeId}`;
   if (window.location.hash !== targetHash) history.replaceState(null, '', targetHash);
@@ -334,7 +340,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -925,23 +931,189 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
+    // Optimization Campaigns, Roofline Physics, Rounds & External Test Reports
+    if (el.dataset.selectCampaign) {
+      ctx.ui.activeCampaignId = el.dataset.selectCampaign;
+      ctx.ui.taskView = 'campaigns';
+      if (el.dataset.nav) navigate(el.dataset.nav, null);
+      else renderPage();
+      return;
+    }
+    if (el.dataset.openCampaignForm) {
+      ctx.ui.drawer = { type: 'campaign-form', id: el.dataset.openCampaignForm, trigger: el.dataset.campaignTrigger || 'initial_onboarding' };
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.submitCampaign) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.name?.trim() || !f?.machine_id || !f?.weight_id) { showToast('请填写战役名称、算力机器与模型权重', 'warning'); return; }
+      const numOrNull = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
+      const payload = {
+        name: f.name.trim(),
+        trigger_source: f.trigger_source || 'initial_onboarding',
+        machine_id: f.machine_id,
+        weight_id: f.weight_id,
+        base_image_id: f.base_image_id || '',
+        xengine_version_id: f.xengine_version_id || '',
+        evalith_version_id: f.evalith_version_id || '',
+        evolith_version_id: f.evolith_version_id || '',
+        target_gpu_count: Math.max(1, Number(f.target_gpu_count) || 1),
+        gpu_indices: (f.gpu_indices || '0').trim(),
+        parallel_strategy: f.parallel_strategy || 'TP',
+        target_context_len: Math.max(1024, Number(f.target_context_len) || 32768),
+        kv_pool_gb: numOrNull(f.kv_pool_gb),
+        kv_cache_dtype: f.kv_cache_dtype || 'bf16',
+        external_cache_type: f.external_cache_type || 'none',
+        external_cache_path: (f.external_cache_path || '').trim(),
+        external_cache_gb: numOrNull(f.external_cache_gb),
+        external_cache_bw_gbps: numOrNull(f.external_cache_bw_gbps),
+        target_concurrency: Math.max(1, Number(f.target_concurrency) || 16),
+        slo_ttft_ms: numOrNull(f.slo_ttft_ms),
+        slo_tpot_ms: numOrNull(f.slo_tpot_ms),
+        slo_throughput_tps: numOrNull(f.slo_throughput_tps),
+        charter_notes: (f.charter_notes || '').trim(),
+        evo_repo_path: (f.evo_repo_path || '').trim(),
+        evo_branch: (f.evo_branch || '').trim(),
+      };
+      let saved;
+      if (el.dataset.submitCampaign === 'new') {
+        payload.initial_report_title = (f.initial_report_title || '').trim();
+        payload.initial_report_engine = (f.initial_report_engine || '').trim();
+        payload.initial_report_raw_text = (f.initial_report_raw_text || '').trim();
+        saved = await api.createCampaign(payload);
+      } else {
+        saved = await api.updateCampaign(el.dataset.submitCampaign, payload);
+      }
+      ctx.ui.drawer = null;
+      ctx.ui.activeCampaignId = saved.id;
+      ctx.ui.taskView = 'campaigns';
+      await reloadBootstrap(true);
+      showToast('优化战役与硬件物理极限已更新', 'success');
+      return;
+    }
+    if (el.dataset.openCompetitorForm) {
+      ctx.ui.drawer = { type: 'competitor-form', campaignId: el.dataset.openCompetitorForm };
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.parseTesterReport) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.raw_text?.trim()) { showToast('请先粘贴测试报告内容', 'warning'); return; }
+      const res = await api.parseTesterReport(f.raw_text);
+      const p = res.parsed || {};
+      if (p.engine) f.engine = p.engine;
+      if (p.ttft_ms != null) f.ttft_ms = p.ttft_ms;
+      if (p.tpot_ms != null) f.tpot_ms = p.tpot_ms;
+      if (p.throughput_tps != null) f.throughput_tps = p.throughput_tps;
+      if (p.context_len != null) f.context_len = p.context_len;
+      if (p.concurrency != null) f.concurrency = p.concurrency;
+      renderOverlays(ctx);
+      showToast(Object.keys(p).length ? `已自动提取 ${Object.keys(p).length} 项指标，可复核后保存` : '未识别到标准数值字段，请手动填写', Object.keys(p).length ? 'success' : 'info');
+      return;
+    }
+    if (el.dataset.submitCompetitor) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.title?.trim()) { showToast('请填写报告标题', 'warning'); return; }
+      const numOrNull = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
+      await api.addCampaignCompetitor(el.dataset.submitCompetitor, {
+        source_type: f.source_type || 'tester_report',
+        title: f.title.trim(),
+        engine: (f.engine || '外部引擎').trim(),
+        ttft_ms: numOrNull(f.ttft_ms),
+        tpot_ms: numOrNull(f.tpot_ms),
+        throughput_tps: numOrNull(f.throughput_tps),
+        context_len: numOrNull(f.context_len),
+        concurrency: numOrNull(f.concurrency),
+        notes: (f.notes || '').trim(),
+        raw_text: (f.raw_text || '').trim(),
+      });
+      ctx.ui.drawer = null;
+      await reloadBootstrap(true);
+      showToast('已挂载至战役对标标尺并重算差距分析', 'success');
+      return;
+    }
+    if (el.dataset.deleteCompetitor) {
+      const [cid, compId] = el.dataset.deleteCompetitor.split(':');
+      await api.deleteCampaignCompetitor(cid, compId);
+      await reloadBootstrap(true);
+      showToast('已移除该对标记录', 'success');
+      return;
+    }
+    if (el.dataset.openRoundForm) {
+      ctx.ui.drawer = { type: 'round-form', campaignId: el.dataset.openRoundForm };
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.submitRound) {
+      const f = ctx.ui.drawer?.form;
+      if (!f?.title?.trim()) { showToast('请填写本轮优化主题', 'warning'); return; }
+      const lvl = f.ladder_level || 'L1';
+      const typeMap = { Baseline: 'onboarding_baseline', L1: 'l1_config', L2: 'l2_cache_storage', L3: 'l3_kernel_runtime', L4: 'l4_algorithm', Day0: 'day0_bringup' };
+      await api.createCampaignRound(el.dataset.submitRound, {
+        round_type: typeMap[lvl] || 'l1_config',
+        ladder_level: lvl,
+        title: f.title.trim(),
+        hypothesis: (f.hypothesis || '').trim(),
+        git_branch: (f.git_branch || '').trim(),
+        git_commit: (f.git_commit || '').trim(),
+      });
+      ctx.ui.drawer = null;
+      await reloadBootstrap(true);
+      showToast('已开启新一轮优化记录，可直接发起快检或正式验收', 'success');
+      return;
+    }
+    if (el.dataset.markDeadEnd) {
+      const [cid, rid] = el.dataset.markDeadEnd.split(':');
+      ctx.ui.drawer = { type: 'dead-end-form', campaignId: cid, roundId: rid };
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.submitDeadEnd) {
+      const [cid, rid] = el.dataset.submitDeadEnd.split(':');
+      const f = ctx.ui.drawer?.form;
+      await api.updateCampaignRound(cid, rid, {
+        decision: 'reverted_dead_end',
+        dead_end_reason: (f?.dead_end_reason || '未通过门控或性能退化，已回滚').trim(),
+      });
+      ctx.ui.drawer = null;
+      await reloadBootstrap(true);
+      showToast('已记录至失败经验库（Dead-End Memory）', 'success');
+      return;
+    }
+    if (el.dataset.launchCampaignTask) {
+      const cid = el.dataset.launchCampaignTask;
+      const mode = el.dataset.launchMode || 'onboarding_baseline';
+      const rid = el.dataset.launchRound || '';
+      ctx.ui.taskForm = initTaskForm(ctx, { campaign_id: cid, round_id: rid, task_mode: mode });
+      ctx.ui.taskView = 'create';
+      navigate('tasks', 'new');
+      return;
+    }
+
     // Pipeline Tasks & Create Subpage (#tasks/new)
     if (el.dataset.closeTaskCreate) {
-      if (el.dataset.taskView) ctx.ui.taskViewTab = el.dataset.taskView;
+      ctx.ui.taskView = 'campaigns';
       navigate('tasks', null);
       return;
     }
-    if (el.dataset.taskView) { ctx.ui.taskViewTab = el.dataset.taskView; renderPage(); return; }
+    if (el.dataset.taskView) {
+      ctx.ui.taskView = el.dataset.taskView;
+      if (ctx.ui.taskView === 'create' && !ctx.ui.taskForm) ctx.ui.taskForm = initTaskForm(ctx);
+      renderPage();
+      return;
+    }
     if (el.dataset.tfTab) { ctx.ui.taskFilter = el.dataset.tfTab; renderPage(); return; }
     if (el.dataset.openTaskForm) {
-      if (!ctx.ui.taskForm || ctx.ui.taskSubpage !== 'new') initTaskForm(ctx);
+      ctx.ui.taskForm = initTaskForm(ctx);
+      ctx.ui.taskView = 'create';
       navigate('tasks', 'new');
       return;
     }
     if (el.dataset.quickLaunchTask) {
       const mode = el.dataset.quickLaunchTask;
       const weightId = el.dataset.weightId || '';
-      initTaskForm(ctx, { mode, weightId });
+      ctx.ui.taskForm = initTaskForm(ctx, { task_mode: mode, weight_id: weightId });
+      ctx.ui.taskView = 'create';
       navigate('tasks', 'new');
       return;
     }
@@ -975,10 +1147,16 @@ document.addEventListener('click', async (e) => {
     if (el.dataset.submitTask) {
       const f = ctx.ui.taskForm;
       if (!f?.name?.trim() || !f?.machine_id || !f?.weight_id) { showToast('请完整填写任务名、算力机与模型权重', 'warning'); return; }
-      const sbxSrc = f.sandbox_source || 'auto';
+      const useExistingSbx = Boolean(f.sandbox_id);
       const created = await api.createTask({
         name: f.name.trim(),
-        task_mode: f.task_mode,
+        task_mode: f.task_mode || 'onboarding_baseline',
+        only_preflight: Boolean(f.only_preflight),
+        campaign_id: f.campaign_id || '',
+        round_id: f.round_id || '',
+        round_title: f.round_title || '',
+        round_hypothesis: f.round_hypothesis || '',
+        round_ladder_level: f.round_ladder_level || '',
         machine_id: f.machine_id,
         gpu_indices: (f.gpu_indices || '0').trim(),
         weight_id: f.weight_id,
@@ -988,22 +1166,25 @@ document.addEventListener('click', async (e) => {
         evalith_version_id: f.evalith_version_id || null,
         baseline_receipt_id: f.baseline_receipt_id || null,
         suite_id: f.suite_id || 'quick_smoke',
-        auto_create_sandbox: sbxSrc === 'auto',
-        sandbox_id: sbxSrc === 'existing' ? (f.sandbox_id || null) : null,
-        sandbox_endpoint: sbxSrc === 'external' ? (f.sandbox_endpoint || '').trim() : '',
+        auto_create_sandbox: !useExistingSbx,
+        sandbox_id: useExistingSbx ? f.sandbox_id : null,
+        sandbox_endpoint: (f.sandbox_endpoint || '').trim(),
         keep_sandbox_for_review: Boolean(f.keep_sandbox_for_review),
         enable_logprob_probe: Boolean(f.enable_logprob_probe),
         enable_greedy_probe: Boolean(f.enable_greedy_probe),
         launch_config: {
           max_model_len: Number(f.max_model_len) || 32768,
+          max_seqs: Number(f.max_seqs) || 16,
           kv_cache_dtype: f.kv_cache_dtype || 'auto',
+          external_cache_type: f.external_cache_type || 'none',
+          external_cache_path: (f.external_cache_path || '').trim(),
           auto_stop_hours: Number(f.auto_stop_hours) || 4,
           extra_args: (f.extra_args || '').trim(),
         },
       });
       ctx.ui.taskForm = null;
       await reloadBootstrap(true);
-      ctx.ui.taskViewTab = 'tasks';
+      ctx.ui.taskView = 'tasks';
       navigate('tasks', null);
       ctx.ui.drawer = { type: 'task-detail', id: created.id };
       renderOverlays(ctx);
@@ -1394,7 +1575,13 @@ document.addEventListener('click', async (e) => {
 
     // Confirm & Execute Delete
     if (el.dataset.confirmDelete) {
-      openDeleteModal(el.dataset.confirmDelete, el.dataset.targetId, el.dataset.targetName);
+      const raw = el.dataset.confirmDelete;
+      if (raw.includes(':')) {
+        const [k, tid] = raw.split(':');
+        openDeleteModal(k, tid, el.dataset.deleteLabel || el.dataset.targetName || tid);
+      } else {
+        openDeleteModal(raw, el.dataset.targetId, el.dataset.targetName);
+      }
       return;
     }
     if (el.dataset.execDelete) {
@@ -1408,6 +1595,7 @@ document.addEventListener('click', async (e) => {
       else if (kind === 'component') await api.deleteComponent(id);
       else if (kind === 'image') await api.deleteImage(id);
       else if (kind === 'offline_env') await api.deleteOfflineEnv(id);
+      else if (kind === 'campaign') await api.deleteCampaign(id);
       else if (kind === 'task') await api.deleteTask(id);
       else if (kind === 'sandbox') await api.deleteSandbox(id);
       else if (kind === 'release') await api.deleteRelease(id);
@@ -1514,8 +1702,8 @@ document.addEventListener('change', async (e) => {
     }
     if (t.dataset.reviewSandboxSelect) { ctx.ui.reviewSandboxId = t.value; renderPage(); return; }
     if (t.dataset.formField && ctx.ui.drawer?.form) {
-      ctx.ui.drawer.form[t.dataset.formField] = t.value;
-      if (t.dataset.rerenderDrawer || ['connection_mode', 'ssh_auth_type', 'task_mode', 'machine_id', 'sandbox_source', 'source_type', 'env_kind', 'export_mode'].includes(t.dataset.formField)) renderOverlays(ctx);
+      ctx.ui.drawer.form[t.dataset.formField] = t.type === 'checkbox' ? t.checked : t.value;
+      if (t.dataset.rerenderDrawer || ['connection_mode', 'ssh_auth_type', 'task_mode', 'machine_id', 'sandbox_source', 'source_type', 'env_kind', 'export_mode', 'external_cache_type', 'trigger_source'].includes(t.dataset.formField)) renderOverlays(ctx);
       return;
     }
     if (t.dataset.formCheck && ctx.ui.drawer?.form) {
@@ -1524,14 +1712,19 @@ document.addEventListener('change', async (e) => {
     }
     if (t.dataset.taskField && ctx.ui.taskForm) {
       const field = t.dataset.taskField;
-      ctx.ui.taskForm[field] = t.value;
+      if (field === 'campaign_id') {
+        ctx.ui.taskForm = initTaskForm(ctx, { campaign_id: t.value, task_mode: ctx.ui.taskForm.task_mode });
+        renderPage();
+        return;
+      }
+      ctx.ui.taskForm[field] = t.type === 'checkbox' ? t.checked : t.value;
       if (field === 'machine_id') {
         const mw = ctx.data.weights.filter((w) => w.machine_id === t.value);
         if (mw.length && !mw.some((w) => w.id === ctx.ui.taskForm.weight_id)) {
           ctx.ui.taskForm.weight_id = mw[0].id;
         }
         const m = ctx.data.machines.find((x) => x.id === t.value);
-        const freeGpu = (m?.last_probe?.gpus || []).find((g) => (g.memUsedMiB || 0) < 1024);
+        const freeGpu = (m?.lastProbe?.gpus || m?.last_probe?.gpus || []).find((g) => (g.memUsedMiB || 0) < 4096);
         if (freeGpu) ctx.ui.taskForm.gpu_indices = String(freeGpu.index);
       }
       if (field === 'weight_id' && !ctx.ui.taskForm.nameTouched) {
@@ -1603,7 +1796,10 @@ if (resetBtn) {
 window.addEventListener('hashchange', () => {
   ctx.ui.route = parseHashRoute();
   ctx.ui.taskSubpage = parseTaskSubpage();
-  if (ctx.ui.route === 'tasks' && ctx.ui.taskSubpage === 'new' && !ctx.ui.taskForm) initTaskForm(ctx);
+  if (ctx.ui.route === 'tasks' && ctx.ui.taskSubpage === 'new') {
+    ctx.ui.taskView = 'create';
+    if (!ctx.ui.taskForm) ctx.ui.taskForm = initTaskForm(ctx);
+  }
   renderAll();
 });
 

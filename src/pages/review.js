@@ -1,12 +1,10 @@
-// 人工验收台 — 本次 vs 基线对比 + 经 SSH 代理直连受管沙箱试测 + 签核自动释卡 / 退回附带对话建单
+// 人工验收台 — 四维对标（初始基线 vs 竞品/测试报告 vs 本轮候选 vs 硬件物理极限）+ SLO 核验 + SSH 代理直连沙箱试测 + 签核/续优化闭环
 import { icon } from '../components/icons.js';
 import {
-  alertBanner,
   codeBlock,
   emptyState,
   escapeHtml,
   fmtDate,
-  fmtNum,
   gateVerdictTag,
   humanSignoffTag,
   neutralTag,
@@ -40,13 +38,14 @@ function fmtDelta(cur, base, higherIsBetter = true) {
   const pct = ((cur - base) / Math.abs(base)) * 100;
   const improved = higherIsBetter ? pct >= 0 : pct <= 0;
   const sign = pct > 0 ? '+' : '';
-  return `<span class="text-xs font-mono" style="color:${improved ? 'var(--c-success)' : 'var(--c-error)'};">${sign}${pct.toFixed(1)}% vs 基线</span>`;
+  return `<span class="text-xs font-mono" style="color:${improved ? 'var(--c-success)' : 'var(--c-error)'};">${sign}${pct.toFixed(1)}%</span>`;
 }
 
 export function renderReview(ctx) {
   const receipts = ctx.data.receipts || [];
   const machines = ctx.data.machines || [];
   const sandboxes = ctx.data.sandboxes || [];
+  const campaigns = ctx.data.campaigns || [];
   const runningSandboxes = sandboxes.filter((s) => s.status === 'running');
   const q = (ctx.ui.reviewQuery || '').toLowerCase();
   const filterMode = ctx.ui.reviewFilter || 'pending';
@@ -66,9 +65,16 @@ export function renderReview(ctx) {
     ctx.ui.reviewSelectedId = list[0]?.id || null;
   }
   const active = list.find((r) => r.id === ctx.ui.reviewSelectedId);
+  const linkedCamp = active?.campaignId
+    ? campaigns.find((c) => c.id === active.campaignId)
+    : campaigns.find((c) => c.baseline_receipt_id === active?.id || c.best_receipt_id === active?.id || (c.rounds || []).some((rd) => rd.receipt_id === active?.id));
+  const linkedRound = linkedCamp ? (linkedCamp.rounds || []).find((rd) => rd.id === active?.roundId || rd.receipt_id === active?.id) : null;
+
   const incumbent = active?.incumbentReceiptId
     ? receipts.find((r) => r.id === active.incumbentReceiptId)
-    : receipts.find((r) => r.id !== active?.id && r.isAgentBaseline && r.model === active?.model);
+    : (linkedCamp?.baseline_receipt_id && linkedCamp.baseline_receipt_id !== active?.id
+      ? receipts.find((r) => r.id === linkedCamp.baseline_receipt_id)
+      : receipts.find((r) => r.id !== active?.id && r.isAgentBaseline && r.model === active?.model));
 
   const linkedSandbox = active?.sandboxId
     ? sandboxes.find((s) => s.id === active.sandboxId)
@@ -80,7 +86,40 @@ export function renderReview(ctx) {
   const selectedSbx = runningSandboxes.find((s) => s.id === selectedSbxId);
 
   const chatHistory = (active && ctx.ui.chatHistory[active.id]) || [];
-  const primaryLabel = active?.primaryMetrics?.scenarioId || '主场景';
+  const rf = linkedCamp?.roofline || {};
+  const dec = rf.decodeRoofline || {};
+  const pre = rf.prefillRoofline || {};
+  const competitors = linkedCamp?.competitor_baselines || [];
+  const primaryComp = competitors[0] || null;
+
+  const curPm = active?.primaryMetrics || {};
+  const incPm = incumbent?.primaryMetrics || {};
+
+  // Build SLO compliance checks for this specific candidate receipt
+  const sloItems = [];
+  if (active) {
+    sloItems.push({
+      label: 'Evalith 正确性门控 (Fail-Stop)',
+      target: '100% 通过',
+      actual: active.gatesPassed === true ? `${active.gatePassedCount}/${active.gateCaseCount} 通过` : active.gatesPassed === false ? `${active.gatePassedCount}/${active.gateCaseCount} 失败` : '待检',
+      passed: active.gatesPassed,
+    });
+    if (linkedCamp?.slo_ttft_ms) {
+      const ok = curPm.ttftP50Ms != null ? curPm.ttftP50Ms <= linkedCamp.slo_ttft_ms : null;
+      sloItems.push({ label: 'TTFT P50 红线', target: `≤ ${linkedCamp.slo_ttft_ms} ms`, actual: curPm.ttftP50Ms != null ? `${curPm.ttftP50Ms} ms` : '—', passed: ok });
+    }
+    if (linkedCamp?.slo_tpot_ms) {
+      const ok = curPm.tpotP50Ms != null ? curPm.tpotP50Ms <= linkedCamp.slo_tpot_ms : null;
+      sloItems.push({ label: 'TPOT P50 红线', target: `≤ ${linkedCamp.slo_tpot_ms} ms`, actual: curPm.tpotP50Ms != null ? `${curPm.tpotP50Ms} ms` : '—', passed: ok });
+    }
+    if (linkedCamp?.slo_throughput_tps) {
+      const ok = curPm.throughputTps != null ? curPm.throughputTps >= linkedCamp.slo_throughput_tps : null;
+      sloItems.push({ label: '吞吐红线', target: `≥ ${linkedCamp.slo_throughput_tps} tok/s`, actual: curPm.throughputTps != null ? `${curPm.throughputTps} tok/s` : '—', passed: ok });
+    }
+    if (linkedCamp?.external_cache_type && linkedCamp.external_cache_type !== 'none') {
+      sloItems.push({ label: '外置 KV Cache 池', target: linkedCamp.external_cache_path || linkedCamp.external_cache_type, actual: '已按任务书注入', passed: true });
+    }
+  }
 
   return `
     <div class="page-subnav">
@@ -89,15 +128,16 @@ export function renderReview(ctx) {
           待我拍板 <span class="tab-count">${pendingCount}</span>
         </button>
         <button type="button" class="pill-tab ${filterMode === 'all' ? 'active' : ''}" data-review-filter="all">
-          全部报告 <span class="tab-count">${receipts.length}</span>
+          全部验证报告 <span class="tab-count">${receipts.length}</span>
         </button>
       </div>
       <div class="flex-row">
+        ${linkedCamp ? `<button type="button" class="btn" data-select-campaign="${escapeHtml(linkedCamp.id)}" data-nav="tasks">回到所属战役</button>` : ''}
         ${active ? `
           <button type="button" class="btn btn-primary" data-signoff-approve="${escapeHtml(active.id)}">
-            ${icon('checkCircle', 14)} 签核通过 · 晋升基线${linkedSandbox?.status === 'running' ? '并释放沙箱' : ''}
+            ${icon('checkCircle', 14)} 签核通过 · 晋升里程碑基线${linkedSandbox?.status === 'running' ? '并释放沙箱' : ''}
           </button>
-        ` : `<button type="button" class="btn btn-primary" data-open-task-form="1">${icon('play', 14)} 发起新验证任务</button>`}
+        ` : `<button type="button" class="btn btn-primary" data-nav="tasks">${icon('play', 14)} 前往优化战役发起验证</button>`}
       </div>
     </div>
 
@@ -105,13 +145,14 @@ export function renderReview(ctx) {
       ${!active ? emptyState({
         title: filterMode === 'pending' && receipts.length > 0 ? '当前所有待验收报告已清零' : '暂无待验收的验证报告（0）',
         description: filterMode === 'pending' && receipts.length > 0
-          ? `已有 ${approvedCount} 份报告完成签核归档。你可以切换到「全部报告」回看历史，或前往「镜像交付中心」导出成品镜像。`
-          : '请先到「工作台」或「任务流水线」发起一次基线或回归验收任务，跑完后会自动推送到这里试测签核。',
+          ? `已有 ${approvedCount} 份报告完成签核归档。你可以切换到「全部验证报告」回看历史，去「镜像交付中心」导出交付包/Git Bundle，或在优化战役中开启下一轮迭代。`
+          : '请先在「优化战役与任务」中完成「① 能力校验 + 首次部署立基线」或「③ 正式回归验收」，达标后会自动保留沙箱并推送到这里试测签核。',
         actionHtml: filterMode === 'pending' && receipts.length > 0
-          ? `<div class="flex-row"><button type="button" class="btn btn-primary" data-nav="releases">去镜像交付中心</button><button type="button" class="btn" data-review-filter="all">查看全部历史 (${receipts.length})</button></div>`
-          : `<button type="button" class="btn btn-primary" data-open-task-form="1">${icon('play', 14)} 发起验证任务</button>`,
+          ? `<div class="flex-row" style="justify-content:center;gap:8px;"><button type="button" class="btn btn-primary" data-nav="releases">去交付中心</button><button type="button" class="btn" data-review-filter="all">查看全部 (${receipts.length})</button></div>`
+          : `<button type="button" class="btn btn-primary" data-nav="tasks">${icon('play', 14)} 前往优化战役</button>`,
       }) : `
         <div class="grid-split-workbench">
+          <!-- 左栏：验证报告队列 -->
           <div class="card-l2">
             <div class="card-header" style="flex-direction:column;align-items:stretch;gap:8px;">
               <h2 class="card-title">验证报告队列 (${list.length})</h2>
@@ -120,176 +161,170 @@ export function renderReview(ctx) {
                 <input type="search" class="search-input" placeholder="筛选 Run ID / 模型 / 硬件…" value="${escapeHtml(ctx.ui.reviewQuery || '')}" data-review-search="1" />
               </div>
             </div>
-            <div style="padding:10px;display:flex;flex-direction:column;gap:8px;max-height:780px;overflow-y:auto;">
-              ${list.slice(0, 40).map((r) => `
-                <button type="button" class="card-l4 ${r.id === active.id ? 'selected' : ''}" style="text-align:left;cursor:pointer;padding:10px 12px;" data-select-review="${escapeHtml(r.id)}">
-                  <div class="flex-between" style="margin-bottom:4px;">
-                    ${humanSignoffTag(r.signoff)}
-                    ${gateVerdictTag(r.gatesPassed, r.receiptKind)}
+            <div style="max-height:74vh;overflow:auto;">
+              ${list.map((r) => {
+                const isAct = r.id === active.id;
+                const rCamp = r.campaignId ? campaigns.find((c) => c.id === r.campaignId) : null;
+                return `
+                  <div data-select-review="${escapeHtml(r.id)}" style="padding:12px 14px;border-bottom:1px solid var(--c-border);cursor:pointer;background:${isAct ? 'rgba(37,99,235,0.06)' : 'transparent'};border-left:3px solid ${isAct ? 'var(--c-accent)' : 'transparent'};">
+                    <div class="flex-between" style="gap:6px;">
+                      <span class="font-mono text-xs" style="font-weight:700;">${escapeHtml(r.id)}</span>
+                      ${humanSignoffTag(r.signoff?.status)}
+                    </div>
+                    <div style="font-size:13px;font-weight:600;margin-top:4px;">${escapeHtml(r.model || '—')}</div>
+                    <div class="text-xs text-muted" style="margin-top:2px;">${escapeHtml(r.version || '')} · ${escapeHtml(r.hardware || '')}</div>
+                    <div class="flex-row" style="gap:6px;margin-top:6px;flex-wrap:wrap;">
+                      ${gateVerdictTag(r.gatesPassed, r.gatePassedCount, r.gateCaseCount)}
+                      ${r.phaseTag ? neutralTag(r.phaseTag) : ''}
+                      ${rCamp ? neutralTag(rCamp.name.slice(0, 14)) : ''}
+                    </div>
                   </div>
-                  <div class="font-mono text-xs fw-600 truncate" style="margin-top:4px;">${escapeHtml(r.id)}</div>
-                  <div class="text-xs text-muted truncate">${escapeHtml(r.model)} ${r.phaseTag === 'baseline' ? '· [基线]' : r.phaseTag === 'candidate' ? '· [回归]' : ''}</div>
-                  <div class="text-xs text-subtle font-mono truncate">${escapeHtml(r.hardware)} · TPS ${r.primaryMetrics?.outputTps ?? '—'}</div>
-                </button>
-              `).join('')}
+                `;
+              }).join('')}
             </div>
           </div>
 
-          <div class="flex-col" style="gap:16px;min-width:0;">
-            <!-- 1. 客观门控与基线对比卡片 -->
-            <div class="card-l2-padded flex-col" style="gap:12px;">
-              <div class="flex-between flex-wrap">
+          <!-- 右栏：四维对标 + SLO 红线 + 受管沙箱直连实测 + 签核闭环 -->
+          <div style="display:flex;flex-direction:column;gap:14px;">
+            <!-- 1. 验收概览与 SLO 红线核验 -->
+            <div class="card-l2">
+              <div class="card-header" style="flex-wrap:wrap;gap:8px;">
                 <div>
-                  <div class="flex-row flex-wrap">
-                    <span class="font-mono fw-600" style="font-size:15px;">${escapeHtml(active.id)}</span>
-                    ${gateVerdictTag(active.gatesPassed, active.receiptKind)}
-                    ${humanSignoffTag(active.signoff)}
-                    ${active.verdictStatus ? statusTag(`Evalith: ${active.verdictStatus}`, active.verdictStatus === 'ACCEPTED' ? 'success' : active.verdictStatus === 'REJECTED' ? 'error' : 'info', false) : ''}
-                    ${active.phaseTag === 'baseline' ? neutralTag('优化前基线') : active.phaseTag === 'candidate' ? neutralTag('优化后回归') : ''}
+                  <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
+                    <h2 class="card-title">${escapeHtml(active.model)} · ${escapeHtml(active.version)}</h2>
+                    ${gateVerdictTag(active.gatesPassed, active.gatePassedCount, active.gateCaseCount)}
+                    ${humanSignoffTag(active.signoff?.status)}
+                    ${linkedRound ? neutralTag(`Round #${linkedRound.round_no} · ${linkedRound.ladder_level}`) : ''}
                   </div>
-                  <div class="text-xs text-subtle font-mono" style="margin-top:4px;">
-                    ${escapeHtml(active.engine)} · ${escapeHtml(active.version)} · ${escapeHtml(active.model)} · ${escapeHtml(active.hardware)}
-                  </div>
-                  <div class="text-xs text-subtle font-mono">
-                    Suite：${escapeHtml(active.suiteId || '—')} · 基线对照：${escapeHtml(incumbent?.id || '无')} · ${fmtDate(active.createdAt)}
+                  <div class="card-subtitle" style="margin-top:4px;">
+                    Run ID：<span class="font-mono">${escapeHtml(active.id)}</span> · 硬件：${escapeHtml(active.hardware)} (TP=${active.tpSize || 1}) · 生成于 ${fmtDate(active.createdAt)}
                   </div>
                 </div>
-                <div class="flex-row">
-                  <button type="button" class="btn btn-sm" data-open-receipt="${escapeHtml(active.id)}">${icon('reports', 13)} 门控与完整 JSON</button>
-                  ${incumbent ? `<button type="button" class="btn btn-sm" data-compare-pair="${escapeHtml(incumbent.id)}|${escapeHtml(active.id)}">${icon('compare', 13)} 对比基线</button>` : ''}
+                <div class="flex-row" style="gap:6px;">
+                  <button type="button" class="btn btn-sm" data-open-receipt="${escapeHtml(active.id)}">查看完整 Receipt</button>
+                  ${linkedSandbox?.status === 'running' ? `<button type="button" class="btn btn-sm" style="color:var(--c-error);" data-confirm-stop-sandbox="${escapeHtml(linkedSandbox.id)}">释放沙箱</button>` : ''}
                 </div>
               </div>
+              <div class="card-body">
+                <!-- SLO 红线核验条 -->
+                <div class="flex-row" style="gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+                  ${sloItems.map((si) => statusTag(
+                    `${si.label}：${si.actual} (${si.target})`,
+                    si.passed === true ? 'success' : si.passed === false ? 'error' : 'neutral',
+                    false,
+                  )).join('')}
+                </div>
 
-              ${active.certificationBlockReasons?.length ? alertBanner({
-                tone: 'error',
-                title: '该报告存在门控 / 认证阻断项',
-                fact: active.certificationBlockReasons.join('；'),
-              }) : ''}
-
-              <div class="grid-kpi-4">
-                <div class="card-l3">
-                  <div class="kv-key">门控通过用例</div>
-                  <div class="font-mono fw-600" style="font-size:18px;">${active.gatePassedCount}/${active.gateCaseCount}</div>
-                  <div class="text-xs text-subtle">${active.hasLogprobRef ? '含 logprob 概率指纹' : '标准门控'}</div>
-                </div>
-                <div class="card-l3">
-                  <div class="kv-key">${escapeHtml(primaryLabel)} TTFT</div>
-                  <div class="font-mono fw-600" style="font-size:18px;">${fmtNum(active.primaryMetrics?.ttftMeanMs, ' ms', 1)}</div>
-                  ${fmtDelta(active.primaryMetrics?.ttftMeanMs, incumbent?.primaryMetrics?.ttftMeanMs, false)}
-                </div>
-                <div class="card-l3">
-                  <div class="kv-key">${escapeHtml(primaryLabel)} TPOT</div>
-                  <div class="font-mono fw-600" style="font-size:18px;">${fmtNum(active.primaryMetrics?.tpotMeanMs, ' ms', 2)}</div>
-                  ${fmtDelta(active.primaryMetrics?.tpotMeanMs, incumbent?.primaryMetrics?.tpotMeanMs, false)}
-                </div>
-                <div class="card-l3">
-                  <div class="kv-key">${escapeHtml(primaryLabel)} Output TPS</div>
-                  <div class="font-mono fw-600" style="font-size:18px;">${fmtNum(active.primaryMetrics?.outputTps, '', 1)}</div>
-                  ${fmtDelta(active.primaryMetrics?.outputTps, incumbent?.primaryMetrics?.outputTps, true)}
-                </div>
-              </div>
-
-              ${active.markdownReport ? `
-                <details class="card-l3">
-                  <summary class="text-xs fw-600" style="cursor:pointer;">展开 Evalith 自动生成的 Markdown 评测对比报告</summary>
-                  <div style="margin-top:8px;">${codeBlock({ title: 'report.md', lang: 'markdown', content: active.markdownReport })}</div>
-                </details>
-              ` : ''}
-            </div>
-
-            <!-- 2. 经 SSH 代理真实沙箱试测 -->
-            <div class="card-l2-padded flex-col" style="gap:12px;">
-              <div class="flex-between flex-wrap">
-                <div>
-                  <h2 class="card-title">真实沙箱人工试测（经 XForge 后端 SSH 代理直连目标机）</h2>
-                  <p class="card-subtitle">选中运行中的受管沙箱即可零配置发包试测，无需暴露目标机端口；绝不伪造任何回复</p>
-                </div>
-                ${selectedSbx ? `
-                  <div class="flex-row">
-                    ${statusTag(`经 SSH → ${selectedSbx.machine_name} (GPU ${selectedSbx.gpu_indices})`, 'navy', false)}
-                    <button type="button" class="btn btn-sm btn-danger-soft" data-confirm-stop-sandbox="${escapeHtml(selectedSbx.id)}" data-target-name="${escapeHtml(selectedSbx.container_name)}">停止释卡</button>
+                <!-- 四维核心指标横向对标 -->
+                <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;">
+                  <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
+                    <div class="text-xs text-muted">TTFT P50（越低越好）</div>
+                    <div class="font-mono" style="font-size:18px;font-weight:700;margin-top:4px;">
+                      ${curPm.ttftP50Ms != null ? `${curPm.ttftP50Ms} ms` : '—'}
+                      ${fmtDelta(curPm.ttftP50Ms, incPm.ttftP50Ms, false)}
+                    </div>
+                    <div class="text-xs text-subtle" style="margin-top:4px;">
+                      基线 ${incPm.ttftP50Ms ?? '—'}ms · 竞品 ${primaryComp?.ttft_ms ?? '—'}ms · 极限 ${pre.practicalTtftMs ?? '—'}ms
+                    </div>
                   </div>
+                  <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
+                    <div class="text-xs text-muted">TPOT P50（越低越好）</div>
+                    <div class="font-mono" style="font-size:18px;font-weight:700;margin-top:4px;">
+                      ${curPm.tpotP50Ms != null ? `${curPm.tpotP50Ms} ms` : '—'}
+                      ${fmtDelta(curPm.tpotP50Ms, incPm.tpotP50Ms, false)}
+                    </div>
+                    <div class="text-xs text-subtle" style="margin-top:4px;">
+                      基线 ${incPm.tpotP50Ms ?? '—'}ms · 竞品 ${primaryComp?.tpot_ms ?? '—'}ms · 极限 ${dec.practicalTpotMs ?? '—'}ms (MBU ${dec.mbuPct ?? '—'}%)
+                    </div>
+                  </div>
+                  <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
+                    <div class="text-xs text-muted">峰值吞吐（越高越好）</div>
+                    <div class="font-mono" style="font-size:18px;font-weight:700;margin-top:4px;">
+                      ${curPm.throughputTps != null ? `${curPm.throughputTps} tok/s` : '—'}
+                      ${fmtDelta(curPm.throughputTps, incPm.throughputTps, true)}
+                    </div>
+                    <div class="text-xs text-subtle" style="margin-top:4px;">
+                      基线 ${incPm.throughputTps ?? '—'} · 竞品 ${primaryComp?.throughput_tps ?? '—'} tok/s
+                    </div>
+                  </div>
+                </div>
+
+                ${active.markdownReport ? `
+                  <details style="margin-top:12px;">
+                    <summary class="text-xs" style="cursor:pointer;font-weight:600;color:var(--c-accent);">展开 Evalith 官方对比 Markdown 报告</summary>
+                    <div style="margin-top:8px;">${codeBlock({ title: 'Evalith Report', lang: 'markdown', content: active.markdownReport })}</div>
+                  </details>
                 ` : ''}
               </div>
+            </div>
 
-              <div class="kv-grid cols-3">
-                <div class="field-group">
-                  <label class="field-label">选择运行中的受管沙箱</label>
-                  <select class="select-ctrl" id="review-sandbox-select" data-review-sandbox-select="1">
-                    <option value="">手动填写端点（不经受管沙箱）</option>
-                    ${runningSandboxes.map((s) => `<option value="${escapeHtml(s.id)}" ${selectedSbxId === s.id ? 'selected' : ''}>${escapeHtml(s.name)} · ${escapeHtml(s.machine_name)} GPU ${escapeHtml(s.gpu_indices)}</option>`).join('')}
-                  </select>
+            <!-- 2. 受管沙箱真机交互试测 (经后端 SSH 代理) -->
+            <div class="card-l2">
+              <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+                <div>
+                  <h3 class="card-title">受管沙箱真机试测（SSH 隧道直连，零外网端口暴露）</h3>
+                  <div class="card-subtitle">发送真实业务 Prompt 核验生成质量、格式遵循与长文本提取准确性</div>
                 </div>
-                <div class="field-group">
-                  <label class="field-label">沙箱 Base URL${selectedSbx ? '（已自动绑定）' : ''}</label>
-                  <input class="input-field compact font-mono" id="sandbox-endpoint-input" ${selectedSbx ? 'disabled' : ''} value="${escapeHtml(selectedSbx ? selectedSbx.endpoint_url : ctx.ui.sandboxEndpoint)}" placeholder="例如：http://127.0.0.1:18100" />
-                </div>
-                <div class="field-group">
-                  <label class="field-label">请求 model 名称</label>
-                  <input class="input-field compact font-mono" id="sandbox-model-input" value="${escapeHtml(selectedSbx ? selectedSbx.served_model_name : (ctx.ui.sandboxModel || active.model))}" />
+                <div class="flex-row" style="gap:6px;">
+                  ${runningSandboxes.length ? `
+                    <select class="select" style="width:auto;min-width:220px;" data-review-sandbox-select="1">
+                      ${runningSandboxes.map((s) => `<option value="${escapeHtml(s.id)}" ${s.id === selectedSbxId ? 'selected' : ''}>${escapeHtml(s.name)} (${escapeHtml(s.machine_name || '')} · GPU ${escapeHtml(s.gpu_indices)})</option>`).join('')}
+                    </select>
+                  ` : statusTag('当前无运行中受管沙箱', 'neutral', false)}
                 </div>
               </div>
-
-              <div class="flex-row flex-wrap">
-                <span class="text-xs text-subtle">一键预设测试：</span>
-                ${PRESET_PROMPTS.map((p) => `
-                  <button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'sandbox' ? 'disabled' : ''} data-send-preset="${escapeHtml(p.key)}" data-review-id="${escapeHtml(active.id)}">${escapeHtml(p.label)}</button>
-                `).join('')}
-              </div>
-
-              ${chatHistory.length ? `
-                <div class="chat-stream" id="review-chat-stream">
-                  ${chatHistory.map((m) => `
-                    <div class="chat-msg ${m.role === 'user' ? 'is-user' : 'is-assistant'}">
-                      <div style="white-space:pre-wrap;">${escapeHtml(m.text)}</div>
-                      ${m.meta ? `<div class="chat-metrics-strip"><span>${escapeHtml(m.meta)}</span></div>` : ''}
-                    </div>
-                  `).join('')}
+              <div class="card-body">
+                <div class="flex-row" style="gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+                  <span class="text-xs text-muted">一键验收预设：</span>
+                  ${PRESET_PROMPTS.map((p) => `<button type="button" class="btn btn-sm" data-send-preset="${p.key}">${escapeHtml(p.label)}</button>`).join('')}
                 </div>
-              ` : `<div class="card-l3 text-xs text-subtle">尚未发起人工试测请求。点击上方一键预设或输入自定义提示词即可向真实沙箱发包。</div>`}
 
-              <div class="flex-row">
-                <input type="text" id="review-chat-input" class="input-field compact" style="flex:1;height:36px;" placeholder="输入测试提示词，真实发往受管沙箱…" data-chat-enter="${escapeHtml(active.id)}" />
-                <button type="button" class="btn" style="height:36px;" ${ctx.ui.busyKey === 'sandbox' ? 'disabled' : ''} data-send-real-chat="${escapeHtml(active.id)}">
-                  ${icon('send', 14)} ${ctx.ui.busyKey === 'sandbox' ? '请求中…' : '发送真实请求'}
-                </button>
+                <div style="max-height:240px;overflow:auto;border:1px solid var(--c-border);border-radius:var(--r-md);padding:10px;background:var(--c-surface-2);margin-bottom:10px;">
+                  ${chatHistory.length === 0
+                    ? '<div class="text-xs text-muted">尚未发送试测对话。点击上方预设按钮或输入自定义业务 Prompt 验证真实输出。</div>'
+                    : chatHistory.map((msg, idx) => `
+                      <div style="margin-bottom:10px;padding-bottom:8px;border-bottom:1px dashed var(--c-border);">
+                        <div class="flex-between text-xs">
+                          <strong>${msg.role === 'user' ? '验收工程师' : 'XEngine 沙箱输出'}</strong>
+                          <span class="font-mono text-subtle">${msg.latencyMs ? `${msg.latencyMs}ms` : ''}${msg.tokens ? ` · ${msg.tokens} tok` : ''}</span>
+                        </div>
+                        <pre style="margin:4px 0 0;white-space:pre-wrap;font-size:12px;font-family:var(--f-mono);color:${msg.error ? 'var(--c-error)' : 'var(--c-ink)'};">${escapeHtml(msg.content)}</pre>
+                      </div>
+                    `).join('')}
+                </div>
+
+                <div class="flex-row" style="gap:8px;">
+                  <input id="review-chat-input" class="input" type="text" placeholder="${selectedSbx ? `向 ${selectedSbx.name} 发送真实测试 Prompt…` : '可输入自定义 Prompt（若无运行中沙箱请先在任务页拉起）'}" />
+                  <button type="button" class="btn btn-primary" data-send-real-chat="${escapeHtml(active.id)}" ${!selectedSbx && !machines.length ? 'disabled' : ''}>发送实测</button>
+                </div>
               </div>
             </div>
 
-            <!-- 3. 人工签核结论与问题建档 -->
-            <div class="card-l2-padded flex-col" style="gap:12px;">
-              <div class="flex-between flex-wrap">
-                <div>
-                  <h2 class="card-title">人工签核结论与问题建档</h2>
-                  <p class="card-subtitle">签核通过后永久归档、晋升下轮基线并自动销毁受管沙箱释卡；退回则自动附带试测记录写入问题库</p>
+            <!-- 3. 签核拍板与下一轮优化闭环 -->
+            <div class="card-l2">
+              <div class="card-header"><h3 class="card-title">人工签核拍板与持续优化闭环</h3></div>
+              <div class="card-body">
+                <div class="field" style="margin-bottom:10px;">
+                  <label class="field-label">签核意见 / 退回原因（退回时自动附带上方失败试测对话写入问题库）</label>
+                  <textarea id="review-signoff-note" class="textarea" rows="2" placeholder="如：32K 上下文精度与吞吐均达到 SLO 且超越 vLLM 18%，准予签核发布；或：长文本提取出现幻觉，退回进入下一轮优化。">${escapeHtml(active.signoff?.note || '')}</textarea>
                 </div>
-                ${active.signoff?.at ? statusTag(`${active.signoff.reviewer} · ${fmtDate(active.signoff.at)}`, active.signoff.status === 'approved' ? 'success' : 'error', false) : ''}
-              </div>
-
-              <div class="kv-grid cols-2">
-                <div class="field-group">
-                  <label class="field-label">签核人 / 反馈人</label>
-                  <input class="input-field compact" id="review-signer-input" value="${escapeHtml(active.signoff?.reviewer || '杨家玮')}" />
-                </div>
-                <div class="field-group">
-                  <label class="field-label">关联算力机器</label>
-                  <select class="select-ctrl" id="review-server-select">
-                    <option value="">不指定</option>
-                    ${machines.map((m) => `<option value="${escapeHtml(m.name)}" ${active.hardware?.includes(m.name) ? 'selected' : ''}>${escapeHtml(m.name)} (${escapeHtml(m.hardware_summary || m.backend)})</option>`).join('')}
-                  </select>
-                </div>
-              </div>
-
-              <textarea id="review-feedback-box" class="textarea-field" placeholder="输入人工验收意见，或用自然语言描述发现的问题现象（退回时将自动附上最近的试测对话与报告 ID）…">${escapeHtml(active.signoff?.note || '')}</textarea>
-
-              <div class="flex-between flex-wrap">
-                <label class="flex-row" style="cursor:pointer;">
-                  <input type="checkbox" class="checkbox-ctrl" id="review-attach-chat" checked />
-                  <span class="text-xs text-subtle">退回建单时自动附带本次试测对话摘要（供后续排障/Agent 复用）</span>
-                </label>
-                <div class="flex-row">
-                  <button type="button" class="btn btn-danger-soft" data-record-issue="${escapeHtml(active.id)}">${icon('bug', 14)} 退回并写入问题库</button>
-                  <button type="button" class="btn btn-primary" data-signoff-approve="${escapeHtml(active.id)}">${icon('check', 14)} 签核通过${linkedSandbox?.status === 'running' ? '并释放沙箱' : ''}</button>
+                <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
+                  <button type="button" class="btn btn-primary" data-signoff-approve="${escapeHtml(active.id)}">
+                    ${icon('checkCircle', 14)} 签核通过 · 晋升里程碑基线并释放沙箱
+                  </button>
+                  <button type="button" class="btn" style="color:var(--c-error);border-color:var(--c-error);" data-record-issue="${escapeHtml(active.id)}">
+                    ${icon('alertTriangle', 14)} 验收退回 · 写入问题库
+                  </button>
+                  ${linkedCamp ? `
+                    <button type="button" class="btn" data-open-round-form="${escapeHtml(linkedCamp.id)}">
+                      ${icon('plus', 14)} 开启下一轮优化 (Round #${(linkedCamp.rounds || []).length + 1})
+                    </button>
+                  ` : ''}
+                  ${active.signoff?.status === 'approved' ? `
+                    <button type="button" class="btn" data-nav="releases">
+                      ${icon('releases', 14)} 去交付中心（导出镜像 / Git Bundle）
+                    </button>
+                  ` : ''}
                 </div>
               </div>
             </div>

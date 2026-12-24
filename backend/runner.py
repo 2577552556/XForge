@@ -143,12 +143,119 @@ def _check_cancelled(task_id: str, ev: threading.Event) -> bool:
     return False
 
 
-def _canonical_mode(raw_mode: str) -> str:
+def _canonical_mode(raw_mode: str, only_preflight: int = 0) -> str:
     if raw_mode in ("deploy_preflight", "preflight_only", "day0_bringup"):
         return "deploy_preflight"
-    if raw_mode == "baseline_capture":
-        return "baseline_capture"
+    if raw_mode in ("onboarding_baseline", "baseline_capture"):
+        return "deploy_preflight" if only_preflight else "baseline_capture"
+    if raw_mode == "iteration_smoke":
+        return "iteration_smoke"
     return "candidate_verify"
+
+
+def _sync_campaign_after_task(
+    task: dict[str, Any],
+    *,
+    receipt_id: str = "",
+    gates_passed: bool | None = None,
+    verdict_status: str = "",
+    failed: bool = False,
+) -> None:
+    """Automatically update bound campaign_rounds & optimization_campaigns when a task completes."""
+    camp_id = (task.get("campaign_id") or "").strip()
+    round_id = (task.get("round_id") or "").strip()
+    if not camp_id:
+        return
+    from .campaigns import compute_roofline, extract_receipt_metrics
+
+    now = utc_now()
+    conn = get_conn()
+    try:
+        camp_row = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (camp_id,)).fetchone()
+        if not camp_row:
+            return
+        camp = dict(camp_row)
+        rcp_row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone() if receipt_id else None
+        rcp = dict(rcp_row) if rcp_row else None
+        metrics = extract_receipt_metrics(rcp) if rcp else {}
+        if verdict_status:
+            metrics["verdict"] = verdict_status
+
+        if round_id:
+            if failed or (gates_passed is False):
+                decision = "rejected"
+            elif task.get("task_mode") in ("onboarding_baseline", "baseline_capture") and gates_passed is True:
+                decision = "promoted"
+            elif task.get("task_mode") == "iteration_smoke" and gates_passed is True:
+                decision = "kept"
+            elif receipt_id:
+                decision = "awaiting_review"
+            else:
+                decision = "kept"
+            conn.execute(
+                """
+                UPDATE campaign_rounds
+                SET receipt_id = CASE WHEN ? != '' THEN ? ELSE receipt_id END,
+                    decision = ?,
+                    metrics_snapshot_json = CASE WHEN ? != '{}' THEN ? ELSE metrics_snapshot_json END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    receipt_id,
+                    receipt_id,
+                    decision,
+                    json.dumps(metrics, ensure_ascii=False),
+                    json.dumps(metrics, ensure_ascii=False),
+                    now,
+                    round_id,
+                ),
+            )
+
+        # Auto-bind baseline_receipt_id on first passing baseline run
+        new_base_id = camp.get("baseline_receipt_id") or ""
+        new_best_id = camp.get("best_receipt_id") or ""
+        if receipt_id and gates_passed is True:
+            if not new_base_id and task.get("task_mode") in ("onboarding_baseline", "baseline_capture"):
+                new_base_id = receipt_id
+            if not new_best_id:
+                new_best_id = receipt_id
+            elif new_best_id != receipt_id:
+                # Promote best if throughput improved or TPOT reduced
+                old_best_r = conn.execute("SELECT * FROM receipts WHERE id = ?", (new_best_id,)).fetchone()
+                old_m = extract_receipt_metrics(dict(old_best_r)) if old_best_r else {}
+                if (metrics.get("tpotMs") and old_m.get("tpotMs") and metrics["tpotMs"] < old_m["tpotMs"]) or (
+                    metrics.get("throughputTps") and old_m.get("throughputTps") and metrics["throughputTps"] > old_m["throughputTps"]
+                ):
+                    new_best_id = receipt_id
+
+        # Recompute roofline with latest metrics
+        m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (camp["machine_id"],)).fetchone()
+        w_row = conn.execute("SELECT * FROM model_weights WHERE id = ?", (camp["weight_id"],)).fetchone()
+        b_row = conn.execute("SELECT * FROM receipts WHERE id = ?", (new_base_id,)).fetchone() if new_base_id else None
+        best_row = conn.execute("SELECT * FROM receipts WHERE id = ?", (new_best_id,)).fetchone() if new_best_id else None
+        comps = json.loads(camp.get("competitor_baselines_json") or "[]")
+        roofline = compute_roofline(
+            dict(m_row) if m_row else None,
+            dict(w_row) if w_row else None,
+            camp,
+            best_receipt=dict(best_row) if best_row else None,
+            baseline_receipt=dict(b_row) if b_row else None,
+            competitors=comps,
+        )
+        conn.execute(
+            """
+            UPDATE optimization_campaigns
+            SET baseline_receipt_id = ?, best_receipt_id = ?, roofline_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (new_base_id, new_best_id, json.dumps(roofline, ensure_ascii=False), now, camp_id),
+        )
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
 
 
 def _write_remote_file(machine: dict[str, Any], remote_path: str, content: str) -> tuple[bool, str]:
@@ -312,7 +419,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         finally:
             conn.close()
 
-        mode = _canonical_mode(task["task_mode"])
+        mode = _canonical_mode(task["task_mode"], int(task.get("only_preflight") or 0))
         suite_id = (task.get("suite_id") or "quick_smoke").strip()
         launch_cfg = json.loads(task.get("launch_config_json") or "{}")
         req_idxs = [x.strip() for x in (task.get("gpu_indices") or "0").split(",") if x.strip().isdigit()]
@@ -641,7 +748,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         # Push incumbent raw ReceiptV1 JSON if comparing against baseline
         incumbent_remote_path = ""
         incumbent_receipt_id = ""
-        if mode == "candidate_verify" and baseline_receipt:
+        if mode in ("candidate_verify", "iteration_smoke") and baseline_receipt:
             raw_inc = (baseline_receipt.get("raw_receipt_json") or "").strip()
             if raw_inc.startswith("{"):
                 incumbent_remote_path = f"{run_dir}/incumbent.json"
@@ -729,7 +836,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         if ok_rcp and raw_rcp_text.strip().startswith("{"):
             raw_obj = json.loads(raw_rcp_text)
             verdict_status, gain_pct = _parse_verdict_from_markdown(md_text or out_ev)
-            phase_tag = "baseline" if mode == "baseline_capture" else "candidate"
+            phase_tag = "baseline" if mode == "baseline_capture" else ("smoke" if mode == "iteration_smoke" else "candidate")
             normalized = _normalize_evalith_receipt(
                 raw_obj,
                 fallback_id=f"run-{task_id}",
@@ -762,8 +869,8 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                      model, hardware, tp_size, gates_passed, gate_case_count, gate_passed_count,
                      source_file, is_agent_baseline, signoff_status, payload_json, raw_receipt_json,
                      task_id, phase_tag, incumbent_receipt_id, verdict_status, weighted_tps_gain_pct,
-                     markdown_report, sandbox_id, logprob_ref_json, imported_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     markdown_report, sandbox_id, logprob_ref_json, campaign_id, round_id, imported_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                       gates_passed=excluded.gates_passed,
                       gate_case_count=excluded.gate_case_count,
@@ -774,7 +881,9 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                       weighted_tps_gain_pct=excluded.weighted_tps_gain_pct,
                       markdown_report=excluded.markdown_report,
                       sandbox_id=excluded.sandbox_id,
-                      logprob_ref_json=excluded.logprob_ref_json
+                      logprob_ref_json=excluded.logprob_ref_json,
+                      campaign_id=excluded.campaign_id,
+                      round_id=excluded.round_id
                     """,
                     (
                         rid, normalized["schema"], normalized["suiteId"], normalized["receiptKind"],
@@ -785,12 +894,21 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                         normalized["sourceFile"], auto_baseline,
                         json.dumps(normalized, ensure_ascii=False), raw_rcp_text.strip(),
                         task_id, phase_tag, incumbent_receipt_id, verdict_status, gain_pct,
-                        md_text, active_sandbox_id, logprob_ref_saved, now_imp,
+                        md_text, active_sandbox_id, logprob_ref_saved,
+                        task.get("campaign_id") or "", task.get("round_id") or "", now_imp,
                     ),
                 )
                 conn.commit()
             finally:
                 conn.close()
+
+            _sync_campaign_after_task(
+                task,
+                receipt_id=rid,
+                gates_passed=gp,
+                verdict_status=verdict_status,
+                failed=(gp is False),
+            )
 
             _append_log(
                 task_id,
@@ -801,18 +919,29 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
 
             # Decide whether to release newly created sandbox now or keep it alive for Human Review Desk
             keep_for_review = bool(task.get("keep_sandbox_for_review", 1))
-            if mode == "baseline_capture" and created_sandbox_id and not keep_for_review:
-                _stop_created_sandbox(machine, created_sandbox_row, task_id, "优化前基线采集完毕，自动释放基线沙箱容器与 GPU。")
+            if mode in ("baseline_capture", "iteration_smoke") and created_sandbox_id and not keep_for_review:
+                _stop_created_sandbox(machine, created_sandbox_row, task_id, "本轮实测完毕，自动释放受管沙箱容器与 GPU。")
 
             if mode == "baseline_capture":
-                step_lbl = "基线已入库" if gp else "基线门控未通过（已归档）"
+                step_lbl = "首次基线已确认入库" if gp else "首次基线门控未通过（已归档）"
                 _finish_task(
                     task_id,
                     "completed" if gp else "failed",
                     step_lbl,
-                    "" if gp else "基线阶段 Evalith 门控未通过，请查看报告详情。",
+                    "" if gp else "首次基线阶段 Evalith 门控未通过，请查看报告详情。",
                     result_receipt_id=rid,
                     verdict_status=verdict_status or ("BASELINE_OK" if gp else "GATE_FAILED"),
+                    markdown_report=md_text,
+                )
+            elif mode == "iteration_smoke":
+                step_lbl = "迭代快检通过" if gp else "迭代快检未通过（建议回滚或继续调优）"
+                _finish_task(
+                    task_id,
+                    "completed" if gp else "failed",
+                    step_lbl,
+                    "" if gp else "本轮快检门控未通过，可在优化战役中记录死胡同教训或继续改码。",
+                    result_receipt_id=rid,
+                    verdict_status=verdict_status or ("SMOKE_OK" if gp else "GATE_FAILED"),
                     markdown_report=md_text,
                 )
             else:

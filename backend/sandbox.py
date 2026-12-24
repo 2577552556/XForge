@@ -616,6 +616,15 @@ def start_managed_sandbox(
         "-e", "FLASHINFER_WORKSPACE_BASE=/root/.cache/flashinfer",
     ]
 
+    ext_cache_type = (cfg.get("external_cache_type") or "none").strip()
+    ext_cache_path = (cfg.get("external_cache_path") or "").strip()
+    if ext_cache_type != "none" and ext_cache_path:
+        docker_parts += [
+            "-v", f"{ext_cache_path}:{ext_cache_path}",
+            "-e", f"XENGINE_EXTERNAL_KV_CACHE_TYPE={ext_cache_type}",
+            "-e", f"XENGINE_EXTERNAL_KV_CACHE_DIR={ext_cache_path}",
+        ]
+
     if xengine_checkout_dir:
         # Verified contract from XEngine analyst: mount `<checkout>/worker` to `/opt/xengine/worker`
         # and set both XENGINE_WORKER_ROOT and PYTHONPATH so xe-server & standalone python use it.
@@ -626,6 +635,15 @@ def start_managed_sandbox(
         ]
 
     # Check if a matching pre-compiled xe-server exists in checkout target/release (optional override)
+    ext_cache_type = (cfg.get("external_cache_type") or "none").strip()
+    ext_cache_path = (cfg.get("external_cache_path") or "").strip()
+    if ext_cache_type != "none" and ext_cache_path:
+        docker_parts += [
+            "-v", f"{ext_cache_path}:{ext_cache_path}",
+            "-e", f"XENGINE_EXTERNAL_KV_CACHE_TYPE={ext_cache_type}",
+            "-e", f"XENGINE_EXTERNAL_KV_CACHE_DIR={ext_cache_path}",
+        ]
+
     if xengine_checkout_dir:
         ok_bin, out_bin, _ = _run_remote_or_local(
             machine,

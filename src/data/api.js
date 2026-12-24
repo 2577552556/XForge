@@ -140,4 +140,14 @@ export const api = {
   initEvolutionWorkspace: (payload) => request('POST', '/api/evolution/init-workspace', payload),
   createEvolutionExport: (payload) => request('POST', '/api/evolution/exports', payload),
   deleteEvolutionExport: (id) => request('DELETE', `/api/evolution/exports/${encodeURIComponent(id)}`),
+
+  // Optimization Campaigns, Roofline Physics, Rounds & External Test Reports
+  parseTesterReport: (rawText) => request('POST', '/api/campaigns/parse-report', { raw_text: rawText }),
+  createCampaign: (payload) => request('POST', '/api/campaigns', payload),
+  updateCampaign: (id, payload) => request('PUT', `/api/campaigns/${encodeURIComponent(id)}`, payload),
+  deleteCampaign: (id) => request('DELETE', `/api/campaigns/${encodeURIComponent(id)}`),
+  addCampaignCompetitor: (id, payload) => request('POST', `/api/campaigns/${encodeURIComponent(id)}/competitors`, payload),
+  deleteCampaignCompetitor: (id, compId) => request('DELETE', `/api/campaigns/${encodeURIComponent(id)}/competitors/${encodeURIComponent(compId)}`),
+  createCampaignRound: (id, payload) => request('POST', `/api/campaigns/${encodeURIComponent(id)}/rounds`, payload),
+  updateCampaignRound: (id, roundId, payload) => request('PUT', `/api/campaigns/${encodeURIComponent(id)}/rounds/${encodeURIComponent(roundId)}`, payload),
 };

@@ -327,6 +327,66 @@ def init_db() -> None:
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS optimization_campaigns (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active',
+                trigger_source TEXT NOT NULL DEFAULT 'initial_onboarding',
+                machine_id TEXT NOT NULL,
+                weight_id TEXT NOT NULL,
+                base_image_id TEXT DEFAULT '',
+                xengine_version_id TEXT DEFAULT '',
+                evalith_version_id TEXT DEFAULT '',
+                evolith_version_id TEXT DEFAULT '',
+                target_gpu_count INTEGER NOT NULL DEFAULT 1,
+                gpu_indices TEXT NOT NULL DEFAULT '0',
+                parallel_strategy TEXT NOT NULL DEFAULT 'TP',
+                target_context_len INTEGER NOT NULL DEFAULT 32768,
+                kv_pool_gb REAL,
+                kv_cache_dtype TEXT NOT NULL DEFAULT 'bf16',
+                external_cache_type TEXT NOT NULL DEFAULT 'none',
+                external_cache_path TEXT NOT NULL DEFAULT '',
+                external_cache_gb REAL,
+                external_cache_bw_gbps REAL,
+                target_concurrency INTEGER NOT NULL DEFAULT 16,
+                slo_ttft_ms REAL,
+                slo_tpot_ms REAL,
+                slo_throughput_tps REAL,
+                charter_notes TEXT NOT NULL DEFAULT '',
+                baseline_receipt_id TEXT NOT NULL DEFAULT '',
+                best_receipt_id TEXT NOT NULL DEFAULT '',
+                competitor_baselines_json TEXT NOT NULL DEFAULT '[]',
+                evo_repo_path TEXT NOT NULL DEFAULT '',
+                evo_branch TEXT NOT NULL DEFAULT '',
+                evo_base_commit TEXT NOT NULL DEFAULT '',
+                roofline_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (machine_id) REFERENCES machines(id) ON DELETE RESTRICT,
+                FOREIGN KEY (weight_id) REFERENCES model_weights(id) ON DELETE RESTRICT
+            );
+
+            CREATE TABLE IF NOT EXISTS campaign_rounds (
+                id TEXT PRIMARY KEY,
+                campaign_id TEXT NOT NULL,
+                round_no INTEGER NOT NULL DEFAULT 1,
+                round_type TEXT NOT NULL DEFAULT 'onboarding_baseline',
+                ladder_level TEXT NOT NULL DEFAULT 'Baseline',
+                title TEXT NOT NULL,
+                hypothesis TEXT NOT NULL DEFAULT '',
+                git_branch TEXT NOT NULL DEFAULT '',
+                git_commit TEXT NOT NULL DEFAULT '',
+                git_diff_stat TEXT NOT NULL DEFAULT '',
+                task_id TEXT NOT NULL DEFAULT '',
+                receipt_id TEXT NOT NULL DEFAULT '',
+                decision TEXT NOT NULL DEFAULT 'planned',
+                dead_end_reason TEXT NOT NULL DEFAULT '',
+                metrics_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (campaign_id) REFERENCES optimization_campaigns(id) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS pipeline_tasks (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -377,6 +437,9 @@ def init_db() -> None:
             ("verdict_status", "TEXT NOT NULL DEFAULT ''"),
             ("markdown_report", "TEXT NOT NULL DEFAULT ''"),
             ("work_dir", "TEXT NOT NULL DEFAULT ''"),
+            ("campaign_id", "TEXT NOT NULL DEFAULT ''"),
+            ("round_id", "TEXT NOT NULL DEFAULT ''"),
+            ("only_preflight", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if col_name not in t_cols:
                 conn.execute(f"ALTER TABLE pipeline_tasks ADD COLUMN {col_name} {col_def}")
@@ -392,6 +455,8 @@ def init_db() -> None:
             ("markdown_report", "TEXT NOT NULL DEFAULT ''"),
             ("sandbox_id", "TEXT NOT NULL DEFAULT ''"),
             ("logprob_ref_json", "TEXT NOT NULL DEFAULT ''"),
+            ("campaign_id", "TEXT NOT NULL DEFAULT ''"),
+            ("round_id", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col_name not in r_cols:
                 conn.execute(f"ALTER TABLE receipts ADD COLUMN {col_name} {col_def}")

@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .ai_tester import BUILTIN_PROVIDER_PRESETS, discover_provider_models, test_ai_model, test_ai_provider
+from .campaigns import compute_roofline, parse_tester_report_text
 from .db import REPO_ROOT, get_conn, get_db_path, init_db, mask_secret, utc_now
 from .local_catalog import (
     _COMP_CACHE_DIRNAME,
@@ -180,6 +181,8 @@ def _row_to_receipt(row: sqlite3.Row) -> dict[str, Any]:
         "weightedTpsGainPct": d.get("weighted_tps_gain_pct") if d.get("weighted_tps_gain_pct") is not None else payload.get("weightedTpsGainPct"),
         "markdownReport": d.get("markdown_report") or payload.get("markdownReport") or "",
         "sandboxId": d.get("sandbox_id") or payload.get("sandboxId") or "",
+        "campaignId": d.get("campaign_id") or "",
+        "roundId": d.get("round_id") or "",
         "signoff": {
             "status": d["signoff_status"],
             "reviewer": d["signoff_reviewer"],
@@ -216,7 +219,52 @@ def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
     d["keep_sandbox_for_review"] = bool(d.get("keep_sandbox_for_review", 1))
     d["enable_greedy_probe"] = bool(d.get("enable_greedy_probe", 0))
     d["enable_logprob_probe"] = bool(d.get("enable_logprob_probe", 0))
+    d["only_preflight"] = bool(d.get("only_preflight", 0))
     return d
+
+
+def _load_campaigns(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT c.*, m.name AS machine_name, m.backend AS machine_backend,
+               w.name AS weight_name, w.path AS weight_path
+        FROM optimization_campaigns c
+        LEFT JOIN machines m ON m.id = c.machine_id
+        LEFT JOIN model_weights w ON w.id = c.weight_id
+        ORDER BY CASE WHEN c.status = 'active' THEN 0 ELSE 1 END, c.updated_at DESC
+        """
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        competitors = json.loads(d.pop("competitor_baselines_json", "[]") or "[]")
+        d["competitor_baselines"] = competitors
+        rounds = []
+        for rr in conn.execute(
+            "SELECT * FROM campaign_rounds WHERE campaign_id = ? ORDER BY round_no ASC, created_at ASC",
+            (d["id"],),
+        ).fetchall():
+            rd = dict(rr)
+            rd["metrics_snapshot"] = json.loads(rd.pop("metrics_snapshot_json", "{}") or "{}")
+            rounds.append(rd)
+        d["rounds"] = rounds
+
+        # Recompute live roofline so hardware/weight/receipt changes are always reflected accurately
+        m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (d["machine_id"],)).fetchone()
+        w_row = conn.execute("SELECT * FROM model_weights WHERE id = ?", (d["weight_id"],)).fetchone()
+        b_row = conn.execute("SELECT * FROM receipts WHERE id = ?", (d["baseline_receipt_id"],)).fetchone() if d.get("baseline_receipt_id") else None
+        best_row = conn.execute("SELECT * FROM receipts WHERE id = ?", (d["best_receipt_id"],)).fetchone() if d.get("best_receipt_id") else None
+        d.pop("roofline_json", None)
+        d["roofline"] = compute_roofline(
+            dict(m_row) if m_row else None,
+            dict(w_row) if w_row else None,
+            d,
+            best_receipt=dict(best_row) if best_row else None,
+            baseline_receipt=dict(b_row) if b_row else None,
+            competitors=competitors,
+        )
+        out.append(d)
+    return out
 
 
 def _row_to_sandbox(row: sqlite3.Row) -> dict[str, Any]:
@@ -557,8 +605,8 @@ class EvolutionExportCreate(BaseModel):
 class PipelineTaskCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=180)
     task_mode: str = Field(
-        "candidate_verify",
-        pattern="^(deploy_preflight|baseline_capture|candidate_verify|preflight_only|evalith_verify|evolve_and_verify|day0_bringup)$",
+        "onboarding_baseline",
+        pattern="^(onboarding_baseline|iteration_smoke|deploy_preflight|baseline_capture|candidate_verify|preflight_only|evalith_verify|evolve_and_verify|day0_bringup)$",
     )
     machine_id: str = Field(..., min_length=1)
     gpu_indices: str = "0"
@@ -575,7 +623,107 @@ class PipelineTaskCreate(BaseModel):
     keep_sandbox_for_review: bool = True
     enable_greedy_probe: bool = False
     enable_logprob_probe: bool = False
+    only_preflight: bool = False
+    campaign_id: str = ""
+    round_id: str = ""
+    round_title: str = ""
+    round_hypothesis: str = ""
+    round_ladder_level: str = ""
     launch_config: dict[str, Any] = Field(default_factory=dict)
+
+
+class CampaignCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=180)
+    trigger_source: str = Field("initial_onboarding", pattern="^(initial_onboarding|tester_report|review_rejection)$")
+    machine_id: str = Field(..., min_length=1)
+    weight_id: str = Field(..., min_length=1)
+    base_image_id: str = ""
+    xengine_version_id: str = ""
+    evalith_version_id: str = ""
+    evolith_version_id: str = ""
+    target_gpu_count: int = Field(1, ge=1, le=64)
+    gpu_indices: str = "0"
+    parallel_strategy: str = Field("TP", pattern="^(TP|DP\\+TP|EP|PP\\+TP)$")
+    target_context_len: int = Field(32768, ge=1024, le=2097152)
+    kv_pool_gb: float | None = None
+    kv_cache_dtype: str = Field("bf16", pattern="^(bf16|fp16|fp8|int8|auto)$")
+    external_cache_type: str = Field("none", pattern="^(none|yanrong_yrcloudfile|dram_nvme|custom)$")
+    external_cache_path: str = ""
+    external_cache_gb: float | None = None
+    external_cache_bw_gbps: float | None = None
+    target_concurrency: int = Field(16, ge=1, le=4096)
+    slo_ttft_ms: float | None = None
+    slo_tpot_ms: float | None = None
+    slo_throughput_tps: float | None = None
+    charter_notes: str = ""
+    evo_repo_path: str = ""
+    evo_branch: str = ""
+    initial_report_title: str = ""
+    initial_report_engine: str = ""
+    initial_report_raw_text: str = ""
+    initial_report_ttft_ms: float | None = None
+    initial_report_tpot_ms: float | None = None
+    initial_report_throughput_tps: float | None = None
+
+
+class CampaignUpdate(BaseModel):
+    name: str | None = None
+    status: str | None = Field(None, pattern="^(active|milestone_signed|archived)$")
+    target_gpu_count: int | None = None
+    gpu_indices: str | None = None
+    parallel_strategy: str | None = None
+    target_context_len: int | None = None
+    kv_pool_gb: float | None = None
+    kv_cache_dtype: str | None = None
+    external_cache_type: str | None = None
+    external_cache_path: str | None = None
+    external_cache_gb: float | None = None
+    external_cache_bw_gbps: float | None = None
+    target_concurrency: int | None = None
+    slo_ttft_ms: float | None = None
+    slo_tpot_ms: float | None = None
+    slo_throughput_tps: float | None = None
+    charter_notes: str | None = None
+    baseline_receipt_id: str | None = None
+    best_receipt_id: str | None = None
+    evo_repo_path: str | None = None
+    evo_branch: str | None = None
+    evo_base_commit: str | None = None
+
+
+class CompetitorBaselineAdd(BaseModel):
+    source_type: str = Field("tester_report", pattern="^(tester_report|competitor)$")
+    title: str = Field(..., min_length=1, max_length=160)
+    engine: str = "vLLM"
+    ttft_ms: float | None = None
+    tpot_ms: float | None = None
+    throughput_tps: float | None = None
+    apc_hit_rate: float | None = None
+    context_len: int | None = None
+    concurrency: int | None = None
+    notes: str = ""
+    raw_text: str = ""
+
+
+class CampaignRoundCreate(BaseModel):
+    round_type: str = Field("l1_config", pattern="^(onboarding_baseline|l1_config|l2_cache_storage|l3_kernel_runtime|l4_algorithm|day0_bringup)$")
+    ladder_level: str = Field("L1", pattern="^(Baseline|L1|L2|L3|L4|Day0)$")
+    title: str = Field(..., min_length=1, max_length=180)
+    hypothesis: str = ""
+    git_branch: str = ""
+    git_commit: str = ""
+    git_diff_stat: str = ""
+
+
+class CampaignRoundUpdate(BaseModel):
+    title: str | None = None
+    hypothesis: str | None = None
+    ladder_level: str | None = None
+    git_branch: str | None = None
+    git_commit: str | None = None
+    git_diff_stat: str | None = None
+    decision: str | None = Field(None, pattern="^(planned|running|awaiting_review|promoted|kept|reverted_dead_end|rejected)$")
+    dead_end_reason: str | None = None
 
 
 # ── Bootstrap / Health ──
@@ -692,6 +840,7 @@ def api_bootstrap() -> dict[str, Any]:
                 """
             ).fetchall()
         ]
+        campaigns = _load_campaigns(conn)
     finally:
         conn.close()
 
@@ -707,6 +856,7 @@ def api_bootstrap() -> dict[str, Any]:
         "baseImages": base_images,
         "offlineEnvs": offline_envs,
         "evolutionExports": evolution_exports,
+        "campaigns": campaigns,
         "tasks": tasks,
         "sandboxes": sandboxes,
         "releases": releases,
@@ -1529,6 +1679,17 @@ def signoff_receipt(receipt_id: str, body: SignoffRequest) -> dict[str, Any]:
             conn.execute(
                 "UPDATE pipeline_tasks SET status = ?, current_step = ?, updated_at = ? WHERE id = ?",
                 (new_task_status, new_step, now, existing["task_id"]),
+            )
+        if existing["round_id"]:
+            rd_dec = "promoted" if body.status == "approved" else ("rejected" if body.status == "rejected" else "awaiting_review")
+            conn.execute(
+                "UPDATE campaign_rounds SET decision = ?, dead_end_reason = CASE WHEN ? = 'rejected' AND ? != '' THEN ? ELSE dead_end_reason END, updated_at = ? WHERE id = ?",
+                (rd_dec, rd_dec, body.note.strip(), body.note.strip(), now, existing["round_id"]),
+            )
+        if existing["campaign_id"] and body.status == "approved":
+            conn.execute(
+                "UPDATE optimization_campaigns SET best_receipt_id = ?, status = 'milestone_signed', updated_at = ? WHERE id = ?",
+                (receipt_id, now, existing["campaign_id"]),
             )
         sb_row = None
         machine_row = None
@@ -2965,6 +3126,217 @@ def api_delete_evolution_export(export_id: str) -> dict[str, Any]:
         conn.close()
 
 
+# ── Optimization Campaigns, Roofline Physics, Rounds & External Test Reports ──
+
+@app.post("/api/campaigns/parse-report")
+def api_parse_tester_report(body: dict[str, Any]) -> dict[str, Any]:
+    return {"parsed": parse_tester_report_text(str(body.get("raw_text") or ""))}
+
+
+@app.post("/api/campaigns")
+def create_campaign(body: CampaignCreate) -> dict[str, Any]:
+    now = utc_now()
+    cid = _new_id("camp")
+    competitors: list[dict[str, Any]] = []
+    if body.initial_report_title.strip() or body.initial_report_raw_text.strip() or body.initial_report_tpot_ms or body.initial_report_ttft_ms:
+        parsed = parse_tester_report_text(body.initial_report_raw_text)
+        competitors.append({
+            "id": _new_id("compb"),
+            "source_type": "tester_report" if body.trigger_source == "tester_report" else "competitor",
+            "title": body.initial_report_title.strip() or "测试人员提交报告",
+            "engine": body.initial_report_engine.strip() or parsed.get("engine") or "外部引擎",
+            "ttft_ms": body.initial_report_ttft_ms if body.initial_report_ttft_ms is not None else parsed.get("ttft_ms"),
+            "tpot_ms": body.initial_report_tpot_ms if body.initial_report_tpot_ms is not None else parsed.get("tpot_ms"),
+            "throughput_tps": body.initial_report_throughput_tps if body.initial_report_throughput_tps is not None else parsed.get("throughput_tps"),
+            "context_len": parsed.get("context_len") or body.target_context_len,
+            "concurrency": parsed.get("concurrency") or body.target_concurrency,
+            "notes": "",
+            "raw_text": body.initial_report_raw_text[:4000],
+            "created_at": now,
+        })
+
+    conn = get_conn()
+    try:
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
+        if not m:
+            raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        w = conn.execute("SELECT * FROM model_weights WHERE id = ?", (body.weight_id,)).fetchone()
+        if not w:
+            raise HTTPException(status_code=404, detail="目标模型权重不存在")
+        conn.execute(
+            """
+            INSERT INTO optimization_campaigns
+            (id, name, status, trigger_source, machine_id, weight_id, base_image_id,
+             xengine_version_id, evalith_version_id, evolith_version_id,
+             target_gpu_count, gpu_indices, parallel_strategy, target_context_len,
+             kv_pool_gb, kv_cache_dtype, external_cache_type, external_cache_path,
+             external_cache_gb, external_cache_bw_gbps, target_concurrency,
+             slo_ttft_ms, slo_tpot_ms, slo_throughput_tps, charter_notes,
+             competitor_baselines_json, evo_repo_path, evo_branch, created_at, updated_at)
+            VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cid, body.name.strip(), body.trigger_source, body.machine_id, body.weight_id,
+                body.base_image_id.strip(), body.xengine_version_id.strip(),
+                body.evalith_version_id.strip(), body.evolith_version_id.strip(),
+                body.target_gpu_count, body.gpu_indices.strip() or "0", body.parallel_strategy,
+                body.target_context_len, body.kv_pool_gb, body.kv_cache_dtype,
+                body.external_cache_type, body.external_cache_path.strip(),
+                body.external_cache_gb, body.external_cache_bw_gbps, body.target_concurrency,
+                body.slo_ttft_ms, body.slo_tpot_ms, body.slo_throughput_tps,
+                body.charter_notes.strip(), json.dumps(competitors, ensure_ascii=False),
+                body.evo_repo_path.strip(), body.evo_branch.strip(), now, now,
+            ),
+        )
+        conn.commit()
+        camps = _load_campaigns(conn)
+        return next(c for c in camps if c["id"] == cid)
+    finally:
+        conn.close()
+
+
+@app.put("/api/campaigns/{campaign_id}")
+def update_campaign(campaign_id: str, body: CampaignUpdate) -> dict[str, Any]:
+    now = utc_now()
+    updates = body.model_dump(exclude_none=True)
+    conn = get_conn()
+    try:
+        ex = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
+        if not ex:
+            raise HTTPException(status_code=404, detail="未找到优化战役")
+        if updates:
+            updates["updated_at"] = now
+            cols = ", ".join(f"{k} = ?" for k in updates.keys())
+            conn.execute(f"UPDATE optimization_campaigns SET {cols} WHERE id = ?", (*updates.values(), campaign_id))
+            conn.commit()
+        camps = _load_campaigns(conn)
+        return next(c for c in camps if c["id"] == campaign_id)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/campaigns/{campaign_id}")
+def delete_campaign(campaign_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM optimization_campaigns WHERE id = ?", (campaign_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="未找到优化战役")
+        return {"deleted": True, "id": campaign_id}
+    finally:
+        conn.close()
+
+
+@app.post("/api/campaigns/{campaign_id}/competitors")
+def add_campaign_competitor(campaign_id: str, body: CompetitorBaselineAdd) -> dict[str, Any]:
+    now = utc_now()
+    parsed = parse_tester_report_text(body.raw_text)
+    item = {
+        "id": _new_id("compb"),
+        "source_type": body.source_type,
+        "title": body.title.strip(),
+        "engine": body.engine.strip() or parsed.get("engine") or "外部引擎",
+        "ttft_ms": body.ttft_ms if body.ttft_ms is not None else parsed.get("ttft_ms"),
+        "tpot_ms": body.tpot_ms if body.tpot_ms is not None else parsed.get("tpot_ms"),
+        "throughput_tps": body.throughput_tps if body.throughput_tps is not None else parsed.get("throughput_tps"),
+        "apc_hit_rate": body.apc_hit_rate,
+        "context_len": body.context_len if body.context_len is not None else parsed.get("context_len"),
+        "concurrency": body.concurrency if body.concurrency is not None else parsed.get("concurrency"),
+        "notes": body.notes.strip(),
+        "raw_text": body.raw_text[:4000],
+        "created_at": now,
+    }
+    conn = get_conn()
+    try:
+        ex = conn.execute("SELECT competitor_baselines_json FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
+        if not ex:
+            raise HTTPException(status_code=404, detail="未找到优化战役")
+        arr = json.loads(ex["competitor_baselines_json"] or "[]")
+        arr.append(item)
+        conn.execute(
+            "UPDATE optimization_campaigns SET competitor_baselines_json = ?, status = 'active', updated_at = ? WHERE id = ?",
+            (json.dumps(arr, ensure_ascii=False), now, campaign_id),
+        )
+        conn.commit()
+        camps = _load_campaigns(conn)
+        return next(c for c in camps if c["id"] == campaign_id)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/campaigns/{campaign_id}/competitors/{comp_id}")
+def delete_campaign_competitor(campaign_id: str, comp_id: str) -> dict[str, Any]:
+    now = utc_now()
+    conn = get_conn()
+    try:
+        ex = conn.execute("SELECT competitor_baselines_json FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
+        if not ex:
+            raise HTTPException(status_code=404, detail="未找到优化战役")
+        arr = [x for x in json.loads(ex["competitor_baselines_json"] or "[]") if x.get("id") != comp_id]
+        conn.execute(
+            "UPDATE optimization_campaigns SET competitor_baselines_json = ?, updated_at = ? WHERE id = ?",
+            (json.dumps(arr, ensure_ascii=False), now, campaign_id),
+        )
+        conn.commit()
+        camps = _load_campaigns(conn)
+        return next(c for c in camps if c["id"] == campaign_id)
+    finally:
+        conn.close()
+
+
+@app.post("/api/campaigns/{campaign_id}/rounds")
+def create_campaign_round(campaign_id: str, body: CampaignRoundCreate) -> dict[str, Any]:
+    now = utc_now()
+    rid = _new_id("rnd")
+    conn = get_conn()
+    try:
+        ex = conn.execute("SELECT id FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
+        if not ex:
+            raise HTTPException(status_code=404, detail="未找到优化战役")
+        max_no = conn.execute("SELECT COALESCE(MAX(round_no), 0) FROM campaign_rounds WHERE campaign_id = ?", (campaign_id,)).fetchone()[0]
+        conn.execute(
+            """
+            INSERT INTO campaign_rounds
+            (id, campaign_id, round_no, round_type, ladder_level, title, hypothesis,
+             git_branch, git_commit, git_diff_stat, decision, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?)
+            """,
+            (
+                rid, campaign_id, int(max_no) + 1, body.round_type, body.ladder_level,
+                body.title.strip(), body.hypothesis.strip(),
+                body.git_branch.strip(), body.git_commit.strip(), body.git_diff_stat.strip(),
+                now, now,
+            ),
+        )
+        conn.execute("UPDATE optimization_campaigns SET status = 'active', updated_at = ? WHERE id = ?", (now, campaign_id))
+        conn.commit()
+        camps = _load_campaigns(conn)
+        return next(c for c in camps if c["id"] == campaign_id)
+    finally:
+        conn.close()
+
+
+@app.put("/api/campaigns/{campaign_id}/rounds/{round_id}")
+def update_campaign_round(campaign_id: str, round_id: str, body: CampaignRoundUpdate) -> dict[str, Any]:
+    now = utc_now()
+    updates = body.model_dump(exclude_none=True)
+    conn = get_conn()
+    try:
+        ex = conn.execute("SELECT id FROM campaign_rounds WHERE id = ? AND campaign_id = ?", (round_id, campaign_id)).fetchone()
+        if not ex:
+            raise HTTPException(status_code=404, detail="未找到优化轮次")
+        if updates:
+            updates["updated_at"] = now
+            cols = ", ".join(f"{k} = ?" for k in updates.keys())
+            conn.execute(f"UPDATE campaign_rounds SET {cols} WHERE id = ?", (*updates.values(), round_id))
+            conn.commit()
+        camps = _load_campaigns(conn)
+        return next(c for c in camps if c["id"] == campaign_id)
+    finally:
+        conn.close()
+
+
 # ── Pipeline Tasks Execution & Live Logs ──
 
 @app.get("/api/tasks/{task_id}")
@@ -3005,6 +3377,50 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
         w = conn.execute("SELECT * FROM model_weights WHERE id = ?", (body.weight_id,)).fetchone()
         if not w:
             raise HTTPException(status_code=404, detail="目标模型权重不存在")
+
+        merged_launch = dict(body.launch_config or {})
+        camp_id = (body.campaign_id or "").strip()
+        round_id = (body.round_id or "").strip()
+        baseline_id = body.baseline_receipt_id or None
+
+        if camp_id:
+            camp_row = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (camp_id,)).fetchone()
+            if camp_row:
+                camp = dict(camp_row)
+                merged_launch.setdefault("max_model_len", camp.get("target_context_len") or 32768)
+                merged_launch.setdefault("max_seqs", camp.get("target_concurrency") or 16)
+                merged_launch.setdefault("kv_cache_dtype", camp.get("kv_cache_dtype") or "auto")
+                if camp.get("external_cache_type") and camp.get("external_cache_type") != "none":
+                    merged_launch.setdefault("external_cache_type", camp["external_cache_type"])
+                    merged_launch.setdefault("external_cache_path", camp.get("external_cache_path") or "")
+                if not baseline_id and camp.get("baseline_receipt_id"):
+                    baseline_id = camp["baseline_receipt_id"]
+                if not round_id:
+                    round_id = _new_id("rnd")
+                    max_no = conn.execute("SELECT COALESCE(MAX(round_no), 0) FROM campaign_rounds WHERE campaign_id = ?", (camp_id,)).fetchone()[0]
+                    is_base_mode = body.task_mode in ("onboarding_baseline", "baseline_capture", "deploy_preflight")
+                    r_type = "onboarding_baseline" if is_base_mode else "l1_config"
+                    ladder = body.round_ladder_level.strip() or ("Baseline" if is_base_mode else "L1")
+                    r_title = body.round_title.strip() or body.name.strip()
+                    conn.execute(
+                        """
+                        INSERT INTO campaign_rounds
+                        (id, campaign_id, round_no, round_type, ladder_level, title, hypothesis,
+                         git_branch, task_id, decision, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)
+                        """,
+                        (
+                            round_id, camp_id, int(max_no) + 1, r_type, ladder, r_title,
+                            body.round_hypothesis.strip(), camp.get("evo_branch") or "",
+                            tid, now, now,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE campaign_rounds SET task_id = ?, decision = 'running', updated_at = ? WHERE id = ?",
+                        (tid, now, round_id),
+                    )
+
         conn.execute(
             """
             INSERT INTO pipeline_tasks
@@ -3012,20 +3428,23 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
              xengine_version_id, evolith_version_id, evalith_version_id, baseline_receipt_id,
              suite_id, sandbox_id, sandbox_endpoint, auto_create_sandbox, keep_sandbox_for_review,
              launch_config_json, enable_greedy_probe, enable_logprob_probe,
+             only_preflight, campaign_id, round_id,
              status, current_step, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '已入队，准备启动', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '已入队，准备启动', ?, ?)
             """,
             (
                 tid, body.name.strip(), body.task_mode, body.machine_id, body.gpu_indices.strip() or "0",
                 body.weight_id, body.base_image_id or None,
                 body.xengine_version_id or None, body.evolith_version_id or None, body.evalith_version_id or None,
-                body.baseline_receipt_id or None, (body.suite_id or "quick_smoke").strip(),
+                baseline_id, (body.suite_id or "quick_smoke").strip(),
                 (body.sandbox_id or "").strip(), body.sandbox_endpoint.strip(),
                 1 if body.auto_create_sandbox else 0,
                 1 if body.keep_sandbox_for_review else 0,
-                json.dumps(body.launch_config or {}, ensure_ascii=False),
+                json.dumps(merged_launch, ensure_ascii=False),
                 1 if body.enable_greedy_probe else 0,
                 1 if body.enable_logprob_probe else 0,
+                1 if body.only_preflight else 0,
+                camp_id, round_id,
                 now, now,
             ),
         )

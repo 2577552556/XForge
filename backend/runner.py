@@ -767,13 +767,48 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         xe_label = f"{locked.get('xengine', {}).get('name', 'xengine')}@{(locked.get('xengine', {}).get('sha') or 'dev')[:7]}"
         hw_label = f"{machine['name']}-{machine['backend']}"
 
+        # If suite_id is a user-defined custom suite in SQLite, push its Evalith SuiteSpec JSON to the target machine
+        suite_arg = suite_id
+        conn_s = get_conn()
+        try:
+            custom_suite_row = conn_s.execute(
+                "SELECT * FROM custom_evalith_suites WHERE id = ?",
+                (suite_id,),
+            ).fetchone()
+        finally:
+            conn_s.close()
+        if custom_suite_row:
+            cs = dict(custom_suite_row)
+            spec_obj: dict[str, Any] = {
+                "suite_id": cs["id"],
+                "description": cs.get("description") or cs.get("name") or "",
+                "cold_jit_ratio_threshold": float(cs.get("cold_jit_ratio_threshold") or 1.25),
+                "gates": json.loads(cs.get("gates_json") or "[]"),
+                "scenarios": json.loads(cs.get("scenarios_json") or "[]"),
+            }
+            at_raw = (cs.get("agent_trace_json") or "").strip()
+            if at_raw.startswith("{"):
+                spec_obj["agent_trace"] = json.loads(at_raw)
+            suite_remote_path = f"{run_dir}/suite_{cs['id']}.json"
+            ok_cs, err_cs = _write_remote_file(
+                machine,
+                suite_remote_path,
+                json.dumps(spec_obj, ensure_ascii=False, indent=2),
+            )
+            if not ok_cs:
+                _append_log(task_id, f"ERROR: 下发自定义评测套件 {cs['id']} 失败：{err_cs}")
+                _finish_task(task_id, "failed", "下发自定义评测套件失败", err_cs)
+                return
+            suite_arg = suite_remote_path
+            _append_log(task_id, f"已下发自定义评测套件 {cs['id']} 至 {suite_remote_path}")
+
         eval_cmd_parts = [
             f"PYTHONPATH={shlex.quote(evalith_dir + '/src')}",
             shlex.quote(evalith_py),
             "-m", "evalith", "run",
             "--endpoint", shlex.quote(endpoint_origin),
             "--model", shlex.quote(served_model),
-            "--suite", shlex.quote(suite_id),
+            "--suite", shlex.quote(suite_arg),
             "--engine", "xengine",
             "--version", shlex.quote(xe_label),
             "--hardware", shlex.quote(hw_label),

@@ -151,4 +151,10 @@ export const api = {
   deleteCampaignCompetitor: (id, compId) => request('DELETE', `/api/campaigns/${encodeURIComponent(id)}/competitors/${encodeURIComponent(compId)}`),
   createCampaignRound: (id, payload) => request('POST', `/api/campaigns/${encodeURIComponent(id)}/rounds`, payload),
   updateCampaignRound: (id, roundId, payload) => request('PUT', `/api/campaigns/${encodeURIComponent(id)}/rounds/${encodeURIComponent(roundId)}`, payload),
+
+  // Custom Evalith Evaluation Suites
+  listSuites: () => request('GET', '/api/suites'),
+  createSuite: (payload) => request('POST', '/api/suites', payload),
+  updateSuite: (id, payload) => request('PUT', `/api/suites/${encodeURIComponent(id)}`, payload),
+  deleteSuite: (id) => request('DELETE', `/api/suites/${encodeURIComponent(id)}`),
 };

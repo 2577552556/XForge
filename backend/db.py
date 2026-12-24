@@ -387,6 +387,20 @@ def init_db() -> None:
                 FOREIGN KEY (campaign_id) REFERENCES optimization_campaigns(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS custom_evalith_suites (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                base_suite_id TEXT NOT NULL DEFAULT '',
+                campaign_id TEXT NOT NULL DEFAULT '',
+                cold_jit_ratio_threshold REAL NOT NULL DEFAULT 1.25,
+                gates_json TEXT NOT NULL DEFAULT '[]',
+                scenarios_json TEXT NOT NULL DEFAULT '[]',
+                agent_trace_json TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS pipeline_tasks (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,

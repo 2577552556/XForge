@@ -700,6 +700,8 @@ function renderTaskSubnav(ctx, activeView) {
   const sandboxes = ctx.data.sandboxes || [];
   const runningSbxs = sandboxes.filter((s) => s.status === 'running' || s.status === 'starting');
   const activeTaskCount = tasks.filter((t) => t.status === 'running' || t.status === 'queued').length;
+  const suites = ctx.data.evalithSuites || [];
+  const customSuiteCount = suites.filter((s) => s.isCustom).length;
 
   return `
     <div class="page-subnav">
@@ -713,11 +715,17 @@ function renderTaskSubnav(ctx, activeView) {
         <button type="button" class="pill-tab ${activeView === 'sandboxes' ? 'active' : ''}" data-task-view="sandboxes">
           受管沙箱 <span class="tab-count">${runningSbxs.length}/${sandboxes.length}</span>
         </button>
+        <button type="button" class="pill-tab ${activeView === 'suites' || activeView === 'suite-form' ? 'active' : ''}" data-task-view="suites">
+          评测套件 <span class="tab-count">${suites.length}${customSuiteCount ? ` · ${customSuiteCount}自定义` : ''}</span>
+        </button>
         <button type="button" class="pill-tab ${activeView === 'create' ? 'active' : ''}" data-task-view="create">
           ${icon('play', 13)} 新建任务
         </button>
       </div>
       <div class="flex-row">
+        <button type="button" class="btn" data-open-suite-form="new">
+          ${icon('plus', 14)} 新建评测套件
+        </button>
         <button type="button" class="btn" data-open-campaign-form="new" data-campaign-trigger="tester_report">
           ${icon('upload', 14)} 导入测试报告
         </button>
@@ -1325,12 +1333,18 @@ function renderTaskCreateSubpage(ctx) {
               </div>
               <div class="eng-section-body flex-col" style="gap:14px;">
                 <div class="field-group">
-                  <label class="field-label">Evalith 内置评测套件</label>
+                  <div class="flex-between" style="margin-bottom:6px;">
+                    <label class="field-label" style="margin:0;">Evalith 评测套件（内置 + 自定义）</label>
+                    <button type="button" class="btn btn-sm" data-open-suite-form="new" data-suite-return-task="1">${icon('plus', 12)} 新建评测套件</button>
+                  </div>
                   <div class="choice-grid-3">
                     ${suites.map((s) => `
                       <button type="button" class="choice-card ${f.suite_id === s.id ? 'is-selected' : ''}" data-pick-task="suite_id:${escapeHtml(s.id)}">
-                        <div class="choice-card-title">${escapeHtml(s.id)}</div>
-                        <div class="choice-card-desc">${s.gates || 0} 门控 · ${s.scenarios || 0} 场景</div>
+                        <div class="choice-card-title" style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                          <span class="font-mono" style="font-size:12px;">${escapeHtml(s.id)}</span>
+                          ${s.isCustom ? `<span class="badge badge-info" style="font-size:10px;padding:1px 6px;">自定义</span>` : ''}
+                        </div>
+                        <div class="choice-card-desc">${s.gates || 0} 门控 · ${s.scenarios || 0} 场景${s.agentTrace ? ' · Agent轨迹' : ''}</div>
                       </button>
                     `).join('')}
                   </div>
@@ -2571,6 +2585,663 @@ function renderRoundFormSubpage(ctx) {
   `;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Evalith Evaluation Suites Management & Full-Width Creator / Editor Subpage
+// ─────────────────────────────────────────────────────────────────────────────
+
+const EVALITH_GATE_TEMPLATES = [
+  {
+    case_id: 'greedy_math',
+    kind: 'greedy_exact',
+    label: '数学确定性校验',
+    desc: '验证 greedy 解码基础算术无精度漂移',
+    prompt: 'Compute 37 * 43 and give only the final integer.',
+    expected_substring: '1591',
+    target_tokens: 0,
+    min_cached_tokens: 0,
+    max_tokens: 128,
+  },
+  {
+    case_id: 'greedy_factual',
+    kind: 'greedy_exact',
+    label: '事实确定性校验',
+    desc: '基础常识单次确定性输出校验',
+    prompt: 'What is the capital of France? Answer in one word.',
+    expected_substring: 'Paris',
+    target_tokens: 0,
+    min_cached_tokens: 0,
+    max_tokens: 128,
+  },
+  {
+    case_id: 'needle_4k_repeated_cold',
+    kind: 'needle_repeated_cold',
+    label: '4.5K 大海捞针（冷启动）',
+    desc: '重复干扰文本中精准召回关键数字',
+    prompt: '',
+    expected_substring: '739184',
+    target_tokens: 4500,
+    min_cached_tokens: 0,
+    max_tokens: 512,
+  },
+  {
+    case_id: 'needle_4k_repeated_warm_apc',
+    kind: 'needle_repeated_warm_apc',
+    label: '4.5K 大海捞针（热 APC）',
+    desc: '验证前缀缓存命中且召回精度不掉',
+    prompt: '',
+    expected_substring: '739184',
+    target_tokens: 4500,
+    min_cached_tokens: 2048,
+    max_tokens: 512,
+  },
+  {
+    case_id: 'needle_32k_long_cold',
+    kind: 'needle_long_cold',
+    label: '32K 长上下文捞针（冷）',
+    desc: '长序列注意力与 RoPE 位置编码精度校验',
+    prompt: '',
+    expected_substring: '842917',
+    target_tokens: 32768,
+    min_cached_tokens: 0,
+    max_tokens: 512,
+  },
+  {
+    case_id: 'needle_32k_long_warm_apc',
+    kind: 'needle_long_warm_apc',
+    label: '32K 长上下文捞针（热 APC）',
+    desc: '长序列前缀缓存命中与召回校验',
+    prompt: '',
+    expected_substring: '842917',
+    target_tokens: 32768,
+    min_cached_tokens: 16384,
+    max_tokens: 512,
+  },
+  {
+    case_id: 'misaligned_concurrent_apc',
+    kind: 'misaligned_concurrent_apc',
+    label: '错位并发 APC 隔离校验',
+    desc: '并发请求共享不同偏移前缀，防 KV 串台',
+    prompt: '',
+    expected_substring: '519283',
+    target_tokens: 6000,
+    min_cached_tokens: 2048,
+    max_tokens: 512,
+  },
+];
+
+const SCENARIO_QUICK_PRESETS = [
+  { id: '2k_c1', label: '+ 2K / C1 单流', input_tokens: 2048, output_tokens: 256, prefix_hit_ratio: 0.0, concurrency: 1, weight: 1.0, cold_jit_check: false },
+  { id: '8k_c8', label: '+ 8K / C8 常规并发', input_tokens: 8192, output_tokens: 512, prefix_hit_ratio: 0.0, concurrency: 8, weight: 1.5, cold_jit_check: true },
+  { id: '32k_apc90_c2', label: '+ 32K / 90% APC / C2', input_tokens: 32768, output_tokens: 512, prefix_hit_ratio: 0.9, concurrency: 2, weight: 2.0, cold_jit_check: false },
+  { id: '64k_apc90_c4', label: '+ 64K / 90% APC / C4', input_tokens: 65536, output_tokens: 512, prefix_hit_ratio: 0.9, concurrency: 4, weight: 2.0, cold_jit_check: false },
+  { id: '128k_apc90_c4', label: '+ 128K / 90% APC / C4', input_tokens: 131072, output_tokens: 512, prefix_hit_ratio: 0.9, concurrency: 4, weight: 2.0, cold_jit_check: false },
+  { id: 'short_c32', label: '+ 128 / C32 高并发', input_tokens: 128, output_tokens: 256, prefix_hit_ratio: 0.0, concurrency: 32, weight: 1.5, cold_jit_check: false },
+  { id: 'blank', label: '+ 自定义空白行', input_tokens: 4096, output_tokens: 256, prefix_hit_ratio: 0.0, concurrency: 4, weight: 1.0, cold_jit_check: false },
+];
+
+function formatTokShort(n) {
+  const v = Number(n) || 0;
+  if (v >= 1024 && v % 1024 === 0) return `${v / 1024}K`;
+  if (v >= 1000) return `${(v / 1024).toFixed(1)}K`;
+  return String(v);
+}
+
+export function buildSuiteScenarioTitle(sc) {
+  const hitPct = Math.round((Number(sc.prefix_hit_ratio) || 0) * 100);
+  return `${formatTokShort(sc.input_tokens)} / ${hitPct}%${hitPct > 0 ? ' APC' : ''} / C${sc.concurrency || 1}`;
+}
+
+export function initSuiteForm(ctx, opts = {}) {
+  const suites = ctx.data.evalithSuites || [];
+  const mode = opts.mode || 'new'; // 'new' | 'edit' | 'clone' | 'from_campaign'
+  const returnToTask = Boolean(opts.returnToTask);
+
+  if (mode === 'edit' && opts.suiteId) {
+    const existing = suites.find((s) => s.id === opts.suiteId && s.isCustom);
+    if (existing) {
+      return {
+        editId: existing.id,
+        returnToTask,
+        suite_id: existing.id,
+        name: existing.name || existing.id,
+        description: existing.description || '',
+        base_suite_id: existing.baseSuiteId || '',
+        campaign_id: existing.campaignId || '',
+        cold_jit_ratio_threshold: existing.coldJitRatioThreshold || 1.25,
+        gates: JSON.parse(JSON.stringify(existing.gatesSpec || [])),
+        scenarios: JSON.parse(JSON.stringify(existing.scenariosSpec || [])),
+        enable_agent_trace: Boolean(existing.agentTrace),
+        agent_trace: existing.agentTrace ? JSON.parse(JSON.stringify(existing.agentTrace)) : {
+          ttft_slo_ms: 5000, tpot_slo_ms: 40, min_median_user_tps: 0,
+          num_sessions: 8, turns_per_session: 8, system_prompt_tokens: 2048,
+          turn_delta_tokens: 1024, output_tokens: 128, compaction_turn: 5,
+          fork_turn: 3, tool_pause_s: 0, max_concurrency: 8,
+        },
+      };
+    }
+  }
+
+  if (mode === 'clone' && opts.sourceSuiteId) {
+    const src = suites.find((s) => s.id === opts.sourceSuiteId);
+    if (src) {
+      const slug = `custom_${src.id.replace(/^custom_/, '')}`.slice(0, 56);
+      return {
+        editId: 'new',
+        returnToTask,
+        suite_id: `${slug}_v1`,
+        name: `${src.name || src.id} · 自定义派生`,
+        description: src.description || `派生自 ${src.id}`,
+        base_suite_id: src.id,
+        campaign_id: ctx.ui.activeCampaignId || '',
+        cold_jit_ratio_threshold: src.coldJitRatioThreshold || 1.25,
+        gates: JSON.parse(JSON.stringify(src.gatesSpec || EVALITH_GATE_TEMPLATES.slice(0, 4))),
+        scenarios: JSON.parse(JSON.stringify(src.scenariosSpec || [])),
+        enable_agent_trace: Boolean(src.agentTrace),
+        agent_trace: src.agentTrace ? JSON.parse(JSON.stringify(src.agentTrace)) : {
+          ttft_slo_ms: 5000, tpot_slo_ms: 40, min_median_user_tps: 0,
+          num_sessions: 8, turns_per_session: 8, system_prompt_tokens: 2048,
+          turn_delta_tokens: 1024, output_tokens: 128, compaction_turn: 5,
+          fork_turn: 3, tool_pause_s: 0, max_concurrency: 8,
+        },
+      };
+    }
+  }
+
+  if (mode === 'from_campaign') {
+    const camp = (ctx.data.campaigns || []).find((c) => c.id === (opts.campaignId || ctx.ui.activeCampaignId)) || (ctx.data.campaigns || [])[0];
+    if (camp) {
+      const ctxLen = Number(camp.target_context_len || camp.sizing_config?.max_context_len || 32768);
+      const conc = Number(camp.target_concurrency || camp.sizing_config?.target_concurrency || 16);
+      const avgOut = Number(camp.sizing_config?.avg_output_tokens || 512);
+      const hitRatio = Number(camp.sizing_config?.prefix_hit_ratio ?? 0.9);
+      const safeHit = hitRatio > 0 && hitRatio < 1 ? hitRatio : 0.9;
+      const slugBase = (camp.weight_name || camp.name || 'project').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 28) || 'project';
+      const gates = EVALITH_GATE_TEMPLATES.filter((g) => ctxLen >= 32768 ? true : !g.kind.includes('long')).map((g) => ({
+        case_id: g.case_id, kind: g.kind, prompt: g.prompt, expected_substring: g.expected_substring,
+        target_tokens: g.target_tokens, min_cached_tokens: g.min_cached_tokens, max_tokens: g.max_tokens,
+      }));
+      const midIn = Math.max(2048, Math.min(8192, Math.floor(ctxLen / 4)));
+      const scenarios = [
+        { scenario_id: `sc_mid_c1`, title: `${formatTokShort(midIn)} / 0% / C1`, input_tokens: midIn, output_tokens: avgOut, prefix_hit_ratio: 0.0, concurrency: 1, weight: 1.0, cold_jit_check: false },
+        { scenario_id: `sc_mid_c${conc}`, title: `${formatTokShort(midIn)} / 0% / C${conc}`, input_tokens: midIn, output_tokens: avgOut, prefix_hit_ratio: 0.0, concurrency: conc, weight: 1.5, cold_jit_check: true },
+        { scenario_id: `sc_ctx_apc_c${Math.max(1, Math.min(4, conc))}`, title: `${formatTokShort(ctxLen)} / ${Math.round(safeHit * 100)}% APC / C${Math.max(1, Math.min(4, conc))}`, input_tokens: ctxLen, output_tokens: avgOut, prefix_hit_ratio: safeHit, concurrency: Math.max(1, Math.min(4, conc)), weight: 2.0, cold_jit_check: false },
+      ];
+      return {
+        editId: 'new',
+        returnToTask,
+        suite_id: `custom_${slugBase}_${formatTokShort(ctxLen).toLowerCase()}_c${conc}`,
+        name: `${camp.name} 专属评测套件`,
+        description: `按优化项目「${camp.name}」起始条件自动派生（上下文 ${formatTokShort(ctxLen)} · 目标并发 C=${conc}）。`,
+        base_suite_id: '',
+        campaign_id: camp.id,
+        cold_jit_ratio_threshold: 1.25,
+        gates,
+        scenarios,
+        enable_agent_trace: false,
+        agent_trace: {
+          ttft_slo_ms: 5000, tpot_slo_ms: 40, min_median_user_tps: 0,
+          num_sessions: 8, turns_per_session: 8, system_prompt_tokens: 2048,
+          turn_delta_tokens: 1024, output_tokens: 128, compaction_turn: 5,
+          fork_turn: 3, tool_pause_s: 0, max_concurrency: 8,
+        },
+      };
+    }
+  }
+
+  // Default new suite
+  return {
+    editId: 'new',
+    returnToTask,
+    suite_id: `custom_suite_${new Date().toISOString().slice(5, 10).replace('-', '')}`,
+    name: '',
+    description: '',
+    base_suite_id: '',
+    campaign_id: ctx.ui.activeCampaignId || '',
+    cold_jit_ratio_threshold: 1.25,
+    gates: EVALITH_GATE_TEMPLATES.slice(0, 4).map((g) => ({
+      case_id: g.case_id, kind: g.kind, prompt: g.prompt, expected_substring: g.expected_substring,
+      target_tokens: g.target_tokens, min_cached_tokens: g.min_cached_tokens, max_tokens: g.max_tokens,
+    })),
+    scenarios: [
+      { scenario_id: 'sc_2k_c1', title: '2K / 0% / C1', input_tokens: 2048, output_tokens: 256, prefix_hit_ratio: 0.0, concurrency: 1, weight: 1.0, cold_jit_check: false },
+      { scenario_id: 'sc_8k_c8', title: '8K / 0% / C8', input_tokens: 8192, output_tokens: 512, prefix_hit_ratio: 0.0, concurrency: 8, weight: 1.5, cold_jit_check: true },
+    ],
+    enable_agent_trace: false,
+    agent_trace: {
+      ttft_slo_ms: 5000, tpot_slo_ms: 40, min_median_user_tps: 0,
+      num_sessions: 8, turns_per_session: 8, system_prompt_tokens: 2048,
+      turn_delta_tokens: 1024, output_tokens: 128, compaction_turn: 5,
+      fork_turn: 3, tool_pause_s: 0, max_concurrency: 8,
+    },
+  };
+}
+
+export function buildSuiteSpecPayload(f) {
+  return {
+    suite_id: (f.suite_id || '').trim().toLowerCase(),
+    name: (f.name || f.suite_id || '').trim(),
+    description: (f.description || '').trim(),
+    base_suite_id: f.base_suite_id || '',
+    campaign_id: f.campaign_id || '',
+    cold_jit_ratio_threshold: Number(f.cold_jit_ratio_threshold || 1.25),
+    gates: (f.gates || []).map((g) => ({
+      case_id: g.case_id,
+      kind: g.kind,
+      target_tokens: Number(g.target_tokens || 0),
+      max_tokens: Number(g.max_tokens || 256),
+      min_cached_tokens: Number(g.min_cached_tokens || 0),
+      expected_substring: g.expected_substring || '',
+      prompt: g.prompt || '',
+    })),
+    scenarios: (f.scenarios || []).map((s, idx) => ({
+      scenario_id: (s.scenario_id || `sc_${idx + 1}_${s.input_tokens}_c${s.concurrency}`).trim(),
+      title: (s.title || buildSuiteScenarioTitle(s)).trim(),
+      input_tokens: Number(s.input_tokens || 2048),
+      output_tokens: Number(s.output_tokens || 256),
+      prefix_hit_ratio: Number(s.prefix_hit_ratio || 0),
+      concurrency: Number(s.concurrency || 1),
+      ...(s.num_requests ? { num_requests: Number(s.num_requests) } : {}),
+      ...(s.arrival_rate_rps ? { arrival_rate_rps: Number(s.arrival_rate_rps) } : {}),
+      weight: Number(s.weight || 1.0),
+      cold_jit_check: Boolean(s.cold_jit_check),
+      ignore_eos: s.ignore_eos !== false,
+    })),
+    agent_trace: f.enable_agent_trace ? {
+      ttft_slo_ms: Number(f.agent_trace?.ttft_slo_ms || 5000),
+      tpot_slo_ms: Number(f.agent_trace?.tpot_slo_ms || 40),
+      min_median_user_tps: Number(f.agent_trace?.min_median_user_tps || 0),
+      num_sessions: Number(f.agent_trace?.num_sessions || 8),
+      turns_per_session: Number(f.agent_trace?.turns_per_session || 8),
+      system_prompt_tokens: Number(f.agent_trace?.system_prompt_tokens || 2048),
+      turn_delta_tokens: Number(f.agent_trace?.turn_delta_tokens || 1024),
+      output_tokens: Number(f.agent_trace?.output_tokens || 128),
+      compaction_turn: f.agent_trace?.compaction_turn ? Number(f.agent_trace.compaction_turn) : null,
+      fork_turn: f.agent_trace?.fork_turn ? Number(f.agent_trace.fork_turn) : null,
+      tool_pause_s: Number(f.agent_trace?.tool_pause_s || 0),
+      max_concurrency: Number(f.agent_trace?.max_concurrency || 8),
+    } : null,
+  };
+}
+
+function renderSuitesTab(ctx) {
+  const suites = ctx.data.evalithSuites || [];
+  const customSuites = suites.filter((s) => s.isCustom);
+  const builtinSuites = suites.filter((s) => !s.isCustom);
+  const activeCamp = (ctx.data.campaigns || []).find((c) => c.id === ctx.ui.activeCampaignId) || (ctx.data.campaigns || [])[0];
+
+  const renderSuiteCard = (s) => {
+    const scList = s.scenariosSpec || [];
+    const maxIn = scList.reduce((acc, x) => Math.max(acc, Number(x.input_tokens || 0)), 0);
+    const maxC = scList.reduce((acc, x) => Math.max(acc, Number(x.concurrency || 0)), 0);
+    const hasApc = scList.some((x) => Number(x.prefix_hit_ratio || 0) > 0);
+    return `
+      <div class="eng-soft-block flex-col" style="gap:10px;justify-content:space-between;">
+        <div>
+          <div class="flex-between" style="gap:8px;align-items:flex-start;">
+            <div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <strong class="font-mono" style="font-size:13px;color:var(--c-ink);">${escapeHtml(s.id)}</strong>
+                ${s.isCustom
+                  ? `<span class="badge badge-info">自定义</span>`
+                  : `<span class="badge badge-neutral">Evalith 内置</span>`}
+                ${s.agentTrace ? `<span class="badge badge-success">Agent 轨迹</span>` : ''}
+              </div>
+              <div style="font-size:12.5px;font-weight:600;color:var(--c-ink-2);margin-top:3px;">${escapeHtml(s.name || s.id)}</div>
+            </div>
+          </div>
+          <div class="text-xs text-muted" style="margin-top:6px;line-height:1.5;">${escapeHtml(s.description || '无描述')}</div>
+          <div class="flex-row" style="gap:6px;flex-wrap:wrap;margin-top:8px;">
+            <span class="chip">${s.gates || 0} 项门控</span>
+            <span class="chip">${s.scenarios || 0} 个场景</span>
+            ${maxIn ? `<span class="chip">最高 ${formatTokShort(maxIn)}</span>` : ''}
+            ${maxC ? `<span class="chip">最高 C=${maxC}</span>` : ''}
+            ${hasApc ? `<span class="chip">含 APC 命中</span>` : ''}
+          </div>
+        </div>
+        <div class="flex-row" style="gap:6px;flex-wrap:wrap;border-top:1px solid var(--c-border-light, var(--c-border));padding-top:8px;">
+          <button type="button" class="btn btn-primary btn-sm" data-use-suite-for-task="${escapeHtml(s.id)}">${icon('play', 12)} 用于新建任务</button>
+          ${s.isCustom
+            ? `<button type="button" class="btn btn-sm" data-open-suite-form="edit" data-suite-id="${escapeHtml(s.id)}">编辑</button>`
+            : ''}
+          <button type="button" class="btn btn-sm" data-open-suite-form="clone" data-suite-source="${escapeHtml(s.id)}">派生副本</button>
+          ${s.isCustom
+            ? `<button type="button" class="btn btn-sm" style="color:var(--c-error-ink);" data-delete-suite="${escapeHtml(s.id)}">删除</button>`
+            : ''}
+        </div>
+      </div>
+    `;
+  };
+
+  return `
+    <div class="page-body flex-col" style="gap:16px;">
+      <div class="eng-section">
+        <div class="eng-section-head">
+          <div>
+            <h3 style="font-size:15px;font-weight:700;margin:0;color:var(--c-ink);">自定义评测套件（${customSuites.length} 套）</h3>
+            <div class="text-xs text-muted" style="margin-top:2px;">执行任务时自动生成标准 Evalith SuiteSpec JSON 并下发至目标机运行；内置套件保持只读，确保标尺不可篡改</div>
+          </div>
+          <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
+            ${activeCamp ? `<button type="button" class="btn btn-sm" data-open-suite-form="from_campaign" data-suite-campaign="${escapeHtml(activeCamp.id)}">${icon('sparkles', 13)} 按当前项目一键派生</button>` : ''}
+            <button type="button" class="btn btn-primary btn-sm" data-open-suite-form="new">${icon('plus', 13)} 新建评测套件</button>
+          </div>
+        </div>
+        <div class="eng-section-body">
+          ${customSuites.length === 0 ? emptyState({
+            iconName: 'checkCircle',
+            title: '暂无自定义评测套件',
+            description: '你可以按当前优化项目的上下文/并发配置一键派生，或基于内置套件复制修改，以 1:1 复现客户与测试人员工况。',
+            actionHtml: `<button type="button" class="btn btn-primary btn-sm" data-open-suite-form="new">${icon('plus', 13)} 新建第一个自定义套件</button>`,
+          }) : `
+            <div class="choice-grid-3" style="align-items:stretch;">
+              ${customSuites.map(renderSuiteCard).join('')}
+            </div>
+          `}
+        </div>
+      </div>
+
+      <div class="eng-section">
+        <div class="eng-section-head">
+          <div>
+            <h3 style="font-size:14.5px;font-weight:700;margin:0;color:var(--c-ink);">Evalith 内置标准套件（${builtinSuites.length} 套 · 只读）</h3>
+            <div class="text-xs text-muted" style="margin-top:2px;">自动扫描自 Evalith 仓库 <code>src/evalith/builtin_suites/*.json</code>，可作为模板派生自定义套件</div>
+          </div>
+        </div>
+        <div class="eng-section-body">
+          <div class="choice-grid-3" style="align-items:stretch;">
+            ${builtinSuites.map(renderSuiteCard).join('')}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderSuiteFormSubpage(ctx) {
+  const f = ctx.ui.suiteForm || initSuiteForm(ctx, { mode: 'new' });
+  ctx.ui.suiteForm = f;
+  const isEdit = f.editId && f.editId !== 'new';
+  const builtinSuites = (ctx.data.evalithSuites || []).filter((s) => !s.isCustom);
+  const campaigns = ctx.data.campaigns || [];
+  const activeGateMap = new Map((f.gates || []).map((g) => [g.case_id, g]));
+
+  const payload = buildSuiteSpecPayload(f);
+  const evalithJsonObj = {
+    suite_id: payload.suite_id || 'custom_suite',
+    description: payload.description || payload.name,
+    cold_jit_ratio_threshold: payload.cold_jit_ratio_threshold,
+    gates: payload.gates,
+    scenarios: payload.scenarios,
+    ...(payload.agent_trace ? { agent_trace: payload.agent_trace } : {}),
+  };
+  const jsonPreview = JSON.stringify(evalithJsonObj, null, 2);
+  const maxIn = (f.scenarios || []).reduce((acc, s) => Math.max(acc, Number(s.input_tokens || 0)), 0);
+  const maxC = (f.scenarios || []).reduce((acc, s) => Math.max(acc, Number(s.concurrency || 0)), 0);
+
+  return `
+    <div class="page-body">
+      <div class="subpage-header">
+        <div>
+          <h2 class="subpage-title">${isEdit ? `编辑评测套件 · ${escapeHtml(f.suite_id)}` : '新建 Evalith 评测套件'}</h2>
+          <div class="subpage-desc">通过可视化门控勾选与压测矩阵组合生成标准 Evalith SuiteSpec JSON；运行任务时自动下发至目标机执行。</div>
+        </div>
+        <button type="button" class="btn btn-sm" data-task-view="${f.returnToTask ? 'create' : 'suites'}">← 返回${f.returnToTask ? '新建任务' : '评测套件'}</button>
+      </div>
+
+      <div style="display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,0.95fr);gap:18px;align-items:start;">
+        <!-- 左栏：分步构建 -->
+        <div class="flex-col" style="gap:16px;">
+          <!-- 1. 套件标识与起稿模板 -->
+          <div class="eng-section">
+            <div class="eng-section-head">
+              <div class="form-section-title"><span class="form-section-num">1</span> 套件标识与快速起稿</div>
+              <span class="form-section-sub">可从现有套件或优化项目一键派生</span>
+            </div>
+            <div class="eng-section-body flex-col" style="gap:14px;">
+              ${!isEdit ? `
+                <div class="field-group">
+                  <label class="field-label">快速起稿模板（一键填充门控与场景）</label>
+                  <div class="choice-pills">
+                    ${campaigns.slice(0, 3).map((c) => `
+                      <button type="button" class="choice-pill" data-suite-template="campaign:${escapeHtml(c.id)}">★ 按项目：${escapeHtml(c.name)}</button>
+                    `).join('')}
+                    ${builtinSuites.map((b) => `
+                      <button type="button" class="choice-pill ${f.base_suite_id === b.id ? 'is-selected' : ''}" data-suite-template="clone:${escapeHtml(b.id)}">派生自 ${escapeHtml(b.id)}</button>
+                    `).join('')}
+                  </div>
+                </div>
+              ` : ''}
+
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label class="field-label">套件 ID（英文标识，写入收据）*</label>
+                  <input class="input-field font-mono" type="text" value="${escapeHtml(f.suite_id || '')}" placeholder="如 custom_5090_64k_apc" ${isEdit ? 'readonly style="opacity:.7;"' : ''} data-suite-field="suite_id" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">展示名称 *</label>
+                  <input class="input-field" type="text" value="${escapeHtml(f.name || '')}" placeholder="如：单卡 5090 64K 焱融外置 KV 压测" data-suite-field="name" />
+                </div>
+                <div class="field-group" style="grid-column:span 2;">
+                  <label class="field-label">套件用途与工况说明</label>
+                  <input class="input-field" type="text" value="${escapeHtml(f.description || '')}" placeholder="说明该套件对标的硬件规格、业务场景或客户测试报告口径…" data-suite-field="description" />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label">冷启动 JIT 抖动容忍阈值 (cold_jit_ratio_threshold)</label>
+                <div class="choice-pills">
+                  ${[1.15, 1.25, 1.35, 1.5].map((v) => `
+                    <button type="button" class="choice-pill ${Number(f.cold_jit_ratio_threshold) === v ? 'is-selected' : ''}" data-suite-pick="cold_jit_ratio_threshold:${v}">${v}x${v === 1.25 ? '（默认）' : ''}</button>
+                  `).join('')}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2. 正确性门控 (Fail-Stop Gates) -->
+          <div class="eng-section">
+            <div class="eng-section-head">
+              <div class="form-section-title"><span class="form-section-num">2</span> 正确性门控（Fail-Stop Gates · 已选 ${(f.gates || []).length} 项）</div>
+              <span class="form-section-sub">任意一项不通过直接判不达标，防掉精度换速度</span>
+            </div>
+            <div class="eng-section-body flex-col" style="gap:10px;">
+              <div class="choice-grid-2">
+                ${EVALITH_GATE_TEMPLATES.map((tpl) => {
+                  const cur = activeGateMap.get(tpl.case_id);
+                  const active = Boolean(cur);
+                  return `
+                    <div class="choice-card ${active ? 'is-selected' : ''}" style="cursor:default;display:flex;flex-direction:column;gap:6px;">
+                      <button type="button" style="all:unset;cursor:pointer;display:block;width:100%;" data-suite-toggle-gate="${escapeHtml(tpl.case_id)}">
+                        <div class="flex-between" style="gap:6px;">
+                          <span class="choice-card-title">${active ? '✓ ' : ''}${escapeHtml(tpl.label)}</span>
+                          <span class="font-mono text-xs text-subtle">${escapeHtml(tpl.kind)}</span>
+                        </div>
+                        <div class="choice-card-desc">${escapeHtml(tpl.desc)}</div>
+                      </button>
+                      ${active && tpl.target_tokens > 0 ? `
+                        <div class="flex-row" style="gap:8px;margin-top:2px;padding-top:6px;border-top:1px dashed var(--c-border);">
+                          <label class="text-xs text-muted">目标 Tokens
+                            <input class="input-field font-mono" style="width:84px;padding:3px 6px;font-size:11.5px;margin-left:4px;" type="number" min="512" step="512" value="${Number(cur.target_tokens || tpl.target_tokens)}" data-suite-gate-field="${escapeHtml(tpl.case_id)}:target_tokens" />
+                          </label>
+                          ${tpl.min_cached_tokens > 0 ? `
+                            <label class="text-xs text-muted">最小缓存命中
+                              <input class="input-field font-mono" style="width:84px;padding:3px 6px;font-size:11.5px;margin-left:4px;" type="number" min="0" step="512" value="${Number(cur.min_cached_tokens || tpl.min_cached_tokens)}" data-suite-gate-field="${escapeHtml(tpl.case_id)}:min_cached_tokens" />
+                            </label>
+                          ` : ''}
+                        </div>
+                      ` : ''}
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. 性能压测场景矩阵 (Scenarios) -->
+          <div class="eng-section">
+            <div class="eng-section-head">
+              <div class="form-section-title"><span class="form-section-num">3</span> 性能压测场景矩阵（Scenarios · 已配 ${(f.scenarios || []).length} 个）</div>
+              <span class="form-section-sub">点选快捷胶囊追加场景，支持精细调整长度/命中率/并发</span>
+            </div>
+            <div class="eng-section-body flex-col" style="gap:12px;">
+              <div class="choice-pills">
+                ${SCENARIO_QUICK_PRESETS.map((p) => `
+                  <button type="button" class="choice-pill" data-suite-add-scenario="${escapeHtml(p.id)}">${escapeHtml(p.label)}</button>
+                `).join('')}
+              </div>
+
+              ${(f.scenarios || []).length === 0 ? `
+                <div class="eng-soft-block text-xs text-muted">暂未配置压测场景（可点击上方快捷胶囊添加，或仅开启下方 Agent 轨迹 SLO）。</div>
+              ` : `
+                <div class="flex-col" style="gap:10px;">
+                  ${(f.scenarios || []).map((sc, idx) => `
+                    <div class="eng-soft-block flex-col" style="gap:10px;">
+                      <div class="flex-between" style="gap:8px;">
+                        <div class="flex-row" style="gap:8px;flex:1;">
+                          <span class="badge badge-neutral font-mono">#${idx + 1}</span>
+                          <input class="input-field" style="max-width:220px;padding:4px 8px;font-size:12.5px;" type="text" value="${escapeHtml(sc.title || buildSuiteScenarioTitle(sc))}" placeholder="场景标题" data-suite-sc-field="${idx}:title" />
+                          <input class="input-field font-mono" style="max-width:160px;padding:4px 8px;font-size:11.5px;" type="text" value="${escapeHtml(sc.scenario_id || '')}" placeholder="scenario_id" data-suite-sc-field="${idx}:scenario_id" />
+                        </div>
+                        <button type="button" class="btn btn-sm" style="color:var(--c-error-ink);" data-suite-remove-scenario="${idx}">移除</button>
+                      </div>
+
+                      <div class="form-grid-2" style="gap:10px;">
+                        <div class="field-group">
+                          <label class="field-label" style="font-size:11.5px;">输入长度 (input_tokens)</label>
+                          <div class="choice-pills" style="margin-bottom:4px;">
+                            ${[128, 2048, 8192, 32768, 65536, 131072].map((v) => `
+                              <button type="button" class="choice-pill ${Number(sc.input_tokens) === v ? 'is-selected' : ''}" style="padding:2px 7px;font-size:11px;" data-suite-sc-pick="${idx}:input_tokens:${v}">${formatTokShort(v)}</button>
+                            `).join('')}
+                          </div>
+                          <input class="input-field font-mono" style="padding:4px 8px;font-size:12px;" type="number" min="16" step="128" value="${Number(sc.input_tokens || 2048)}" data-suite-sc-field="${idx}:input_tokens" />
+                        </div>
+
+                        <div class="field-group">
+                          <label class="field-label" style="font-size:11.5px;">并发数 (concurrency)</label>
+                          <div class="choice-pills" style="margin-bottom:4px;">
+                            ${[1, 2, 4, 8, 16, 32, 64].map((c) => `
+                              <button type="button" class="choice-pill ${Number(sc.concurrency) === c ? 'is-selected' : ''}" style="padding:2px 7px;font-size:11px;" data-suite-sc-pick="${idx}:concurrency:${c}">C=${c}</button>
+                            `).join('')}
+                          </div>
+                          <input class="input-field font-mono" style="padding:4px 8px;font-size:12px;" type="number" min="1" value="${Number(sc.concurrency || 1)}" data-suite-sc-field="${idx}:concurrency" />
+                        </div>
+
+                        <div class="field-group">
+                          <label class="field-label" style="font-size:11.5px;">前缀命中率 (prefix_hit_ratio)</label>
+                          <div class="choice-pills">
+                            ${[[0, '0% 冷'], [0.5, '50%'], [0.75, '75%'], [0.9, '90% APC']].map(([r, l]) => `
+                              <button type="button" class="choice-pill ${Math.abs(Number(sc.prefix_hit_ratio || 0) - r) < 0.001 ? 'is-selected' : ''}" style="padding:2px 8px;font-size:11px;" data-suite-sc-pick="${idx}:prefix_hit_ratio:${r}">${l}</button>
+                            `).join('')}
+                          </div>
+                        </div>
+
+                        <div class="flex-row" style="gap:8px;align-items:flex-end;flex-wrap:wrap;">
+                          <label class="text-xs text-muted">输出 Tokens
+                            <input class="input-field font-mono" style="width:74px;padding:4px 6px;font-size:12px;margin-top:3px;display:block;" type="number" min="1" value="${Number(sc.output_tokens || 256)}" data-suite-sc-field="${idx}:output_tokens" />
+                          </label>
+                          <label class="text-xs text-muted">权重
+                            <input class="input-field font-mono" style="width:62px;padding:4px 6px;font-size:12px;margin-top:3px;display:block;" type="number" min="0.1" step="0.5" value="${Number(sc.weight || 1.0)}" data-suite-sc-field="${idx}:weight" />
+                          </label>
+                          <label class="text-xs text-muted">RPS（可选）
+                            <input class="input-field font-mono" style="width:72px;padding:4px 6px;font-size:12px;margin-top:3px;display:block;" type="number" min="0.1" step="0.5" value="${sc.arrival_rate_rps ?? ''}" placeholder="不限" data-suite-sc-field="${idx}:arrival_rate_rps" />
+                          </label>
+                          <button type="button" class="choice-pill ${sc.cold_jit_check ? 'is-selected' : ''}" style="padding:4px 8px;font-size:11px;" data-suite-sc-pick="${idx}:cold_jit_check:${sc.cold_jit_check ? '0' : '1'}">${sc.cold_jit_check ? '✓ ' : ''}JIT 抖动校验</button>
+                        </div>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              `}
+            </div>
+          </div>
+
+          <!-- 4. 可选：多轮编码 Agent 轨迹 SLO -->
+          <div class="eng-section">
+            <div class="eng-section-head">
+              <div class="form-section-title"><span class="form-section-num">4</span> 多轮编码 Agent 轨迹 SLO（可选）</div>
+              <button type="button" class="choice-pill ${f.enable_agent_trace ? 'is-selected' : ''}" data-suite-toggle-agent-trace="1">${f.enable_agent_trace ? '✓ 已启用 Agent 轨迹回放' : '未启用（点击开启）'}</button>
+            </div>
+            ${f.enable_agent_trace ? `
+              <div class="eng-section-body form-grid-2" style="gap:10px;">
+                <div class="field-group">
+                  <label class="field-label">TTFT SLO 上限 (ms)</label>
+                  <input class="input-field font-mono" type="number" min="100" step="100" value="${Number(f.agent_trace?.ttft_slo_ms || 5000)}" data-suite-at-field="ttft_slo_ms" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">TPOT SLO 上限 (ms)</label>
+                  <input class="input-field font-mono" type="number" min="5" step="5" value="${Number(f.agent_trace?.tpot_slo_ms || 40)}" data-suite-at-field="tpot_slo_ms" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">并发会话数 (num_sessions)</label>
+                  <input class="input-field font-mono" type="number" min="1" value="${Number(f.agent_trace?.num_sessions || 8)}" data-suite-at-field="num_sessions" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">每会话轮数 (turns_per_session)</label>
+                  <input class="input-field font-mono" type="number" min="2" value="${Number(f.agent_trace?.turns_per_session || 8)}" data-suite-at-field="turns_per_session" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">系统提示长度 (system_prompt_tokens)</label>
+                  <input class="input-field font-mono" type="number" min="64" step="256" value="${Number(f.agent_trace?.system_prompt_tokens || 2048)}" data-suite-at-field="system_prompt_tokens" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">每轮新增长度 (turn_delta_tokens)</label>
+                  <input class="input-field font-mono" type="number" min="32" step="128" value="${Number(f.agent_trace?.turn_delta_tokens || 1024)}" data-suite-at-field="turn_delta_tokens" />
+                </div>
+              </div>
+            ` : `
+              <div class="eng-section-body text-xs text-muted">用于验证多轮 Coding Agent 含分支分叉与上下文压缩场景下的 Goodput 达标率与外置 KV 复用率。</div>
+            `}
+          </div>
+        </div>
+
+        <!-- 右栏：粘性规格核对与 SuiteSpec JSON 预览 -->
+        <div class="eng-section" style="position:sticky;top:16px;">
+          <div class="eng-section-head">
+            <h3 style="font-size:14px;font-weight:700;margin:0;">评测套件核对与 JSON 预览</h3>
+          </div>
+          <div class="eng-section-body flex-col" style="gap:12px;">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <div class="eng-soft-block">
+                <div class="text-xs text-muted">正确性门控</div>
+                <div class="eng-kpi-num" style="font-size:20px;">${(f.gates || []).length}</div>
+              </div>
+              <div class="eng-soft-block">
+                <div class="text-xs text-muted">压测场景</div>
+                <div class="eng-kpi-num" style="font-size:20px;">${(f.scenarios || []).length}</div>
+              </div>
+              <div class="eng-soft-block">
+                <div class="text-xs text-muted">最高上下文</div>
+                <div class="eng-kpi-num" style="font-size:18px;">${maxIn ? formatTokShort(maxIn) : '—'}</div>
+              </div>
+              <div class="eng-soft-block">
+                <div class="text-xs text-muted">最高并发</div>
+                <div class="eng-kpi-num" style="font-size:18px;">${maxC ? `C=${maxC}` : '—'}</div>
+              </div>
+            </div>
+
+            <div style="padding:9px 11px;border-radius:8px;background:var(--c-surface-2);font-size:12px;color:var(--c-ink-2);line-height:1.5;">
+              <strong>同口径对比原则：</strong>启用新套件后，请先使用该套件跑一次「初始化基线」收据，再与后续优化轮次对比。
+            </div>
+
+            <details>
+              <summary class="text-xs" style="cursor:pointer;color:var(--c-ink-2);font-weight:600;">查看标准 Evalith SuiteSpec JSON</summary>
+              <div style="margin-top:8px;">
+                <button type="button" class="btn btn-sm" style="margin-bottom:6px;" data-copy="${escapeHtml(jsonPreview)}">复制 JSON</button>
+                <pre class="code-block" style="max-height:240px;overflow:auto;font-size:11px;margin:0;">${escapeHtml(jsonPreview)}</pre>
+              </div>
+            </details>
+
+            <div style="border-top:1px solid var(--c-border-light, var(--c-border));padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+              <button type="button" class="btn btn-primary" style="width:100%;justify-content:center;" data-submit-suite="save">${isEdit ? '保存修改' : '保存评测套件'}</button>
+              <button type="button" class="btn" style="width:100%;justify-content:center;" data-submit-suite="save_and_task">${isEdit ? '保存并去新建任务' : '保存并立即用于新建任务'}</button>
+              <button type="button" class="btn" style="width:100%;justify-content:center;" data-task-view="${f.returnToTask ? 'create' : 'suites'}">取消返回</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 export function renderTasks(ctx) {
   const activeView = ctx.ui.taskView || 'campaigns';
   return `
@@ -2583,12 +3254,16 @@ export function renderTasks(ctx) {
           ? renderCompetitorFormSubpage(ctx)
           : activeView === 'round-form'
             ? renderRoundFormSubpage(ctx)
-            : activeView === 'tasks'
-              ? renderTaskQueue(ctx)
-              : activeView === 'sandboxes'
-                ? renderSandboxesTab(ctx)
-                : renderCampaignOverview(ctx)}
+            : activeView === 'suite-form'
+              ? renderSuiteFormSubpage(ctx)
+              : activeView === 'suites'
+                ? renderSuitesTab(ctx)
+                : activeView === 'tasks'
+                  ? renderTaskQueue(ctx)
+                  : activeView === 'sandboxes'
+                    ? renderSandboxesTab(ctx)
+                    : renderCampaignOverview(ctx)}
   `;
 }
 
-export { MODE_CARDS, EXT_CACHE_LABELS };
+export { MODE_CARDS, EXT_CACHE_LABELS, EVALITH_GATE_TEMPLATES, SCENARIO_QUICK_PRESETS };

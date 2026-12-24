@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -847,8 +848,16 @@ def api_bootstrap() -> dict[str, Any]:
             ).fetchall()
         ]
         campaigns = _load_campaigns(conn)
+        try:
+            custom_suites_rows = conn.execute(
+                "SELECT * FROM custom_evalith_suites ORDER BY updated_at DESC, id ASC"
+            ).fetchall()
+        except Exception:
+            custom_suites_rows = []
     finally:
         conn.close()
+
+    merged_suites = _merge_evalith_suites(catalog.get("evalithSuites", []), custom_suites_rows)
 
     return {
         "serverTimeUtc": utc_now(),
@@ -866,7 +875,7 @@ def api_bootstrap() -> dict[str, Any]:
         "tasks": tasks,
         "sandboxes": sandboxes,
         "releases": releases,
-        "evalithSuites": catalog.get("evalithSuites", []),
+        "evalithSuites": merged_suites,
         "receipts": receipts,
         "issues": issues,
         "supportMatrix": catalog.get("supportMatrix", []),
@@ -3508,6 +3517,268 @@ def delete_pipeline_task(task_id: str) -> dict[str, Any]:
         if cur.rowcount == 0:
             raise HTTPException(status_code=404, detail="未找到流水线任务")
         return {"deleted": True, "id": task_id}
+    finally:
+        conn.close()
+
+
+# ── 12. Custom Evalith Evaluation Suites CRUD ──
+
+_SUITE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+_VALID_GATE_KINDS = {
+    "greedy_exact",
+    "needle_repeated_cold",
+    "needle_repeated_warm_apc",
+    "needle_long_cold",
+    "needle_long_warm_apc",
+    "misaligned_concurrent_apc",
+}
+
+
+class CustomSuiteIn(BaseModel):
+    suite_id: str = Field(min_length=2, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = ""
+    base_suite_id: str = ""
+    campaign_id: str = ""
+    cold_jit_ratio_threshold: float = Field(default=1.25, gt=1.0, le=5.0)
+    gates: list[dict[str, Any]] = Field(default_factory=list)
+    scenarios: list[dict[str, Any]] = Field(default_factory=list)
+    agent_trace: dict[str, Any] | None = None
+
+
+def _normalize_custom_suite_payload(body: CustomSuiteIn) -> dict[str, Any]:
+    sid = body.suite_id.strip().lower()
+    if not _SUITE_ID_RE.match(sid):
+        raise HTTPException(
+            status_code=400,
+            detail="套件 ID 必须为 2–64 位小写字母、数字、下划线或短横线，且以字母或数字开头（如 custom_64k_apc）",
+        )
+    gates_clean: list[dict[str, Any]] = []
+    seen_gate_ids: set[str] = set()
+    for idx, g in enumerate(body.gates or []):
+        if not isinstance(g, dict):
+            continue
+        kind = str(g.get("kind") or "").strip()
+        if kind not in _VALID_GATE_KINDS:
+            raise HTTPException(status_code=400, detail=f"无效门控类型：{kind}")
+        cid = str(g.get("case_id") or f"{kind}_{idx + 1}").strip()
+        if cid in seen_gate_ids:
+            cid = f"{cid}_{idx + 1}"
+        seen_gate_ids.add(cid)
+        item: dict[str, Any] = {
+            "case_id": cid,
+            "kind": kind,
+            "target_tokens": max(0, int(g.get("target_tokens") or 0)),
+            "max_tokens": max(16, int(g.get("max_tokens") or 256)),
+            "min_cached_tokens": max(0, int(g.get("min_cached_tokens") or 0)),
+            "expected_substring": str(g.get("expected_substring") or ""),
+            "prompt": str(g.get("prompt") or ""),
+        }
+        gates_clean.append(item)
+
+    scenarios_clean: list[dict[str, Any]] = []
+    seen_sc_ids: set[str] = set()
+    for idx, s in enumerate(body.scenarios or []):
+        if not isinstance(s, dict):
+            continue
+        in_tok = int(s.get("input_tokens") or 0)
+        out_tok = int(s.get("output_tokens") or 0)
+        conc = int(s.get("concurrency") or 1)
+        hit = float(s.get("prefix_hit_ratio") or 0.0)
+        weight = float(s.get("weight") or 1.0)
+        if in_tok < 16 or out_tok < 1 or conc < 1:
+            raise HTTPException(status_code=400, detail=f"场景 #{idx + 1} 参数非法：input_tokens>=16, output_tokens>=1, concurrency>=1")
+        if hit < 0.0 or hit >= 1.0:
+            raise HTTPException(status_code=400, detail=f"场景 #{idx + 1} 前缀命中率需在 [0, 1) 范围内")
+        if weight <= 0:
+            weight = 1.0
+        sc_id = str(s.get("scenario_id") or f"sc_{idx + 1}_{in_tok}_c{conc}").strip()
+        if sc_id in seen_sc_ids:
+            sc_id = f"{sc_id}_{idx + 1}"
+        seen_sc_ids.add(sc_id)
+        title = str(s.get("title") or f"{in_tok} / {int(round(hit * 100))}% / C{conc}").strip()
+        sc_item: dict[str, Any] = {
+            "scenario_id": sc_id,
+            "title": title,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "prefix_hit_ratio": round(hit, 4),
+            "concurrency": conc,
+            "weight": round(weight, 3),
+            "cold_jit_check": bool(s.get("cold_jit_check", False)),
+            "ignore_eos": bool(s.get("ignore_eos", True)),
+        }
+        if s.get("num_requests") not in (None, ""):
+            sc_item["num_requests"] = max(1, int(s["num_requests"]))
+        if s.get("arrival_rate_rps") not in (None, ""):
+            rps = float(s["arrival_rate_rps"])
+            if rps <= 0:
+                raise HTTPException(status_code=400, detail=f"场景 #{idx + 1} arrival_rate_rps 必须大于 0")
+            sc_item["arrival_rate_rps"] = rps
+            if sc_item.get("num_requests", conc) < 2:
+                sc_item["num_requests"] = max(2, conc)
+        scenarios_clean.append(sc_item)
+
+    agent_trace_clean: dict[str, Any] | None = None
+    if isinstance(body.agent_trace, dict) and body.agent_trace:
+        at = body.agent_trace
+        agent_trace_clean = {
+            "ttft_slo_ms": max(1.0, float(at.get("ttft_slo_ms") or 5000.0)),
+            "tpot_slo_ms": max(1.0, float(at.get("tpot_slo_ms") or 40.0)),
+            "min_median_user_tps": max(0.0, float(at.get("min_median_user_tps") or 0.0)),
+            "num_sessions": max(1, int(at.get("num_sessions") or 8)),
+            "turns_per_session": max(2, int(at.get("turns_per_session") or 8)),
+            "system_prompt_tokens": max(64, int(at.get("system_prompt_tokens") or 2048)),
+            "turn_delta_tokens": max(32, int(at.get("turn_delta_tokens") or 1024)),
+            "output_tokens": max(1, int(at.get("output_tokens") or 128)),
+            "compaction_turn": int(at["compaction_turn"]) if at.get("compaction_turn") not in (None, "", 0) else None,
+            "fork_turn": int(at["fork_turn"]) if at.get("fork_turn") not in (None, "", 0) else None,
+            "tool_pause_s": max(0.0, float(at.get("tool_pause_s") or 0.0)),
+            "max_concurrency": max(1, int(at.get("max_concurrency") or 8)),
+        }
+
+    if not gates_clean and not scenarios_clean and not agent_trace_clean:
+        raise HTTPException(status_code=400, detail="请至少配置 1 项正确性门控、1 个压测场景或启用 Agent 轨迹 SLO")
+
+    return {
+        "id": sid,
+        "name": body.name.strip(),
+        "description": body.description.strip(),
+        "base_suite_id": (body.base_suite_id or "").strip(),
+        "campaign_id": (body.campaign_id or "").strip(),
+        "cold_jit_ratio_threshold": float(body.cold_jit_ratio_threshold or 1.25),
+        "gates": gates_clean,
+        "scenarios": scenarios_clean,
+        "agent_trace": agent_trace_clean,
+    }
+
+
+def _serialize_custom_suite_row(row: Any) -> dict[str, Any]:
+    d = dict(row)
+    gates = json.loads(d.get("gates_json") or "[]")
+    scenarios = json.loads(d.get("scenarios_json") or "[]")
+    at_raw = (d.get("agent_trace_json") or "").strip()
+    agent_trace = json.loads(at_raw) if at_raw.startswith("{") else None
+    return {
+        "id": d["id"],
+        "name": d["name"],
+        "description": d.get("description") or "",
+        "baseSuiteId": d.get("base_suite_id") or "",
+        "campaignId": d.get("campaign_id") or "",
+        "gates": len(gates),
+        "scenarios": len(scenarios),
+        "isCustom": True,
+        "coldJitRatioThreshold": float(d.get("cold_jit_ratio_threshold") or 1.25),
+        "gatesSpec": gates,
+        "scenariosSpec": scenarios,
+        "agentTrace": agent_trace,
+        "createdAt": d.get("created_at"),
+        "updatedAt": d.get("updated_at"),
+    }
+
+
+def _merge_evalith_suites(builtin_suites: list[dict[str, Any]], custom_rows: list[Any]) -> list[dict[str, Any]]:
+    customs = [_serialize_custom_suite_row(r) for r in custom_rows]
+    custom_ids = {c["id"] for c in customs}
+    builtins: list[dict[str, Any]] = []
+    for b in builtin_suites or []:
+        if b.get("id") in custom_ids:
+            continue
+        item = dict(b)
+        item.setdefault("isCustom", False)
+        builtins.append(item)
+    return customs + builtins
+
+
+@app.get("/api/suites")
+def list_evalith_suites() -> list[dict[str, Any]]:
+    catalog = load_cached_local_catalog()
+    conn = get_conn()
+    try:
+        rows = conn.execute("SELECT * FROM custom_evalith_suites ORDER BY updated_at DESC, id ASC").fetchall()
+    finally:
+        conn.close()
+    return _merge_evalith_suites(catalog.get("evalithSuites", []), rows)
+
+
+@app.post("/api/suites")
+def create_custom_suite(body: CustomSuiteIn) -> dict[str, Any]:
+    norm = _normalize_custom_suite_payload(body)
+    catalog = load_cached_local_catalog()
+    builtin_ids = {s.get("id") for s in (catalog.get("evalithSuites") or [])}
+    if norm["id"] in builtin_ids:
+        raise HTTPException(status_code=400, detail=f"套件 ID `{norm['id']}` 与 Evalith 内置套件重名，请换一个自定义标识（如 custom_{norm['id']}）")
+    now = utc_now()
+    conn = get_conn()
+    try:
+        exists = conn.execute("SELECT id FROM custom_evalith_suites WHERE id = ?", (norm["id"],)).fetchone()
+        if exists:
+            raise HTTPException(status_code=400, detail=f"自定义评测套件 `{norm['id']}` 已存在")
+        conn.execute(
+            """
+            INSERT INTO custom_evalith_suites
+            (id, name, description, base_suite_id, campaign_id, cold_jit_ratio_threshold,
+             gates_json, scenarios_json, agent_trace_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                norm["id"], norm["name"], norm["description"], norm["base_suite_id"], norm["campaign_id"],
+                norm["cold_jit_ratio_threshold"],
+                json.dumps(norm["gates"], ensure_ascii=False),
+                json.dumps(norm["scenarios"], ensure_ascii=False),
+                json.dumps(norm["agent_trace"], ensure_ascii=False) if norm["agent_trace"] else "",
+                now, now,
+            ),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM custom_evalith_suites WHERE id = ?", (norm["id"],)).fetchone()
+        return _serialize_custom_suite_row(row)
+    finally:
+        conn.close()
+
+
+@app.put("/api/suites/{suite_id}")
+def update_custom_suite(suite_id: str, body: CustomSuiteIn) -> dict[str, Any]:
+    norm = _normalize_custom_suite_payload(body)
+    now = utc_now()
+    conn = get_conn()
+    try:
+        exists = conn.execute("SELECT id FROM custom_evalith_suites WHERE id = ?", (suite_id,)).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail=f"未找到自定义评测套件 `{suite_id}`（Evalith 内置套件不可直接修改，请派生副本）")
+        conn.execute(
+            """
+            UPDATE custom_evalith_suites
+            SET name = ?, description = ?, base_suite_id = ?, campaign_id = ?,
+                cold_jit_ratio_threshold = ?, gates_json = ?, scenarios_json = ?,
+                agent_trace_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                norm["name"], norm["description"], norm["base_suite_id"], norm["campaign_id"],
+                norm["cold_jit_ratio_threshold"],
+                json.dumps(norm["gates"], ensure_ascii=False),
+                json.dumps(norm["scenarios"], ensure_ascii=False),
+                json.dumps(norm["agent_trace"], ensure_ascii=False) if norm["agent_trace"] else "",
+                now, suite_id,
+            ),
+        )
+        conn.commit()
+        row = conn.execute("SELECT * FROM custom_evalith_suites WHERE id = ?", (suite_id,)).fetchone()
+        return _serialize_custom_suite_row(row)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/suites/{suite_id}")
+def delete_custom_suite(suite_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM custom_evalith_suites WHERE id = ?", (suite_id,))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail=f"未找到自定义评测套件 `{suite_id}`（内置套件不可删除）")
+        return {"deleted": True, "id": suite_id}
     finally:
         conn.close()
 

@@ -198,17 +198,23 @@ def parse_suite_entry(filename: str, text: str) -> dict[str, Any] | None:
     sid = str(data.get("suite_id") or stem).strip()
     if not sid:
         return None
-    gates = data.get("gates")
-    scenarios = data.get("scenarios")
+    gates = data.get("gates") if isinstance(data.get("gates"), list) else []
+    scenarios = data.get("scenarios") if isinstance(data.get("scenarios"), list) else []
+    agent_trace = data.get("agent_trace") if isinstance(data.get("agent_trace"), dict) else None
     hint = _SUITE_TITLE_HINTS.get(sid)
     display_name = f"{hint} ({sid})" if hint else sid
     return {
         "id": sid,
         "name": display_name,
-        "gates": len(gates) if isinstance(gates, list) else 0,
-        "scenarios": len(scenarios) if isinstance(scenarios, list) else 0,
+        "gates": len(gates),
+        "scenarios": len(scenarios),
         "description": str(data.get("description") or "").strip(),
         "file": f"src/evalith/builtin_suites/{filename}",
+        "isCustom": False,
+        "coldJitRatioThreshold": float(data.get("cold_jit_ratio_threshold") or 1.25),
+        "gatesSpec": gates,
+        "scenariosSpec": scenarios,
+        "agentTrace": agent_trace,
     }
 
 

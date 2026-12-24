@@ -86,6 +86,25 @@ async def _no_cache_frontend(request, call_next):
 def _on_startup() -> None:
     global _REAPER_STARTED
     init_db()
+    # Auto-import built-in environment packages once when present under <data>/builtin
+    try:
+        broot = get_builtin_root()
+        if any(broot.iterdir()):
+            conn = get_conn()
+            try:
+                already = conn.execute("SELECT value FROM app_meta WHERE key = 'builtin_auto_imported_v1'").fetchone()
+                if not already:
+                    res = scan_and_register_builtin_versions(conn, promote_builtin_default=True, ensure_default_offline_env=True)
+                    if res.get("found"):
+                        conn.execute(
+                            "INSERT OR REPLACE INTO app_meta (key, value, updated_at) VALUES ('builtin_auto_imported_v1', '1', ?)",
+                            (utc_now(),),
+                        )
+                        conn.commit()
+            finally:
+                conn.close()
+    except Exception:
+        pass
     if not _REAPER_STARTED:
         _REAPER_STARTED = True
         threading.Thread(target=_sandbox_reaper_loop, daemon=True).start()

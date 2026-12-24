@@ -807,9 +807,13 @@ def refresh_local_catalog(component: str = "all", conn=None) -> dict[str, Any]:
             conn.close()
 
 
-def scan_and_register_builtin_versions(conn) -> dict[str, Any]:
-    """Discover built-in offline artifacts under <data>/builtin and idempotently register them."""
-    from .offline import inspect_local_component_artifact
+def scan_and_register_builtin_versions(conn, *, promote_builtin_default: bool = True, ensure_default_offline_env: bool = True) -> dict[str, Any]:
+    """Discover built-in offline artifacts under <data>/builtin and idempotently register them.
+
+    Also ensures a default offline Python runtime environment (either bundled wheelhouse or
+    docker_image_python from an already-registered base image on an available machine).
+    """
+    from .offline import inspect_local_component_artifact, inspect_offline_env
 
     broot = get_builtin_root()
     now = utc_now()
@@ -826,12 +830,13 @@ def scan_and_register_builtin_versions(conn) -> dict[str, Any]:
         vid = f"ver-builtin-{comp}"
         display = f"{_COMP_CACHE_DIRNAME[comp]} 内置版本"
         existing = conn.execute("SELECT id, is_default FROM component_versions WHERE id = ?", (vid,)).fetchone()
-        # Check if this component already has a locally verified default; if not, promote built-in as default
         cur_def = conn.execute(
             "SELECT id, source_type, verify_status FROM component_versions WHERE component = ? AND is_default = 1 LIMIT 1",
             (comp,),
         ).fetchone()
-        promote_default = cur_def is None or (cur_def["source_type"] == "git" and not _default_controller_cache(comp).is_dir())
+        promote_default = bool(promote_builtin_default) or cur_def is None or (
+            cur_def["source_type"] == "git" and not _default_controller_cache(comp).is_dir()
+        )
         if promote_default:
             conn.execute("UPDATE component_versions SET is_default = 0 WHERE component = ?", (comp,))
 
@@ -890,7 +895,7 @@ def scan_and_register_builtin_versions(conn) -> dict[str, Any]:
                     1 if res.get("has_git_history") else 0,
                     res.get("base_commit") or "",
                     1 if promote_default else 0,
-                    f"随控制面内置目录自动发现（{broot}），断网环境开箱即用",
+                    f"随控制面内置环境包自动导入（{broot}），离线环境开箱即用",
                     "ok" if res.get("ok") else "error",
                     res.get("detail") or "",
                     now,
@@ -900,6 +905,79 @@ def scan_and_register_builtin_versions(conn) -> dict[str, Any]:
             )
         found.append({"component": comp, "id": vid, "path": str(art), "ok": bool(res.get("ok")), "detail": res.get("detail") or ""})
 
+    # Optional: auto-register default offline Python runtime env if none exists yet
+    offline_env_registered = None
+    if ensure_default_offline_env:
+        existing_oenv_cnt = conn.execute("SELECT COUNT(*) FROM offline_envs").fetchone()[0]
+        if existing_oenv_cnt == 0:
+            # 1) Prefer bundled wheelhouse under <data>/builtin/
+            wh_cand = None
+            for p in sorted(broot.iterdir()):
+                if "wheelhouse" in p.name.lower() and (p.is_dir() or p.name.lower().endswith((".tar.gz", ".tgz", ".zip"))):
+                    wh_cand = p
+                    break
+            if wh_cand is not None:
+                ekind = "wheelhouse_dir" if wh_cand.is_dir() else "wheelhouse_archive"
+                chk = inspect_offline_env({"env_kind": ekind, "target_component": "evalith", "path": str(wh_cand)}, None)
+                oid = "oenv-builtin-wheelhouse"
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO offline_envs
+                    (id, name, env_kind, target_component, python_version, arch, machine_id, path,
+                     sha256, size_bytes, package_count, packages_summary, verify_status, verify_detail, verified_at,
+                     is_default, notes, created_at, updated_at)
+                    VALUES (?, 'Evalith 内置 Wheelhouse 离线包', ?, 'evalith', '3.12', 'linux_x86_64', '', ?,
+                            ?, ?, ?, ?, ?, ?, ?, 1, '随内置环境包自动导入', ?, ?)
+                    """,
+                    (
+                        oid, ekind, str(wh_cand),
+                        chk.get("sha256") or "", int(chk.get("size_bytes") or 0),
+                        int(chk.get("package_count") or 0), chk.get("packages_summary") or "",
+                        "ok" if chk.get("ok") else "error", chk.get("detail") or "", now, now, now,
+                    ),
+                )
+                offline_env_registered = {"id": oid, "kind": ekind, "ok": bool(chk.get("ok")), "detail": chk.get("detail") or ""}
+            else:
+                # 2) Fallback: auto-bind default base image's built-in Python on an available machine
+                m_row = conn.execute(
+                    "SELECT * FROM machines WHERE auth_status != 'forbidden' ORDER BY last_probe_ok DESC, created_at ASC LIMIT 1"
+                ).fetchone()
+                img_row = conn.execute(
+                    "SELECT * FROM base_images ORDER BY is_default DESC, created_at ASC LIMIT 1"
+                ).fetchone()
+                if m_row and img_row:
+                    m_dict = dict(m_row)
+                    img_uri = img_row["image_uri"]
+                    chk = inspect_offline_env(
+                        {"env_kind": "docker_image_python", "target_component": "evalith", "path": img_uri},
+                        m_dict,
+                    )
+                    if chk.get("ok"):
+                        oid = "oenv-builtin-docker-py"
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO offline_envs
+                            (id, name, env_kind, target_component, python_version, arch, machine_id, path,
+                             sha256, size_bytes, package_count, packages_summary, verify_status, verify_detail, verified_at,
+                             is_default, notes, created_at, updated_at)
+                            VALUES (?, ?, 'docker_image_python', 'evalith', '3.12', 'linux_x86_64', ?, ?,
+                                    '', 0, ?, ?, 'ok', ?, ?, 1, '自动绑定基础镜像内置 Python 环境，免宿主机依赖', ?, ?)
+                            """,
+                            (
+                                oid,
+                                f"{img_row['name']} 内置 Python（默认）",
+                                m_dict["id"],
+                                img_uri,
+                                int(chk.get("package_count") or 0),
+                                chk.get("packages_summary") or "",
+                                chk.get("detail") or "",
+                                now,
+                                now,
+                                now,
+                            ),
+                        )
+                        offline_env_registered = {"id": oid, "kind": "docker_image_python", "ok": True, "detail": chk.get("detail") or ""}
+
     catalog = refresh_local_catalog("all", conn=conn)
     conn.commit()
     return {
@@ -907,6 +985,7 @@ def scan_and_register_builtin_versions(conn) -> dict[str, Any]:
         "builtinRoot": str(broot),
         "found": found,
         "missing": missing,
+        "offlineEnv": offline_env_registered,
         "catalogMeta": catalog.get("meta", {}),
     }
 

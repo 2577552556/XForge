@@ -50,16 +50,16 @@ export function humanSignoffTag(signoff) {
 export function alertBanner({ tone = 'info', title, fact, cause, actionText, actionHtml = '' }) {
   const iconName = tone === 'error' || tone === 'warning' ? 'alertTriangle' : tone === 'success' ? 'checkCircle' : 'info';
   return `
-    <div class="alert-box tone-${tone}" role="${tone === 'error' ? 'alert' : 'status'}">
-      <div class="alert-content">
+    <div class="alert-box tone-${tone}" role="${tone === 'error' ? 'alert' : 'status'}" style="flex-wrap:wrap;align-items:flex-start;">
+      <div class="alert-content" style="min-width:240px;flex:1;">
         <div class="alert-title">${icon(iconName, 15)} <span>${escapeHtml(title)}</span></div>
         <div class="alert-desc">
           ${fact ? `<span><strong>现状：</strong>${escapeHtml(fact)}</span>` : ''}
           ${cause ? `<br/><span><strong>原因：</strong>${escapeHtml(cause)}</span>` : ''}
           ${actionText ? `<br/><span><strong>建议：</strong>${escapeHtml(actionText)}</span>` : ''}
         </div>
+        ${actionHtml ? `<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">${actionHtml}</div>` : ''}
       </div>
-      ${actionHtml ? `<div style="flex-shrink:0;display:flex;gap:8px;align-items:center;">${actionHtml}</div>` : ''}
     </div>
   `;
 }

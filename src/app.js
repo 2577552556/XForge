@@ -1659,23 +1659,21 @@ document.addEventListener('click', async (e) => {
     }
     if (el.dataset.openDay0Retry) {
       const tid = el.dataset.openDay0Retry;
-      await withBusy(`day0-preview:${tid}`, async () => {
-        const prev = await api.previewDay0Prompt(tid, '');
-        ctx.ui.drawer = {
-          type: 'day0-retry',
-          taskId: tid,
-          form: {
-            model_pk: '',
-            user_feedback: '',
-            system_prompt: prev.system_prompt || '',
-            user_prompt: prev.user_prompt || '',
-            auto_apply: true,
-            save_as_default_prompt: false,
-            next_attempt_no: prev.next_attempt_no || 1,
-          },
-        };
-        renderOverlays(ctx);
-      });
+      const prev = await api.previewDay0Prompt(tid, '');
+      ctx.ui.drawer = {
+        type: 'day0-retry',
+        taskId: tid,
+        form: {
+          model_pk: '',
+          user_feedback: '',
+          system_prompt: prev.system_prompt || '',
+          user_prompt: prev.user_prompt || '',
+          auto_apply: true,
+          save_as_default_prompt: false,
+          next_attempt_no: prev.next_attempt_no || 1,
+        },
+      };
+      renderOverlays(ctx);
       return;
     }
     if (el.dataset.pickDay0Model !== undefined && ctx.ui.drawer?.type === 'day0-retry') {

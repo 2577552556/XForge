@@ -50,6 +50,7 @@ export function renderOverlays(ctx) {
     else if (d.type === 'weight-detail') c = buildWeightDetail(ctx, d);
     else if (d.type === 'scan-weights') c = buildScanWeightsDrawer(ctx, d);
     else if (d.type === 'provider-form') c = buildProviderForm(ctx, d);
+    else if (d.type === 'discover-models') c = buildDiscoverModelsDrawer(ctx, d);
     else if (d.type === 'aimodel-form') c = buildAiModelForm(ctx, d);
     else if (d.type === 'receipt') c = buildReceiptDrawer(ctx, d);
     else if (d.type === 'compare') c = buildCompareDrawer(ctx, d);
@@ -478,6 +479,8 @@ function buildScanWeightsDrawer(ctx, d) {
 
 function buildProviderForm(ctx, d) {
   const existing = d.id && d.id !== 'new' ? ctx.data.providers.find((x) => x.id === d.id) : null;
+  const presets = ctx.data.providerPresets || [];
+  const initPreset = !existing && d.presetKey ? presets.find((p) => p.key === d.presetKey) : null;
   const f = d.form || (existing ? {
     name: existing.name,
     provider_type: existing.provider_type,
@@ -487,6 +490,17 @@ function buildProviderForm(ctx, d) {
     timeout_s: existing.timeout_s,
     enabled: existing.enabled,
     notes: existing.notes,
+    key_hint: 'sk-...',
+  } : initPreset ? {
+    name: initPreset.name,
+    provider_type: initPreset.provider_type,
+    base_url: initPreset.base_url,
+    api_key: '',
+    proxy_url: '',
+    timeout_s: initPreset.timeout_s || 30,
+    enabled: true,
+    notes: initPreset.notes || '',
+    key_hint: initPreset.key_hint || 'sk-...',
   } : {
     name: '',
     provider_type: 'openai_compatible',
@@ -496,6 +510,7 @@ function buildProviderForm(ctx, d) {
     timeout_s: 30,
     enabled: true,
     notes: '',
+    key_hint: 'sk-...',
   });
   d.form = f;
 
@@ -504,6 +519,16 @@ function buildProviderForm(ctx, d) {
     titleHtml: `<span>${existing ? '编辑 AI 服务商' : '新增 AI 服务商'}</span>`,
     tabs: [],
     bodyHtml: `
+      ${!existing && presets.length ? `
+        <div class="card-l3 flex-col" style="gap:8px;">
+          <div class="text-xs fw-600">快速套用内置常见供应商模板（自动填协议与官方 Base URL）</div>
+          <div class="flex-row flex-wrap" style="gap:6px;">
+            ${presets.map((pr) => `
+              <button type="button" class="btn btn-sm ${f.base_url === pr.base_url ? 'btn-primary' : ''}" data-apply-provider-preset="${escapeHtml(pr.key)}">${escapeHtml(pr.name)}</button>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
       <div class="kv-grid cols-2">
         <div class="field-group">
           <label class="field-label">服务商名称 *</label>
@@ -515,7 +540,7 @@ function buildProviderForm(ctx, d) {
             <option value="openai_compatible" ${f.provider_type === 'openai_compatible' ? 'selected' : ''}>OpenAI 兼容 (/v1)</option>
             <option value="anthropic" ${f.provider_type === 'anthropic' ? 'selected' : ''}>Anthropic (/v1/messages)</option>
             <option value="gemini" ${f.provider_type === 'gemini' ? 'selected' : ''}>Google Gemini (v1beta)</option>
-            <option value="local_xengine" ${f.provider_type === 'local_xengine' ? 'selected' : ''}>本地 XEngine 端点</option>
+            <option value="local_xengine" ${f.provider_type === 'local_xengine' ? 'selected' : ''}>本地 XEngine / vLLM / Ollama</option>
           </select>
         </div>
       </div>
@@ -525,7 +550,7 @@ function buildProviderForm(ctx, d) {
       </div>
       <div class="field-group">
         <label class="field-label">API Key ${existing?.has_api_key ? `（已保存：${existing.api_key_masked}，留空保持不变）` : '（可选，本地端点可留空）'}</label>
-        <input type="password" class="input-field font-mono" value="${escapeHtml(f.api_key)}" data-form-field="api_key" placeholder="${existing?.has_api_key ? '留空表示不修改已存密钥' : 'sk-...'}" />
+        <input type="password" class="input-field font-mono" value="${escapeHtml(f.api_key)}" data-form-field="api_key" placeholder="${existing?.has_api_key ? '留空表示不修改已存密钥' : escapeHtml(f.key_hint || 'sk-...')}" />
       </div>
       <div class="kv-grid cols-2">
         <div class="field-group">
@@ -547,8 +572,92 @@ function buildProviderForm(ctx, d) {
       </label>
     `,
     footerHtml: `
-      <button type="button" class="btn btn-primary" data-submit-provider="${existing ? escapeHtml(existing.id) : 'new'}">${icon('check', 14)} ${existing ? '保存修改' : '确认新增'}</button>
+      <button type="button" class="btn btn-primary" data-submit-provider="${existing ? escapeHtml(existing.id) : 'new'}">${icon('check', 14)} ${existing ? '保存修改' : '保存并可检测模型'}</button>
       <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildDiscoverModelsDrawer(ctx, d) {
+  const prov = ctx.data.providers.find((p) => p.id === d.id);
+  const loading = Boolean(d.loading);
+  const items = d.models || [];
+  const q = (d.query || '').toLowerCase();
+  const selectedSet = new Set(d.selectedIds || []);
+  const filtered = items.filter((m) => (
+    !q || `${m.model_id} ${m.display_name} ${m.owned_by || ''}`.toLowerCase().includes(q)
+  ));
+  const newCount = items.filter((m) => !m.alreadyImported).length;
+
+  return {
+    size: 'lg',
+    titleHtml: `<span>检测可用模型 · ${escapeHtml(prov?.name || d.id)}</span> ${d.ok === true ? statusTag(`共 ${items.length} 个`, 'success', false) : d.ok === false ? statusTag('检测失败', 'error', false) : ''}`,
+    tabs: [],
+    bodyHtml: `
+      ${prov ? kvGrid([
+        { key: '服务商名称', val: prov.name },
+        { key: '接口协议', val: prov.provider_type, mono: true },
+        { key: 'Base URL', val: prov.base_url, mono: true },
+      ], 3) : ''}
+      ${d.message ? alertBanner({
+        tone: d.ok ? 'success' : 'error',
+        title: d.ok ? '远端模型接口检测成功' : '远端模型接口检测失败',
+        fact: d.message,
+      }) : ''}
+      ${loading ? `
+        <div class="card-l3 text-sm text-muted">正在向 ${escapeHtml(prov?.base_url || '')} 发送真实 /models 检测请求…</div>
+      ` : items.length === 0 ? `
+        <div class="card-l3 text-sm text-muted">未检测到模型列表。部分中转站或私有接入点可能不开放 <code>/models</code>，你仍可关闭抽屉后手动点击「新增可用 AI 模型」录入 Model ID。</div>
+      ` : `
+        <div class="flex-between flex-wrap" style="gap:8px;">
+          <div class="search-box" style="flex:1;min-width:200px;">
+            ${icon('search', 15)}
+            <input type="search" class="search-input" placeholder="筛选 Model ID（如 deepseek / claude / gpt / qwen）…" value="${escapeHtml(d.query || '')}" data-discover-search="1" />
+          </div>
+          <div class="flex-row">
+            <button type="button" class="btn btn-sm" data-discover-select-all="1">全选当前未导入 (${filtered.filter((m) => !m.alreadyImported).length})</button>
+            <button type="button" class="btn btn-sm" data-discover-clear="1">清空勾选</button>
+          </div>
+        </div>
+        <div class="table-scroll" style="max-height:460px;overflow-y:auto;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:36px;"></th>
+                <th>Model ID / 展示名</th>
+                <th>推断能力</th>
+                <th class="col-num">上下文</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${filtered.map((m) => {
+                const checked = selectedSet.has(m.model_id);
+                return `
+                  <tr class="${checked ? 'row-selected' : ''}">
+                    <td>
+                      <input type="checkbox" class="checkbox-ctrl" ${m.alreadyImported ? 'disabled checked' : checked ? 'checked' : ''} data-toggle-discover-model="${escapeHtml(m.model_id)}" />
+                    </td>
+                    <td>
+                      <div class="font-mono text-xs fw-600">${escapeHtml(m.model_id)}</div>
+                      ${m.display_name !== m.model_id ? `<div class="cell-sub">${escapeHtml(m.display_name)}</div>` : ''}
+                    </td>
+                    <td><div class="flex-row flex-wrap" style="gap:4px;">${(m.capabilities || []).map((c) => neutralTag(c)).join('')}</div></td>
+                    <td class="col-num">${m.context_length ? `${Math.round(m.context_length / 1024)}K` : '—'}</td>
+                    <td>${m.alreadyImported ? statusTag('已导入', 'neutral', false) : statusTag('可导入', 'success', false)}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+        <div class="text-xs text-subtle">共检测到 ${items.length} 个模型（其中 ${newCount} 个尚未导入），已勾选 ${selectedSet.size} 个。</div>
+      `}
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" ${selectedSet.size === 0 || loading ? 'disabled' : ''} data-submit-import-models="${escapeHtml(d.id)}">${icon('check', 14)} 导入选中模型 (${selectedSet.size})</button>
+      <button type="button" class="btn" ${loading ? 'disabled' : ''} data-reload-discover-models="${escapeHtml(d.id)}">${icon('refresh', 14)} 重新检测</button>
+      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
     `,
   };
 }

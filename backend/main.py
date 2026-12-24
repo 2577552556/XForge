@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .ai_tester import test_ai_model, test_ai_provider
+from .ai_tester import BUILTIN_PROVIDER_PRESETS, discover_provider_models, test_ai_model, test_ai_provider
 from .db import REPO_ROOT, get_conn, get_db_path, init_db, load_static_real_data, mask_secret, utc_now
 from .prober import inspect_weight, probe_machine, scan_weights_on_machine
 from .release import map_publish_backend, start_release_job
@@ -290,6 +290,10 @@ class AiModelUpdate(BaseModel):
     notes: str | None = None
 
 
+class BatchImportModelsRequest(BaseModel):
+    models: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class RoleBindingUpdate(BaseModel):
     primary_model_id: str | None = None
     fallback_model_id: str | None = None
@@ -531,6 +535,7 @@ def api_bootstrap() -> dict[str, Any]:
         "machines": machines,
         "weights": weights,
         "providers": providers,
+        "providerPresets": BUILTIN_PROVIDER_PRESETS,
         "aiModels": ai_models,
         "roleBindings": role_bindings,
         "componentVersions": component_versions,
@@ -920,6 +925,131 @@ async def api_test_provider(provider_id: str) -> dict[str, Any]:
         return {"ok": ok, "message": msg, "discoveredModels": discovered, "provider": _row_to_provider(updated)}
     finally:
         conn.close()
+
+
+@app.post("/api/ai/providers/{provider_id}/discover")
+async def api_discover_provider_models(provider_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM ai_providers WHERE id = ?", (provider_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到目标 AI 服务商")
+        provider = dict(row)
+        existing_ids = {
+            r["model_id"]
+            for r in conn.execute("SELECT model_id FROM ai_models WHERE provider_id = ?", (provider_id,)).fetchall()
+        }
+    finally:
+        conn.close()
+
+    ok, latency_ms, msg, items = await discover_provider_models(provider)
+    now = utc_now()
+    conn = get_conn()
+    try:
+        conn.execute(
+            "UPDATE ai_providers SET last_test_at = ?, last_test_ok = ?, last_test_msg = ?, updated_at = ? WHERE id = ?",
+            (now, 1 if ok else 0, msg, now, provider_id),
+        )
+        conn.commit()
+        updated = conn.execute("SELECT * FROM ai_providers WHERE id = ?", (provider_id,)).fetchone()
+    finally:
+        conn.close()
+
+    enriched = [{**it, "alreadyImported": it["model_id"] in existing_ids} for it in items]
+    return {
+        "ok": ok,
+        "latencyMs": latency_ms,
+        "message": msg,
+        "models": enriched,
+        "provider": _row_to_provider(updated),
+    }
+
+
+@app.post("/api/ai/providers/{provider_id}/import-models")
+def api_import_provider_models(provider_id: str, body: BatchImportModelsRequest) -> dict[str, Any]:
+    now = utc_now()
+    conn = get_conn()
+    imported: list[str] = []
+    skipped: list[str] = []
+    try:
+        p = conn.execute("SELECT * FROM ai_providers WHERE id = ?", (provider_id,)).fetchone()
+        if not p:
+            raise HTTPException(status_code=404, detail="未找到目标 AI 服务商")
+        for item in body.models:
+            mid = str(item.get("model_id") or "").strip()
+            if not mid:
+                continue
+            exists = conn.execute(
+                "SELECT 1 FROM ai_models WHERE provider_id = ? AND model_id = ?",
+                (provider_id, mid),
+            ).fetchone()
+            if exists:
+                skipped.append(mid)
+                continue
+            pk = _new_id("aim")
+            display_name = str(item.get("display_name") or mid).strip()[:160]
+            ctx_len = item.get("context_length")
+            ctx_len_val = int(ctx_len) if isinstance(ctx_len, (int, float)) and ctx_len >= 512 else None
+            caps = item.get("capabilities") if isinstance(item.get("capabilities"), list) else []
+            conn.execute(
+                """
+                INSERT INTO ai_models
+                (id, provider_id, model_id, display_name, context_length, capabilities_json, enabled, notes, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                """,
+                (pk, provider_id, mid, display_name, ctx_len_val, json.dumps(caps, ensure_ascii=False), "自动检测导入", now, now),
+            )
+            imported.append(mid)
+        conn.commit()
+    finally:
+        conn.close()
+    return {"importedCount": len(imported), "skippedCount": len(skipped), "imported": imported, "skipped": skipped}
+
+
+@app.post("/api/ai/models/test-all")
+async def api_test_all_ai_models() -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """
+            SELECT am.*, ap.provider_type, ap.base_url, ap.api_key, ap.proxy_url, ap.timeout_s
+            FROM ai_models am
+            JOIN ai_providers ap ON ap.id = am.provider_id
+            WHERE am.enabled = 1 AND ap.enabled = 1
+            """
+        ).fetchall()
+        pairs = [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+    passed = 0
+    failed = 0
+    results: list[dict[str, Any]] = []
+    for row in pairs:
+        prov = {
+            "provider_type": row["provider_type"],
+            "base_url": row["base_url"],
+            "api_key": row["api_key"],
+            "proxy_url": row["proxy_url"],
+            "timeout_s": row["timeout_s"],
+        }
+        ok, ms, msg = await test_ai_model(prov, row)
+        now = utc_now()
+        conn = get_conn()
+        try:
+            conn.execute(
+                "UPDATE ai_models SET last_test_at = ?, last_test_ok = ?, last_test_latency_ms = ?, last_test_msg = ?, updated_at = ? WHERE id = ?",
+                (now, 1 if ok else 0, ms, msg, now, row["id"]),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        if ok:
+            passed += 1
+        else:
+            failed += 1
+        results.append({"id": row["id"], "model_id": row["model_id"], "ok": ok, "latencyMs": ms, "message": msg})
+    return {"total": len(pairs), "passed": passed, "failed": failed, "results": results}
 
 
 @app.get("/api/ai/models")

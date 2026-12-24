@@ -42,11 +42,14 @@ export const api = {
   updateProvider: (id, payload) => request('PUT', `/api/ai/providers/${encodeURIComponent(id)}`, payload),
   deleteProvider: (id) => request('DELETE', `/api/ai/providers/${encodeURIComponent(id)}`),
   testProvider: (id) => request('POST', `/api/ai/providers/${encodeURIComponent(id)}/test`),
+  discoverProviderModels: (id) => request('POST', `/api/ai/providers/${encodeURIComponent(id)}/discover`),
+  importProviderModels: (id, models) => request('POST', `/api/ai/providers/${encodeURIComponent(id)}/import-models`, { models }),
 
   createAiModel: (payload) => request('POST', '/api/ai/models', payload),
   updateAiModel: (id, payload) => request('PUT', `/api/ai/models/${encodeURIComponent(id)}`, payload),
   deleteAiModel: (id) => request('DELETE', `/api/ai/models/${encodeURIComponent(id)}`),
   testAiModel: (id) => request('POST', `/api/ai/models/${encodeURIComponent(id)}/test`),
+  testAllAiModels: () => request('POST', '/api/ai/models/test-all'),
 
   updateRoleBinding: (roleKey, payload) => request('PUT', `/api/ai/roles/${encodeURIComponent(roleKey)}`, payload),
 

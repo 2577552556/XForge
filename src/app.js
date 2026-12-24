@@ -57,6 +57,7 @@ const ctx = {
     machines: [],
     weights: [],
     providers: [],
+    providerPresets: [],
     aiModels: [],
     roleBindings: [],
     componentVersions: [],
@@ -88,6 +89,7 @@ const ctx = {
     weightFilters: { status: 'all', machineId: 'all', q: '' },
     aiTab: 'models',
     aiQuery: '',
+    aiProviderFilter: 'all',
     compTab: 'xengine',
     imgCheckMachineId: '',
     imgCheckResults: {},
@@ -287,7 +289,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-submit-provider],[data-test-provider],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-comp-tab],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-task-view],[data-tf-tab],[data-open-task-form],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-task-view],[data-tf-tab],[data-open-task-form],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -413,9 +415,79 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
-    // 4. AI Providers & Models CRUD + Test
+    // 4. AI Providers & Models CRUD + Presets + Live Discovery + Batch Test
     if (el.dataset.aiTab) { ctx.ui.aiTab = el.dataset.aiTab; renderPage(); return; }
     if (el.dataset.openProviderForm) { ctx.ui.drawer = { type: 'provider-form', id: el.dataset.openProviderForm }; renderOverlays(ctx); return; }
+    if (el.dataset.openProviderPreset) {
+      ctx.ui.drawer = { type: 'provider-form', id: 'new', presetKey: el.dataset.openProviderPreset };
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.applyProviderPreset && ctx.ui.drawer?.type === 'provider-form') {
+      const pr = (ctx.data.providerPresets || []).find((p) => p.key === el.dataset.applyProviderPreset);
+      if (pr && ctx.ui.drawer.form) {
+        ctx.ui.drawer.form.name = pr.name;
+        ctx.ui.drawer.form.provider_type = pr.provider_type;
+        ctx.ui.drawer.form.base_url = pr.base_url;
+        ctx.ui.drawer.form.timeout_s = pr.timeout_s || 30;
+        ctx.ui.drawer.form.notes = pr.notes || '';
+        ctx.ui.drawer.form.key_hint = pr.key_hint || 'sk-...';
+        renderOverlays(ctx);
+      }
+      return;
+    }
+    if (el.dataset.openDiscoverModels || el.dataset.reloadDiscoverModels) {
+      const pid = el.dataset.openDiscoverModels || el.dataset.reloadDiscoverModels;
+      ctx.ui.drawer = { type: 'discover-models', id: pid, loading: true, models: [], selectedIds: [], query: '', ok: null, message: '' };
+      renderOverlays(ctx);
+      const res = await api.discoverProviderModels(pid);
+      await reloadBootstrap(true);
+      if (ctx.ui.drawer?.type === 'discover-models' && ctx.ui.drawer.id === pid) {
+        ctx.ui.drawer.loading = false;
+        ctx.ui.drawer.ok = res.ok;
+        ctx.ui.drawer.message = res.message;
+        ctx.ui.drawer.models = res.models || [];
+        renderOverlays(ctx);
+      }
+      return;
+    }
+    if (el.dataset.discoverSelectAll && ctx.ui.drawer?.type === 'discover-models') {
+      const q = (ctx.ui.drawer.query || '').toLowerCase();
+      const matching = (ctx.ui.drawer.models || []).filter((m) => (
+        !m.alreadyImported && (!q || `${m.model_id} ${m.display_name} ${m.owned_by || ''}`.toLowerCase().includes(q))
+      ));
+      const set = new Set(ctx.ui.drawer.selectedIds || []);
+      matching.forEach((m) => set.add(m.model_id));
+      ctx.ui.drawer.selectedIds = Array.from(set);
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.discoverClear && ctx.ui.drawer?.type === 'discover-models') {
+      ctx.ui.drawer.selectedIds = [];
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.submitImportModels && ctx.ui.drawer?.type === 'discover-models') {
+      const pid = el.dataset.submitImportModels;
+      const selSet = new Set(ctx.ui.drawer.selectedIds || []);
+      const toImport = (ctx.ui.drawer.models || []).filter((m) => selSet.has(m.model_id));
+      if (!toImport.length) { showToast('请先勾选至少一个模型', 'warning'); return; }
+      const res = await api.importProviderModels(pid, toImport);
+      ctx.ui.drawer = null;
+      ctx.ui.aiTab = 'models';
+      await reloadBootstrap(true);
+      showToast(`已成功导入 ${res.importedCount} 个可用 AI 模型${res.skippedCount ? `（跳过重复 ${res.skippedCount} 个）` : ''}`, 'success');
+      return;
+    }
+    if (el.dataset.testAllAimodels) {
+      ctx.ui.busyKey = 'test-all-models';
+      renderPage();
+      const res = await api.testAllAiModels();
+      ctx.ui.busyKey = null;
+      await reloadBootstrap(true);
+      showToast(`批量测通完成：通过 ${res.passed} / ${res.total}，失败 ${res.failed}`, res.failed ? 'warning' : 'success');
+      return;
+    }
     if (el.dataset.openAimodelForm) { ctx.ui.drawer = { type: 'aimodel-form', id: el.dataset.openAimodelForm }; renderOverlays(ctx); return; }
 
     if (el.dataset.submitProvider) {
@@ -992,6 +1064,12 @@ document.addEventListener('input', (e) => {
   if (t.dataset.matrixSearch) { ctx.ui.matrixQuery = t.value; renderPage(); restoreFocus('[data-matrix-search]', t.value.length); return; }
   if (t.dataset.wfSearch) { ctx.ui.weightFilters.q = t.value; renderPage(); restoreFocus('[data-wf-search]', t.value.length); return; }
   if (t.dataset.aiSearch) { ctx.ui.aiQuery = t.value; renderPage(); restoreFocus('[data-ai-search]', t.value.length); return; }
+  if (t.dataset.discoverSearch && ctx.ui.drawer?.type === 'discover-models') {
+    ctx.ui.drawer.query = t.value;
+    renderOverlays(ctx);
+    restoreFocus('[data-discover-search]', t.value.length);
+    return;
+  }
   if (t.dataset.rfSearch) { ctx.ui.reportFilters.q = t.value; renderPage(); restoreFocus('[data-rf-search]', t.value.length); return; }
   if (t.dataset.reviewSearch) { ctx.ui.reviewQuery = t.value; renderPage(); restoreFocus('[data-review-search]', t.value.length); return; }
   if (t.dataset.issueSearch) { ctx.ui.issueQuery = t.value; renderPage(); restoreFocus('[data-issue-search]', t.value.length); return; }
@@ -1009,6 +1087,16 @@ document.addEventListener('change', async (e) => {
   try {
     if (t.dataset.mfAuth) { ctx.ui.machineFilters.auth = t.value; renderPage(); return; }
     if (t.dataset.wfMachine) { ctx.ui.weightFilters.machineId = t.value; renderPage(); return; }
+    if (t.dataset.aiProvFilter) { ctx.ui.aiProviderFilter = t.value; renderPage(); return; }
+    if (t.dataset.toggleDiscoverModel && ctx.ui.drawer?.type === 'discover-models') {
+      const mid = t.dataset.toggleDiscoverModel;
+      const set = new Set(ctx.ui.drawer.selectedIds || []);
+      if (t.checked) set.add(mid);
+      else set.delete(mid);
+      ctx.ui.drawer.selectedIds = Array.from(set);
+      renderOverlays(ctx);
+      return;
+    }
     if (t.dataset.rfSchema) { ctx.ui.reportFilters.schema = t.value; renderPage(); return; }
     if (t.dataset.toggleReportSel) {
       const id = t.dataset.toggleReportSel;

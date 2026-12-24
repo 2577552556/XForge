@@ -34,7 +34,7 @@ const NAV_GROUPS = [
   {
     label: '任务与验收',
     items: [
-      { id: 'tasks', label: '优化战役与任务', icon: 'pipelines', groupTitle: '任务与验收', badgeKey: 'runningTasks', badgeInfo: true },
+      { id: 'tasks', label: '优化项目', icon: 'pipelines', groupTitle: '任务与验收', badgeKey: 'runningTasks', badgeInfo: true },
       { id: 'review', label: '人工验收台', icon: 'review', groupTitle: '任务与验收', badgeKey: 'pendingReview' },
       { id: 'reports', label: '验证报告库', icon: 'reports', groupTitle: '任务与验收' },
       { id: 'agent', label: '问题库与 Agent', icon: 'agent', groupTitle: '任务与验收', badgeKey: 'openIssues' },
@@ -946,7 +946,7 @@ document.addEventListener('click', async (e) => {
     }
     if (el.dataset.submitCampaign) {
       const f = ctx.ui.drawer?.form;
-      if (!f?.name?.trim() || !f?.machine_id || !f?.weight_id) { showToast('请填写战役名称、算力机器与模型权重', 'warning'); return; }
+      if (!f?.name?.trim() || !f?.machine_id || !f?.weight_id) { showToast('请填写项目名称、算力机器与模型权重', 'warning'); return; }
       const numOrNull = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
       const payload = {
         name: f.name.trim(),
@@ -988,7 +988,7 @@ document.addEventListener('click', async (e) => {
       ctx.ui.activeCampaignId = saved.id;
       ctx.ui.taskView = 'campaigns';
       await reloadBootstrap(true);
-      showToast('优化战役与硬件物理极限已更新', 'success');
+      showToast('优化项目与硬件物理极限已更新', 'success');
       return;
     }
     if (el.dataset.openCompetitorForm) {
@@ -1029,7 +1029,7 @@ document.addEventListener('click', async (e) => {
       });
       ctx.ui.drawer = null;
       await reloadBootstrap(true);
-      showToast('已挂载至战役对标标尺并重算差距分析', 'success');
+      showToast('已添加到项目对标标尺并重算差距分析', 'success');
       return;
     }
     if (el.dataset.deleteCompetitor) {
@@ -1077,7 +1077,7 @@ document.addEventListener('click', async (e) => {
       });
       ctx.ui.drawer = null;
       await reloadBootstrap(true);
-      showToast('已记录至失败经验库（Dead-End Memory）', 'success');
+      showToast('已标记为无效/回滚并归档记录', 'success');
       return;
     }
     if (el.dataset.launchCampaignTask) {

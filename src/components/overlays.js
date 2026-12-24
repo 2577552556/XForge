@@ -1926,7 +1926,7 @@ function buildCampaignForm(ctx, d) {
     evo_repo_path: existing.evo_repo_path || '',
     evo_branch: existing.evo_branch || '',
   } : {
-    name: weights[0] ? `${weights[0].name} 性能优化战役` : '新推理引擎优化战役',
+    name: weights[0] ? `${weights[0].name} 性能优化` : '新推理引擎优化项目',
     trigger_source: d.trigger || 'initial_onboarding',
     machine_id: machines[0]?.id || '',
     weight_id: weights[0]?.id || '',
@@ -1962,12 +1962,12 @@ function buildCampaignForm(ctx, d) {
 
   return {
     size: 'lg',
-    titleHtml: existing ? `编辑优化战役与约束任务书 · ${escapeHtml(existing.name)}` : '新建优化战役（工程约束任务书 + 物理极限测算）',
+    titleHtml: existing ? `编辑优化项目与约束 · ${escapeHtml(existing.name)}` : '新建优化项目（目标与部署约束）',
     tabs: [],
     bodyHtml: `
       <div class="form-grid">
         <div class="field" style="grid-column:span 2;">
-          <label class="field-label">优化战役名称</label>
+          <label class="field-label">优化项目名称</label>
           <input class="input" type="text" value="${escapeHtml(f.name || '')}" data-form-field="name" />
         </div>
         <div class="field">
@@ -1998,7 +1998,7 @@ function buildCampaignForm(ctx, d) {
         </div>
       </div>
 
-      <div style="margin:14px 0 8px;font-weight:700;font-size:13px;border-top:1px solid var(--c-border);padding-top:12px;">工程约束与部署期望（Optimization Charter）</div>
+      <div style="margin:14px 0 8px;font-weight:700;font-size:13px;border-top:1px solid var(--c-border);padding-top:12px;">部署约束与工程期望</div>
       <div class="form-grid">
         <div class="field">
           <label class="field-label">部署卡数（用于物理极限计算）</label>
@@ -2106,7 +2106,7 @@ function buildCampaignForm(ctx, d) {
       ` : ''}
     `,
     footerHtml: `
-      <button type="button" class="btn btn-primary" data-submit-campaign="${existing ? escapeHtml(existing.id) : 'new'}">${existing ? '保存约束任务书并重算物理极限' : '创建优化战役并测算物理极限'}</button>
+      <button type="button" class="btn btn-primary" data-submit-campaign="${existing ? escapeHtml(existing.id) : 'new'}">${existing ? '保存约束并重算物理极限' : '创建优化项目并测算物理极限'}</button>
       <button type="button" class="btn" data-close-overlay="drawer">取消</button>
     `,
   };
@@ -2180,7 +2180,7 @@ function buildCompetitorForm(ctx, d) {
       </div>
     `,
     footerHtml: `
-      <button type="button" class="btn btn-primary" data-submit-competitor="${escapeHtml(d.campaignId)}">挂载到战役对标标尺</button>
+      <button type="button" class="btn btn-primary" data-submit-competitor="${escapeHtml(d.campaignId)}">添加到项目对标标尺</button>
       <button type="button" class="btn" data-close-overlay="drawer">取消</button>
     `,
   };
@@ -2192,7 +2192,7 @@ function buildRoundForm(ctx, d) {
   const f = d.form || {
     round_type: 'l1_config',
     ladder_level: 'L1',
-    title: `Round #${nextNo} 优化尝试`,
+    title: `第 ${nextNo} 轮优化`,
     hypothesis: '',
     git_branch: camp?.evo_branch || '',
     git_commit: '',
@@ -2200,7 +2200,7 @@ function buildRoundForm(ctx, d) {
   d.form = f;
   return {
     size: 'md',
-    titleHtml: `开启新一轮优化 · Round #${nextNo}`,
+    titleHtml: `开启第 ${nextNo} 轮优化`,
     tabs: [],
     bodyHtml: `
       <div class="form-grid">
@@ -2233,7 +2233,7 @@ function buildRoundForm(ctx, d) {
       </div>
     `,
     footerHtml: `
-      <button type="button" class="btn btn-primary" data-submit-round="${escapeHtml(d.campaignId)}">创建 Round #${nextNo}</button>
+      <button type="button" class="btn btn-primary" data-submit-round="${escapeHtml(d.campaignId)}">创建第 ${nextNo} 轮</button>
       <button type="button" class="btn" data-close-overlay="drawer">取消</button>
     `,
   };
@@ -2244,16 +2244,16 @@ function buildDeadEndForm(ctx, d) {
   d.form = f;
   return {
     size: 'sm',
-    titleHtml: '记录失败经验（Dead-End Memory）',
+    titleHtml: '标记本轮无效 / 回滚原因',
     tabs: [],
     bodyHtml: `
       <div class="field">
-        <label class="field-label">死胡同原因与回滚教训（避免工程师或 Agent 重复踩坑）</label>
+        <label class="field-label">回滚或无效原因（沉淀记录，避免后续重复试错）</label>
         <textarea class="textarea" rows="4" placeholder="例：将 KV 量化到 INT4 后在 32K Needle 门控出现精度崩坏（3/4 失败），已回滚该提交。" data-form-field="dead_end_reason">${escapeHtml(f.dead_end_reason || '')}</textarea>
       </div>
     `,
     footerHtml: `
-      <button type="button" class="btn btn-primary" data-submit-dead-end="${escapeHtml(d.campaignId)}:${escapeHtml(d.roundId)}">标记死胡同并归档</button>
+      <button type="button" class="btn btn-primary" data-submit-dead-end="${escapeHtml(d.campaignId)}:${escapeHtml(d.roundId)}">确认标记并归档</button>
       <button type="button" class="btn" data-close-overlay="drawer">取消</button>
     `,
   };

@@ -125,19 +125,19 @@ export function renderReview(ctx) {
     <div class="page-subnav">
       <div class="pill-tabs" role="tablist">
         <button type="button" class="pill-tab ${filterMode === 'pending' ? 'active' : ''}" data-review-filter="pending">
-          待我拍板 <span class="tab-count">${pendingCount}</span>
+          待验收 <span class="tab-count">${pendingCount}</span>
         </button>
         <button type="button" class="pill-tab ${filterMode === 'all' ? 'active' : ''}" data-review-filter="all">
           全部验证报告 <span class="tab-count">${receipts.length}</span>
         </button>
       </div>
       <div class="flex-row">
-        ${linkedCamp ? `<button type="button" class="btn" data-select-campaign="${escapeHtml(linkedCamp.id)}" data-nav="tasks">回到所属战役</button>` : ''}
+        ${linkedCamp ? `<button type="button" class="btn" data-select-campaign="${escapeHtml(linkedCamp.id)}" data-nav="tasks">回到所属项目</button>` : ''}
         ${active ? `
           <button type="button" class="btn btn-primary" data-signoff-approve="${escapeHtml(active.id)}">
-            ${icon('checkCircle', 14)} 签核通过 · 晋升里程碑基线${linkedSandbox?.status === 'running' ? '并释放沙箱' : ''}
+            ${icon('checkCircle', 14)} 签核通过 · 晋升基线${linkedSandbox?.status === 'running' ? '并释放沙箱' : ''}
           </button>
-        ` : `<button type="button" class="btn btn-primary" data-nav="tasks">${icon('play', 14)} 前往优化战役发起验证</button>`}
+        ` : `<button type="button" class="btn btn-primary" data-nav="tasks">${icon('play', 14)} 前往优化项目发起验证</button>`}
       </div>
     </div>
 
@@ -145,11 +145,11 @@ export function renderReview(ctx) {
       ${!active ? emptyState({
         title: filterMode === 'pending' && receipts.length > 0 ? '当前所有待验收报告已清零' : '暂无待验收的验证报告（0）',
         description: filterMode === 'pending' && receipts.length > 0
-          ? `已有 ${approvedCount} 份报告完成签核归档。你可以切换到「全部验证报告」回看历史，去「镜像交付中心」导出交付包/Git Bundle，或在优化战役中开启下一轮迭代。`
-          : '请先在「优化战役与任务」中完成「① 能力校验 + 首次部署立基线」或「③ 正式回归验收」，达标后会自动保留沙箱并推送到这里试测签核。',
+          ? `已有 ${approvedCount} 份报告完成签核归档。你可以切换到「全部验证报告」回看历史，去「镜像交付中心」导出交付包/Git Bundle，或在优化项目中开启下一轮迭代。`
+          : '请先在「优化项目」中完成「校验与首次基线」或「正式回归验收」，达标后会自动保留沙箱并推送到这里试测签核。',
         actionHtml: filterMode === 'pending' && receipts.length > 0
           ? `<div class="flex-row" style="justify-content:center;gap:8px;"><button type="button" class="btn btn-primary" data-nav="releases">去交付中心</button><button type="button" class="btn" data-review-filter="all">查看全部 (${receipts.length})</button></div>`
-          : `<button type="button" class="btn btn-primary" data-nav="tasks">${icon('play', 14)} 前往优化战役</button>`,
+          : `<button type="button" class="btn btn-primary" data-nav="tasks">${icon('play', 14)} 前往优化项目</button>`,
       }) : `
         <div class="grid-split-workbench">
           <!-- 左栏：验证报告队列 -->
@@ -194,7 +194,7 @@ export function renderReview(ctx) {
                     <h2 class="card-title">${escapeHtml(active.model)} · ${escapeHtml(active.version)}</h2>
                     ${gateVerdictTag(active.gatesPassed, active.gatePassedCount, active.gateCaseCount)}
                     ${humanSignoffTag(active.signoff?.status)}
-                    ${linkedRound ? neutralTag(`Round #${linkedRound.round_no} · ${linkedRound.ladder_level}`) : ''}
+                    ${linkedRound ? neutralTag(`第 ${linkedRound.round_no} 轮 · ${linkedRound.ladder_level}`) : ''}
                   </div>
                   <div class="card-subtitle" style="margin-top:4px;">
                     Run ID：<span class="font-mono">${escapeHtml(active.id)}</span> · 硬件：${escapeHtml(active.hardware)} (TP=${active.tpSize || 1}) · 生成于 ${fmtDate(active.createdAt)}
@@ -317,7 +317,7 @@ export function renderReview(ctx) {
                   </button>
                   ${linkedCamp ? `
                     <button type="button" class="btn" data-open-round-form="${escapeHtml(linkedCamp.id)}">
-                      ${icon('plus', 14)} 开启下一轮优化 (Round #${(linkedCamp.rounds || []).length + 1})
+                      ${icon('plus', 14)} 开启第 ${(linkedCamp.rounds || []).length + 1} 轮优化
                     </button>
                   ` : ''}
                   ${active.signoff?.status === 'approved' ? `

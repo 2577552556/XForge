@@ -1,4 +1,4 @@
-// 优化战役与任务中心 — 约束任务书 + 硬件物理极限(Roofline) + 外部测试报告/竞品对标 + 多轮本地Git迭代 + 一体化校验立基线流水线
+// 优化项目与任务中心 — 流程可视化 + 目标与部署约束 + 硬件物理极限(Roofline) + 外部测试报告/竞品对标 + 多轮迭代
 import { icon } from '../components/icons.js';
 import {
   emptyState,
@@ -61,7 +61,7 @@ const ROUND_DECISION_MAP = {
   awaiting_review: ['待人工验收', 'warning'],
   promoted: ['已晋级基线', 'success'],
   kept: ['保留有效', 'info'],
-  reverted_dead_end: ['死胡同 · 已回滚', 'error'],
+  reverted_dead_end: ['无效 · 已回滚', 'error'],
   rejected: ['未达标 / 退回', 'error'],
 };
 
@@ -183,7 +183,7 @@ export function initTaskForm(ctx, opts = {}) {
     round_title: opts.round_title || boundRound?.title || '',
     round_hypothesis: opts.round_hypothesis || boundRound?.hypothesis || '',
     round_ladder_level: opts.round_ladder_level || boundRound?.ladder_level || (mode === 'onboarding_baseline' ? 'Baseline' : 'L1'),
-    name: opts.name || (defaultWeight ? `${defaultWeight.name} · ${boundRound ? `Round #${boundRound.round_no} ${boundRound.title}` : modeCard.defaultNameSuffix}` : modeCard.defaultNameSuffix),
+    name: opts.name || (defaultWeight ? `${defaultWeight.name} · ${boundRound ? `第 ${boundRound.round_no} 轮 ${boundRound.title}` : modeCard.defaultNameSuffix}` : modeCard.defaultNameSuffix),
     task_mode: mode,
     only_preflight: Boolean(opts.only_preflight),
     machine_id: defaultMachineId,
@@ -222,24 +222,24 @@ function renderTaskSubnav(ctx, activeView) {
     <div class="page-subnav">
       <div class="pill-tabs" role="tablist">
         <button type="button" class="pill-tab ${activeView === 'campaigns' ? 'active' : ''}" data-task-view="campaigns">
-          优化战役与物理极限 <span class="tab-count">${campaigns.length}</span>
+          优化项目 <span class="tab-count">${campaigns.length}</span>
         </button>
         <button type="button" class="pill-tab ${activeView === 'tasks' ? 'active' : ''}" data-task-view="tasks">
-          执行任务队列 <span class="tab-count">${tasks.length}${activeTaskCount ? ` · ${activeTaskCount}运行` : ''}</span>
+          执行任务 <span class="tab-count">${tasks.length}${activeTaskCount ? ` · ${activeTaskCount}运行` : ''}</span>
         </button>
         <button type="button" class="pill-tab ${activeView === 'sandboxes' ? 'active' : ''}" data-task-view="sandboxes">
-          受管沙箱容器 <span class="tab-count">${runningSbxs.length}/${sandboxes.length}</span>
+          受管沙箱 <span class="tab-count">${runningSbxs.length}/${sandboxes.length}</span>
         </button>
         <button type="button" class="pill-tab ${activeView === 'create' ? 'active' : ''}" data-task-view="create">
-          ${icon('play', 13)} 新建执行任务
+          ${icon('play', 13)} 新建任务
         </button>
       </div>
       <div class="flex-row">
         <button type="button" class="btn" data-open-campaign-form="new" data-campaign-trigger="tester_report">
-          ${icon('upload', 14)} 导入测试报告发起优化
+          ${icon('upload', 14)} 导入测试报告
         </button>
         <button type="button" class="btn btn-primary" data-open-campaign-form="new" data-campaign-trigger="initial_onboarding">
-          ${icon('plus', 14)} 新建优化战役
+          ${icon('plus', 14)} 新建优化项目
         </button>
       </div>
     </div>
@@ -255,12 +255,12 @@ function renderCampaignOverview(ctx) {
     return `
       <div class="page-body">
         ${emptyState({
-          title: '尚未建立推理引擎优化战役',
-          description: '建议先创建一个「优化战役」：明确工程约束任务书（卡数、上下文长度、KV 池大小、是否启用焱融存储外置 Cache、SLO 红线），系统将自动计算这台机器的硬件物理极限（Roofline），并引导完成「能力校验 → 首次部署立基线 → 多轮本地 Git 迭代优化 → 人工验收签核」。',
+          title: '尚未创建推理引擎优化项目',
+          description: '先创建一个「优化项目」明确部署约束（卡数、上下文长度、KV 池、焱融外置 Cache、SLO 指标），系统将自动测算硬件物理极限（Roofline），并按「能力校验与首次基线 → 多轮迭代优化 → 人工验收签核 → 交付与代码回流」可视化推进。',
           actionHtml: `
             <div class="flex-row" style="gap:10px;justify-content:center;flex-wrap:wrap;">
-              <button type="button" class="btn btn-primary" data-open-campaign-form="new" data-campaign-trigger="initial_onboarding">${icon('plus', 14)} 创建首个优化战役（约束任务书 + 物理极限）</button>
-              <button type="button" class="btn" data-open-campaign-form="new" data-campaign-trigger="tester_report">${icon('upload', 14)} 从测试人员报告发起优化</button>
+              <button type="button" class="btn btn-primary" data-open-campaign-form="new" data-campaign-trigger="initial_onboarding">${icon('plus', 14)} 新建优化项目</button>
+              <button type="button" class="btn" data-open-campaign-form="new" data-campaign-trigger="tester_report">${icon('upload', 14)} 从测试报告创建项目</button>
               <button type="button" class="btn" data-task-view="create">${icon('play', 14)} 直接发起单次任务</button>
             </div>
           `,
@@ -295,10 +295,78 @@ function renderCampaignOverview(ctx) {
 
   const hasBaseline = Boolean(camp.baseline_receipt_id);
   const nextRoundNo = rounds.length + 1;
+  const campReceipts = receipts.filter((r) => r.campaignId === camp.id || r.id === camp.baseline_receipt_id || r.id === camp.best_receipt_id);
+  const pendingReviewRcp = campReceipts.find((r) => !r.signoff || r.signoff.status === 'pending');
+  const signedRcp = campReceipts.find((r) => r.signoff?.status === 'approved');
+  const optRounds = rounds.filter((r) => r.round_type !== 'onboarding_baseline');
+  const hasRunningRound = rounds.some((r) => r.decision === 'running') || tasks.some((t) => t.campaign_id === camp.id && (t.status === 'running' || t.status === 'queued'));
+
+  const flowNodes = [
+    {
+      step: '01',
+      title: '目标与部署约束',
+      state: 'done',
+      metric: `${camp.target_gpu_count}卡 ${camp.parallel_strategy || 'TP'} · ${Math.round((camp.target_context_len || 32768) / 1024)}K`,
+      sub: camp.external_cache_type !== 'none' ? (EXT_CACHE_LABELS[camp.external_cache_type] || '外置 KV') : '纯 HBM 显存',
+      actionHtml: `<button type="button" class="btn btn-sm" style="width:100%;justify-content:center;" data-open-campaign-form="${escapeHtml(camp.id)}">调整约束</button>`,
+    },
+    {
+      step: '02',
+      title: '校验与首次基线',
+      state: hasBaseline ? 'done' : (hasRunningRound ? 'active' : 'current'),
+      metric: hasBaseline ? `TPOT ${baseM.tpotMs ?? '—'}ms` : (hasRunningRound ? '执行中…' : '待首次部署'),
+      sub: hasBaseline ? `TTFT ${baseM.ttftMs ?? '—'}ms · 已锁基线` : '能力预检→自动部署立基线',
+      actionHtml: hasBaseline
+        ? `<button type="button" class="btn btn-sm" style="width:100%;justify-content:center;" data-open-receipt="${escapeHtml(camp.baseline_receipt_id)}">查看基线</button>`
+        : `<button type="button" class="btn btn-sm btn-primary" style="width:100%;justify-content:center;" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-mode="onboarding_baseline">立即执行</button>`,
+    },
+    {
+      step: '03',
+      title: '物理极限与对标',
+      state: 'done',
+      metric: `极限 ${dec.practicalTpotMs || '—'}ms`,
+      sub: competitors.length ? `已挂 ${competitors.length} 份测试/竞品报告` : '已算三道硬件墙',
+      actionHtml: `<button type="button" class="btn btn-sm" style="width:100%;justify-content:center;" data-open-competitor-form="${escapeHtml(camp.id)}">录入报告</button>`,
+    },
+    {
+      step: '04',
+      title: '多轮迭代优化',
+      state: signedRcp ? 'done' : (hasBaseline ? 'current' : 'todo'),
+      metric: `${optRounds.length} 轮 · MBU ${dec.mbuPct ?? '—'}%`,
+      sub: optRounds.length ? `当前最佳 ${curM.tpotMs ?? '—'}ms` : 'L1配置→L2缓存→L3算子→L4算法',
+      actionHtml: `<button type="button" class="btn btn-sm ${hasBaseline && !pendingReviewRcp ? 'btn-primary' : ''}" style="width:100%;justify-content:center;" data-open-round-form="${escapeHtml(camp.id)}">开启第 ${nextRoundNo} 轮</button>`,
+    },
+    {
+      step: '05',
+      title: '人工验收签核',
+      state: signedRcp ? 'done' : (pendingReviewRcp ? 'warning' : 'todo'),
+      metric: signedRcp ? '已签核通过' : (pendingReviewRcp ? '有报告待验收' : '等待候选版本'),
+      sub: signedRcp ? `里程碑 ${signedRcp.id.slice(0, 12)}` : '对比基线 + 沙箱真机实测',
+      actionHtml: pendingReviewRcp
+        ? `<button type="button" class="btn btn-sm btn-primary" style="width:100%;justify-content:center;" data-goto-review="${escapeHtml(pendingReviewRcp.id)}">去验收台</button>`
+        : `<button type="button" class="btn btn-sm" style="width:100%;justify-content:center;" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-mode="candidate_verify">发起验收</button>`,
+    },
+    {
+      step: '06',
+      title: '交付与代码回流',
+      state: signedRcp ? 'current' : 'todo',
+      metric: signedRcp ? '已解锁交付' : '签核后解锁',
+      sub: '客户镜像包 / 离线 Git Bundle',
+      actionHtml: `<button type="button" class="btn btn-sm ${signedRcp ? 'btn-primary' : ''}" style="width:100%;justify-content:center;" data-nav="releases">去交付中心</button>`,
+    },
+  ];
+
+  const statePalette = {
+    done: { border: 'var(--c-success)', bg: 'rgba(16,185,129,0.06)', badge: '已完成', tone: 'success' },
+    current: { border: 'var(--c-accent)', bg: 'rgba(37,99,235,0.07)', badge: '当前步骤', tone: 'navy' },
+    active: { border: 'var(--c-accent)', bg: 'rgba(37,99,235,0.07)', badge: '执行中', tone: 'navy' },
+    warning: { border: 'var(--c-warning)', bg: 'rgba(245,158,11,0.08)', badge: '待处理', tone: 'warning' },
+    todo: { border: 'var(--c-border)', bg: 'var(--c-surface-2)', badge: '待开始', tone: 'neutral' },
+  };
 
   return `
     <div class="page-body">
-      <!-- 战役选择器 -->
+      <!-- 项目切换条 -->
       <div class="flex-row" style="gap:8px;flex-wrap:wrap;margin-bottom:14px;">
         ${campaigns.map((c) => {
           const isAct = c.id === camp.id;
@@ -311,40 +379,81 @@ function renderCampaignOverview(ctx) {
         }).join('')}
       </div>
 
-      <!-- 1. 战役总览 & 工程约束任务书 (Optimization Charter) -->
+      <!-- 0. 端到端优化流程可视化图 -->
+      <div class="card-l2" style="margin-bottom:16px;">
+        <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+          <div>
+            <h3 class="card-title">优化推进流程（可视化状态与快捷入口）</h3>
+            <div class="card-subtitle">支持从任意节点查看进度、发起执行；人工退回或测试人员提交新报告时，自动回到第 04 步开启新一轮迭代</div>
+          </div>
+          <div class="flex-row" style="gap:6px;">
+            ${campStatus}
+            ${camp.trigger_source === 'tester_report' ? statusTag('测试报告驱动', 'warning', false) : neutralTag('首次接入优化')}
+          </div>
+        </div>
+        <div class="card-body">
+          <div style="display:flex;align-items:stretch;gap:6px;overflow-x:auto;padding-bottom:4px;">
+            ${flowNodes.map((n, idx) => {
+              const p = statePalette[n.state] || statePalette.todo;
+              return `
+                <div style="flex:1;min-width:162px;display:flex;flex-direction:column;justify-content:space-between;padding:11px 12px;border-radius:var(--r-md);border:1.5px solid ${p.border};background:${p.bg};">
+                  <div>
+                    <div class="flex-between" style="gap:4px;">
+                      <span class="font-mono text-xs" style="font-weight:700;color:var(--c-muted);">STEP ${n.step}</span>
+                      ${statusTag(p.badge, p.tone, n.state === 'active')}
+                    </div>
+                    <div style="font-size:13.5px;font-weight:700;margin-top:6px;color:var(--c-ink);">${escapeHtml(n.title)}</div>
+                    <div class="font-mono text-xs" style="font-weight:600;margin-top:5px;color:var(--c-ink);">${escapeHtml(n.metric)}</div>
+                    <div class="text-xs text-muted" style="margin-top:2px;line-height:1.4;">${escapeHtml(n.sub)}</div>
+                  </div>
+                  <div style="margin-top:10px;">${n.actionHtml}</div>
+                </div>
+                ${idx < flowNodes.length - 1 ? `
+                  <div style="display:flex;align-items:center;color:var(--c-subtle);flex-shrink:0;" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 5 7 7-7 7"/></svg>
+                  </div>
+                ` : ''}
+              `;
+            }).join('')}
+          </div>
+          <div class="flex-between" style="margin-top:10px;padding:7px 12px;border-radius:var(--r-md);background:var(--c-surface-2);border:1px dashed var(--c-border);font-size:12px;color:var(--c-muted);flex-wrap:wrap;gap:8px;">
+            <span>↺ <strong>多轮优化回环</strong>：人工验收退回、或阶段交付后测试人员提交新报告，均可基于当前里程碑继续开启 <strong>第 ${nextRoundNo} 轮</strong>（保留完整本地 Git 提交历史与回滚经验）。</span>
+            <span class="font-mono">本地分支：${escapeHtml(camp.evo_branch || '未绑定')}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- 1. 项目总览 & 优化目标与部署约束 -->
       <div class="card-l2" style="margin-bottom:16px;">
         <div class="card-header" style="flex-wrap:wrap;gap:10px;">
           <div>
             <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
-              <h2 class="card-title" style="font-size:17px;">${escapeHtml(camp.name)}</h2>
-              ${campStatus}
-              ${camp.trigger_source === 'tester_report' ? statusTag('测试报告驱动', 'warning', false) : neutralTag('首次接入优化')}
+              <h2 class="card-title" style="font-size:16px;">${escapeHtml(camp.name)} · 优化目标与部署约束</h2>
               ${camp.external_cache_type && camp.external_cache_type !== 'none' ? statusTag(EXT_CACHE_LABELS[camp.external_cache_type] || camp.external_cache_type, 'info', false) : ''}
             </div>
             <div class="card-subtitle" style="margin-top:4px;">
               算力机：<strong>${escapeHtml(camp.machine_name || camp.machine_id)}</strong>（${escapeHtml(hw.label || camp.machine_backend || '')}） ·
-              模型权重：<strong>${escapeHtml(camp.weight_name || camp.weight_id)}</strong>（${mp.weightGb || '—'} GB · ${mp.weightDtype || ''}） ·
-              ${camp.evo_branch ? `本地演化分支：<code class="font-mono">${escapeHtml(camp.evo_branch)}</code>` : '尚未绑定本地 Git 演化分支'}
+              模型权重：<strong>${escapeHtml(camp.weight_name || camp.weight_id)}</strong>（${mp.weightGb || '—'} GB · ${mp.weightDtype || ''}）
             </div>
           </div>
           <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
             ${!hasBaseline ? `
               <button type="button" class="btn btn-primary" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-mode="onboarding_baseline">
-                ${icon('play', 14)} ① 校验并首次部署立基线
+                ${icon('play', 14)} 校验并首次部署立基线
               </button>
             ` : `
               <button type="button" class="btn btn-primary" data-open-round-form="${escapeHtml(camp.id)}">
-                ${icon('plus', 14)} 开启 Round #${nextRoundNo} 优化
+                ${icon('plus', 14)} 开启第 ${nextRoundNo} 轮优化
               </button>
               <button type="button" class="btn" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-mode="candidate_verify">
-                ${icon('checkCircle', 14)} 发起正式回归验收
+                ${icon('checkCircle', 14)} 发起正式验收
               </button>
             `}
             <button type="button" class="btn" data-open-competitor-form="${escapeHtml(camp.id)}">
               ${icon('upload', 14)} 录入测试报告 / 竞品基线
             </button>
             <button type="button" class="btn" data-open-campaign-form="${escapeHtml(camp.id)}">
-              ${icon('edit', 14)} 编辑约束任务书
+              ${icon('edit', 14)} 编辑约束
             </button>
             <button type="button" class="btn btn-sm" style="color:var(--c-error);" data-confirm-delete="campaign:${escapeHtml(camp.id)}" data-delete-label="${escapeHtml(camp.name)}">
               ${icon('trash', 13)}
@@ -564,20 +673,20 @@ function renderCampaignOverview(ctx) {
         </div>
       </div>
 
-      <!-- 4. 多轮迭代优化时间线 (Round 1 .. N) & 失败经验库 -->
+      <!-- 4. 多轮迭代优化记录 & 回滚经验 -->
       <div class="card-l2">
         <div class="card-header">
           <div>
-            <h3 class="card-title">多轮优化迭代演进记录（Round 1 .. ${rounds.length || 1}）</h3>
-            <div class="card-subtitle">按 L1 配置 → L2 缓存/焱融存储 → L3 算子运行时 → L4 算法范式逐轮演进，支持无限多轮持续优化与死胡同留痕</div>
+            <h3 class="card-title">多轮优化迭代记录（共 ${rounds.length} 轮）</h3>
+            <div class="card-subtitle">按 L1 配置 → L2 缓存/焱融存储 → L3 算子运行时 → L4 算法范式逐轮演进，支持持续多轮迭代与无效方案留痕</div>
           </div>
           <div class="flex-row">
-            <button type="button" class="btn btn-primary btn-sm" data-open-round-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 开启 Round #${nextRoundNo}</button>
+            <button type="button" class="btn btn-primary btn-sm" data-open-round-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 开启第 ${nextRoundNo} 轮</button>
           </div>
         </div>
         ${rounds.length === 0 ? `
           <div class="card-body">
-            <div class="text-sm text-muted">尚未产生迭代记录。请先点击「① 校验并首次部署立基线」完成 Round #1 首次性能基线确认，或手动开启新一轮优化。</div>
+            <div class="text-sm text-muted">尚未产生迭代记录。请先点击上方流程中的「校验与首次基线 → 立即执行」完成第 1 轮基线确认，或手动开启新一轮优化。</div>
           </div>
         ` : `
           <div class="table-wrap">
@@ -600,14 +709,14 @@ function renderCampaignOverview(ctx) {
                   const linkedRcp = receipts.find((r) => r.id === rd.receipt_id);
                   return `
                     <tr>
-                      <td class="font-mono" style="font-weight:700;">#${rd.round_no}</td>
+                      <td class="font-mono" style="font-weight:700;">第 ${rd.round_no} 轮</td>
                       <td>
                         <div class="flex-row" style="gap:6px;">
                           ${neutralTag(rd.ladder_level || 'L1')}
                           <strong>${escapeHtml(rd.title)}</strong>
                         </div>
                         ${rd.hypothesis ? `<div class="text-xs text-muted" style="margin-top:3px;">假设：${escapeHtml(rd.hypothesis)}</div>` : ''}
-                        ${rd.dead_end_reason ? `<div class="text-xs" style="color:var(--c-error);margin-top:3px;">死胡同教训：${escapeHtml(rd.dead_end_reason)}</div>` : ''}
+                        ${rd.dead_end_reason ? `<div class="text-xs" style="color:var(--c-error);margin-top:3px;">回滚/无效原因：${escapeHtml(rd.dead_end_reason)}</div>` : ''}
                       </td>
                       <td class="font-mono text-xs">
                         ${rd.git_branch ? `<div>${escapeHtml(rd.git_branch)}</div>` : '<span class="text-subtle">未绑定</span>'}
@@ -627,7 +736,7 @@ function renderCampaignOverview(ctx) {
                           ` : ''}
                           ${rd.task_id ? `<button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(rd.task_id)}">日志</button>` : ''}
                           ${linkedRcp ? `<button type="button" class="btn btn-sm" data-goto-review="${escapeHtml(linkedRcp.id)}">验收台</button>` : ''}
-                          ${rd.decision !== 'reverted_dead_end' ? `<button type="button" class="btn btn-sm" data-mark-dead-end="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}">记死胡同</button>` : ''}
+                          ${rd.decision !== 'reverted_dead_end' ? `<button type="button" class="btn btn-sm" data-mark-dead-end="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}">标记回滚</button>` : ''}
                         </div>
                       </td>
                     </tr>
@@ -639,9 +748,9 @@ function renderCampaignOverview(ctx) {
         `}
         ${deadEnds.length ? `
           <div class="card-body" style="border-top:1px solid var(--c-border);background:rgba(239,68,68,0.03);">
-            <div class="text-xs" style="font-weight:700;color:var(--c-error);margin-bottom:6px;">失败经验库（Dead-End Memory · ${deadEnds.length} 条，避免工程师或 Agent 重复踩坑）</div>
+            <div class="text-xs" style="font-weight:700;color:var(--c-error);margin-bottom:6px;">无效方案与回滚记录（${deadEnds.length} 条，避免重复试错）</div>
             <ul style="margin:0;padding-left:18px;font-size:12px;color:var(--c-muted);line-height:1.6;">
-              ${deadEnds.map((de) => `<li><strong>Round #${de.round_no} (${escapeHtml(de.ladder_level)} · ${escapeHtml(de.title)})</strong>：${escapeHtml(de.dead_end_reason || de.hypothesis || '未通过门控或出现性能退化')}</li>`).join('')}
+              ${deadEnds.map((de) => `<li><strong>第 ${de.round_no} 轮 (${escapeHtml(de.ladder_level)} · ${escapeHtml(de.title)})</strong>：${escapeHtml(de.dead_end_reason || de.hypothesis || '未通过门控或出现性能退化')}</li>`).join('')}
             </ul>
           </div>
         ` : ''}
@@ -683,25 +792,25 @@ function renderTaskCreateSubpage(ctx) {
       <div class="flex-between" style="margin-bottom:14px;">
         <div>
           <h2 style="font-size:18px;font-weight:700;margin:0;">新建并启动执行任务</h2>
-          <div class="text-xs text-muted" style="margin-top:3px;">默认采用「能力校验 → 自动首次部署立基线」一体化流水线，绑定优化战役后自动透传约束任务书（卡数、上下文、焱融外置 Cache 等）。</div>
+          <div class="text-xs text-muted" style="margin-top:3px;">默认采用「能力校验 → 自动首次部署立基线」一体化流水线，关联优化项目后自动透传部署约束（卡数、上下文、焱融外置 Cache 等）。</div>
         </div>
         <div class="flex-row">
-          <button type="button" class="btn" data-close-task-create="1">返回战役总览</button>
+          <button type="button" class="btn" data-close-task-create="1">返回优化项目</button>
           <button type="button" class="btn btn-primary" data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>
         </div>
       </div>
 
       <div style="display:grid;grid-template-columns:minmax(0,2fr) minmax(300px,1fr);gap:16px;align-items:start;">
         <div style="display:flex;flex-direction:column;gap:14px;">
-          <!-- 1. 绑定优化战役 & 执行模式 -->
+          <!-- 1. 关联优化项目 & 执行模式 -->
           <div class="card-l2">
-            <div class="card-header"><h3 class="card-title">1. 选择执行阶段与关联优化战役</h3></div>
+            <div class="card-header"><h3 class="card-title">1. 选择执行阶段与关联优化项目</h3></div>
             <div class="card-body">
               ${campaigns.length ? `
                 <div class="field" style="margin-bottom:12px;">
-                  <label class="field-label">关联优化战役（自动注入约束任务书、基线与轮次记录）</label>
+                  <label class="field-label">关联优化项目（自动注入部署约束、基线与轮次记录）</label>
                   <select class="select" data-task-field="campaign_id">
-                    <option value="">不绑定战役（独立任务）</option>
+                    <option value="">不关联项目（独立任务）</option>
                     ${campaigns.map((c) => `<option value="${escapeHtml(c.id)}" ${f.campaign_id === c.id ? 'selected' : ''}>${escapeHtml(c.name)} (${escapeHtml(c.machine_name || '')} · ${c.target_gpu_count}卡 · ${Math.round((c.target_context_len || 32768) / 1024)}K)</option>`).join('')}
                   </select>
                 </div>
@@ -889,7 +998,7 @@ function renderTaskCreateSubpage(ctx) {
               ${!isOnlyPreflight ? `
                 <li>校验通过后自动分配空闲 GPU（${escapeHtml(f.gpu_indices || '0')}）拉起隔离沙箱${f.external_cache_type !== 'none' ? `并挂载 ${escapeHtml(EXT_CACHE_LABELS[f.external_cache_type])}` : ''}</li>
                 <li>执行 <code>evalith run --suite ${escapeHtml(f.suite_id)}</code>${f.baseline_receipt_id ? ' 对比基线' : ''}</li>
-                <li>真实 ReceiptV1 入库${selCamp ? `并回写战役「${escapeHtml(selCamp.name)}」及重算物理极限` : ''}${f.keep_sandbox_for_review ? '，保留沙箱直通人工验收台' : '，自动释放沙箱 GPU'}</li>
+                <li>真实 ReceiptV1 入库${selCamp ? `并回写优化项目「${escapeHtml(selCamp.name)}」及重算物理极限` : ''}${f.keep_sandbox_for_review ? '，保留沙箱直通人工验收台' : '，自动释放沙箱 GPU'}</li>
               ` : '<li>仅输出预检与 Day-0 判定结果，不占卡</li>'}
             </ol>
             <div style="border-top:1px solid var(--c-border);padding-top:10px;font-size:12px;color:var(--c-muted);">
@@ -959,14 +1068,14 @@ function renderTaskQueue(ctx) {
         </div>
         ${list.length === 0 ? emptyState({
           title: '暂无执行任务记录',
-          description: '在「优化战役与物理极限」中点击「① 校验并首次部署立基线」或新建执行任务即可开始真实执行。',
+          description: '在「优化项目」中点击「校验与首次基线」或新建执行任务即可开始真实执行。',
           actionHtml: `<button type="button" class="btn btn-primary" data-task-view="create">${icon('play', 14)} 新建执行任务</button>`,
         }) : `
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>任务名称 / 所属战役</th>
+                  <th>任务名称 / 所属项目</th>
                   <th>阶段与套件</th>
                   <th>机器 / 卡槽</th>
                   <th>状态与当前步骤</th>
@@ -981,7 +1090,7 @@ function renderTaskQueue(ctx) {
                     <tr>
                       <td>
                         <div style="font-weight:600;">${escapeHtml(t.name)}</div>
-                        <div class="text-xs text-subtle font-mono">${escapeHtml(t.id)}${camp ? ` · 战役：${escapeHtml(camp.name)}` : ''}</div>
+                        <div class="text-xs text-subtle font-mono">${escapeHtml(t.id)}${camp ? ` · 项目：${escapeHtml(camp.name)}` : ''}</div>
                       </td>
                       <td>
                         ${neutralTag(MODE_LABELS[t.task_mode] || t.task_mode)}
@@ -1027,7 +1136,7 @@ function renderSandboxesTab(ctx) {
         </div>
         ${sandboxes.length === 0 ? emptyState({
           title: '当前无受管沙箱容器',
-          description: '在优化战役中启动「校验 + 首次部署立基线」或「正式回归验收」时会自动拉起并托管受管沙箱。',
+          description: '在优化项目中启动「校验 + 首次部署立基线」或「正式回归验收」时会自动拉起并托管受管沙箱。',
           actionHtml: `<button type="button" class="btn btn-primary" data-open-sandbox-form="1">${icon('plus', 14)} 手动拉起沙箱</button>`,
         }) : `
           <div class="table-wrap">

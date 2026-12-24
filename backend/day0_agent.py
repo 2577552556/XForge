@@ -622,8 +622,15 @@ def _apply_and_validate(
 
     logs: list[str] = []
     written_py: list[str] = []
+    protected_files = {
+        "worker/xengine_worker/models/__init__.py",
+        "worker/xengine_worker/capabilities.py",
+    }
     for fobj in files:
         rel = fobj["path"]
+        if rel in protected_files:
+            logs.append(f"[PROTECTED SKIP] 跳过 AI 对核心文件 {rel} 的整文件覆写（由平台增量安全注入维护）")
+            continue
         b64 = base64.b64encode(fobj["content"].encode("utf-8")).decode("ascii")
         target_path = f"{xengine_dir}/{rel}"
         write_cmd = (
@@ -669,7 +676,12 @@ def _apply_and_validate(
             logs.append(f"[PATCH WARN] capabilities.py 自动注入失败：{err_p or out_p}")
 
     # Patch models/__init__.py __getattr__ so instantiate_step_runner can import the generated Runner class
-    model_py_files = [f for f in files if f["path"].startswith("worker/xengine_worker/models/") and f["path"].endswith(".py")]
+    model_py_files = [
+        f for f in files
+        if f["path"].startswith("worker/xengine_worker/models/")
+        and f["path"].endswith(".py")
+        and f["path"] != "worker/xengine_worker/models/__init__.py"
+    ]
     if runner_cls_name and model_py_files:
         mod_stem = Path(model_py_files[0]["path"]).stem
         init_path = f"{xengine_dir}/worker/xengine_worker/models/__init__.py"
@@ -726,6 +738,7 @@ def _apply_and_validate(
                     # Step C: Real container import + StepRunner interface verification
                     imp_code = (
                         f"import xengine_worker.models as m; "
+                        f"from xengine_worker.models import instantiate_step_runner, resolve_step_runner_spec; "
                         f"cls = getattr(m, {rcls!r}); "
                         f"missing = [k for k in ('launch','finish','execute','close') if not hasattr(cls, k)]; "
                         f"assert not missing, f'Missing required StepRunner methods: {{missing}}'; "

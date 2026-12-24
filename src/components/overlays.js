@@ -1463,10 +1463,11 @@ function buildTaskDetail(ctx, d) {
   const activeRun = day0Runs.find((r) => r.id === activeRunId) || null;
   const anyDay0Running = day0Runs.some((r) => ['queued', 'running'].includes(r.status));
 
+  const canAiRepair = blk.isDay0 || /沙箱启动失败|worker initialization failed|engine launch failed|Traceback|ImportError|AttributeError|RuntimeError/i.test(`${t.error_message || ''}\n${t.log_text || ''}`);
   const blockActionHtml = t.error_message ? `
     <div class="flex-row flex-wrap" style="gap:6px;">
-      ${blk.isDay0 ? `<button type="button" class="btn btn-sm btn-primary" data-open-day0-retry="${escapeHtml(t.id)}">${icon('sparkles', 13)} ${day0Runs.length ? '不达标 · 再次触发 AI 编写' : '立即触发 AI 编写 Runner'}</button>` : ''}
-      ${blk.isDay0 ? `<button type="button" class="btn btn-sm" data-open-day0-prompt="1">修改提示词</button>` : ''}
+      ${canAiRepair ? `<button type="button" class="btn btn-sm btn-primary" data-open-day0-retry="${escapeHtml(t.id)}">${icon('sparkles', 13)} ${day0Runs.length ? '不达标 · 再次触发 AI 编写' : (blk.isDay0 ? '立即触发 AI 编写 Runner' : '携带报错触发 AI 修复')}</button>` : ''}
+      ${canAiRepair ? `<button type="button" class="btn btn-sm" data-open-day0-prompt="1">修改提示词</button>` : ''}
       ${blk.isDay0 && t.campaign_id ? `<button type="button" class="btn btn-sm" data-jump-day0-round="${escapeHtml(t.id)}">${icon('plus', 13)} 发起 Day-0 适配轮次</button>` : ''}
       ${blk.isDay0 ? `<button type="button" class="btn btn-sm" data-jump-components="xengine">切换 XEngine 版本</button>` : ''}
       <button type="button" class="btn btn-sm" data-retry-task="${escapeHtml(t.id)}">调整参数重跑</button>

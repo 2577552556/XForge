@@ -643,19 +643,19 @@ class CampaignCreate(BaseModel):
     xengine_version_id: str = ""
     evalith_version_id: str = ""
     evolith_version_id: str = ""
-    target_gpu_count: int = Field(1, ge=1, le=64)
-    gpu_indices: str = "0"
-    parallel_strategy: str = Field("TP", pattern="^(TP|DP\\+TP|EP|PP\\+TP)$")
-    target_context_len: int = Field(32768, ge=1024, le=2097152)
+    target_gpu_count: int | None = Field(None, ge=1, le=64)
+    gpu_indices: str = ""
+    parallel_strategy: str | None = Field(None, pattern="^(TP|DP\\+TP|EP|PP\\+TP)$")
+    target_context_len: int | None = Field(None, ge=1024, le=2097152)
     kv_pool_gb: float | None = None
-    kv_cache_dtype: str = Field("bf16", pattern="^(bf16|fp16|fp8|int8|auto)$")
+    kv_cache_dtype: str | None = Field(None, pattern="^(bf16|fp16|fp8|int8|auto)$")
     external_cache_type: str = "none"
     external_cache_path: str = ""
     external_cache_gb: float | None = None
     external_cache_bw_gbps: float | None = None
     offload_config: dict[str, Any] = Field(default_factory=dict)
     sizing_config: dict[str, Any] = Field(default_factory=dict)
-    target_concurrency: int = Field(16, ge=1, le=4096)
+    target_concurrency: int | None = Field(None, ge=1, le=4096)
     slo_ttft_ms: float | None = None
     slo_tpot_ms: float | None = None
     slo_throughput_tps: float | None = None
@@ -3200,12 +3200,12 @@ def create_campaign(body: CampaignCreate) -> dict[str, Any]:
                 cid, body.name.strip(), body.trigger_source, body.machine_id, body.weight_id,
                 body.base_image_id.strip(), body.xengine_version_id.strip(),
                 body.evalith_version_id.strip(), body.evolith_version_id.strip(),
-                body.target_gpu_count, body.gpu_indices.strip() or "0", body.parallel_strategy,
-                body.target_context_len, body.kv_pool_gb, body.kv_cache_dtype,
+                body.target_gpu_count or 1, body.gpu_indices.strip(), body.parallel_strategy or "TP",
+                body.target_context_len or 32768, body.kv_pool_gb, body.kv_cache_dtype or "auto",
                 body.external_cache_type, body.external_cache_path.strip(),
                 body.external_cache_gb, body.external_cache_bw_gbps,
                 json.dumps(body.offload_config or {}, ensure_ascii=False),
-                json.dumps(body.sizing_config or {}, ensure_ascii=False), body.target_concurrency,
+                json.dumps(body.sizing_config or {}, ensure_ascii=False), body.target_concurrency or 16,
                 body.slo_ttft_ms, body.slo_tpot_ms, body.slo_throughput_tps,
                 body.charter_notes.strip(), json.dumps(competitors, ensure_ascii=False),
                 body.evo_repo_path.strip(), body.evo_branch.strip(), now, now,

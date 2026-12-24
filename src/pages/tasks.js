@@ -1664,10 +1664,11 @@ export function initCampaignForm(ctx, id = 'new', trigger = 'initial_onboarding'
     xengine_version_id: cvs.find((c) => c.component === 'xengine' && c.is_default)?.id || '',
     evalith_version_id: cvs.find((c) => c.component === 'evalith' && c.is_default)?.id || '',
     evolith_version_id: cvs.find((c) => c.component === 'evolith' && c.is_default)?.id || '',
-    target_gpu_count: 1,
-    parallel_strategy: 'TP',
-    target_context_len: 32768,
-    kv_cache_dtype: 'bf16',
+    // All optimization parameters default to null (unset = free to optimize)
+    target_gpu_count: null,
+    parallel_strategy: null,
+    target_context_len: null,
+    kv_cache_dtype: null,
     external_cache_type: 'none',
     external_cache_path: '',
     external_cache_gb: '',
@@ -1675,7 +1676,7 @@ export function initCampaignForm(ctx, id = 'new', trigger = 'initial_onboarding'
     offload_config: defaultOffloadConfig(null),
     sizing_config: defaultSizingConfig(null),
     sizingTier: 'basic',
-    target_concurrency: 16,
+    target_concurrency: null,
     charter_notes: '',
     evo_repo_path: '',
     evo_branch: '',
@@ -1758,7 +1759,7 @@ function renderCampaignFormSubpage(ctx) {
       <div class="subpage-header">
         <div>
           <h2 style="font-size:18px;font-weight:700;margin:0;">${isEdit ? `编辑优化项目 · ${escapeHtml(f.name)}` : '新建优化项目 · 推理部署资源预估与起始配置'}</h2>
-          <div class="text-xs text-muted" style="margin-top:3px;">基础模式仅需填 9 项核心起始条件，模型 9 项架构与机器硬件自动识别；右侧实时推算 6 项 GPU 显存分解、推荐卡数、并行策略与预估性能区间。</div>
+          <div class="text-xs text-muted" style="margin-top:3px;">仅算力机、模型权重与基础镜像为必选锚点；其余所有参数均默认不限定（留给优化阶段自由调优），点击即可锁定、再次点击取消。</div>
         </div>
         <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
           <div class="pill-tabs" role="tablist">
@@ -1868,43 +1869,43 @@ function renderCampaignFormSubpage(ctx) {
               <div class="eng-section-body flex-col" style="gap:14px;">
                 <div class="form-grid-2">
                   <div class="field-group">
-                    <label class="field-label">最大上下文长度</label>
+                    <label class="field-label"><span>最大上下文长度</span><span class="text-xs text-subtle">${f.target_context_len != null && f.target_context_len !== '' ? '已锁定' : '不限定 · 可调优'}</span></label>
                     <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
                       <div class="choice-pills">
                         ${[[8192, '8K'], [32768, '32K'], [65536, '64K'], [131072, '128K'], [262144, '256K']].map(([val, lbl]) => `
-                          <button type="button" class="choice-pill ${Number(f.target_context_len) === val ? 'is-selected' : ''}" data-pick-subform="campaign:target_context_len:${val}">${lbl}</button>
+                          <button type="button" class="choice-pill ${f.target_context_len != null && Number(f.target_context_len) === val ? 'is-selected' : ''}" data-pick-subform="campaign:target_context_len:${val}">${lbl}</button>
                         `).join('')}
                       </div>
-                      <input class="input-field font-mono" style="width:94px;height:32px;" type="number" value="${escapeHtml(String(f.target_context_len || 32768))}" data-subform="campaign" data-sub-field="target_context_len" />
+                      <input class="input-field font-mono" style="width:94px;height:32px;" type="number" placeholder="不限定" value="${f.target_context_len != null ? escapeHtml(String(f.target_context_len)) : ''}" data-subform="campaign" data-sub-field="target_context_len" />
                     </div>
                   </div>
                   <div class="field-group">
-                    <label class="field-label">目标并发数 (Concurrency)</label>
+                    <label class="field-label"><span>目标并发数</span><span class="text-xs text-subtle">${f.target_concurrency != null && f.target_concurrency !== '' ? '已锁定' : '不限定 · 可调优'}</span></label>
                     <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
                       <div class="choice-pills">
                         ${[1, 8, 16, 32, 64, 128].map((c) => `
-                          <button type="button" class="choice-pill ${Number(f.target_concurrency) === c ? 'is-selected' : ''}" data-pick-subform="campaign:target_concurrency:${c}">${c}</button>
+                          <button type="button" class="choice-pill ${f.target_concurrency != null && Number(f.target_concurrency) === c ? 'is-selected' : ''}" data-pick-subform="campaign:target_concurrency:${c}">${c}</button>
                         `).join('')}
                       </div>
-                      <input class="input-field font-mono" style="width:74px;height:32px;" type="number" value="${escapeHtml(String(f.target_concurrency || 16))}" data-subform="campaign" data-sub-field="target_concurrency" />
+                      <input class="input-field font-mono" style="width:74px;height:32px;" type="number" placeholder="不限定" value="${f.target_concurrency != null ? escapeHtml(String(f.target_concurrency)) : ''}" data-subform="campaign" data-sub-field="target_concurrency" />
                     </div>
                   </div>
                 </div>
 
                 <div class="form-grid-2">
                   <div class="field-group">
-                    <label class="field-label">平均输入 Token（影响 Prefill 计算量）</label>
+                    <label class="field-label"><span>平均输入 Token</span><span class="text-xs text-subtle">${s.avg_input_tokens != null ? '已锁定' : '不限定'}</span></label>
                     <div class="choice-pills">
                       ${[[1024, '1K'], [4096, '4K'], [8192, '8K'], [16384, '16K'], [32768, '32K']].map(([v, l]) => `
-                        <button type="button" class="choice-pill ${Number(s.avg_input_tokens) === v ? 'is-selected' : ''}" data-pick-sizing="avg_input_tokens:${v}">${l}</button>
+                        <button type="button" class="choice-pill ${s.avg_input_tokens != null && Number(s.avg_input_tokens) === v ? 'is-selected' : ''}" data-pick-sizing="avg_input_tokens:${v}">${l}</button>
                       `).join('')}
                     </div>
                   </div>
                   <div class="field-group">
-                    <label class="field-label">平均输出 Token（影响 Decode 长度）</label>
+                    <label class="field-label"><span>平均输出 Token</span><span class="text-xs text-subtle">${s.avg_output_tokens != null ? '已锁定' : '不限定'}</span></label>
                     <div class="choice-pills">
                       ${[[256, '256'], [512, '512'], [1024, '1K'], [2048, '2K'], [4096, '4K']].map(([v, l]) => `
-                        <button type="button" class="choice-pill ${Number(s.avg_output_tokens) === v ? 'is-selected' : ''}" data-pick-sizing="avg_output_tokens:${v}">${l}</button>
+                        <button type="button" class="choice-pill ${s.avg_output_tokens != null && Number(s.avg_output_tokens) === v ? 'is-selected' : ''}" data-pick-sizing="avg_output_tokens:${v}">${l}</button>
                       `).join('')}
                     </div>
                   </div>
@@ -1912,21 +1913,21 @@ function renderCampaignFormSubpage(ctx) {
 
                 <div class="form-grid-2">
                   <div class="field-group">
-                    <label class="field-label">请求到达速率 (QPS)</label>
+                    <label class="field-label"><span>请求到达速率 (QPS)</span><span class="text-xs text-subtle">${s.target_qps != null && s.target_qps !== '' ? '已锁定' : '不限定'}</span></label>
                     <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
                       <div class="choice-pills">
                         ${[1, 5, 10, 20, 50].map((q) => `
-                          <button type="button" class="choice-pill ${Number(s.target_qps) === q ? 'is-selected' : ''}" data-pick-sizing="target_qps:${q}">${q} QPS</button>
+                          <button type="button" class="choice-pill ${s.target_qps != null && Number(s.target_qps) === q ? 'is-selected' : ''}" data-pick-sizing="target_qps:${q}">${q} QPS</button>
                         `).join('')}
                       </div>
-                      <input class="input-field font-mono" style="width:74px;height:32px;" type="number" step="0.5" value="${escapeHtml(String(s.target_qps ?? 10))}" data-sizing-field="target_qps" />
+                      <input class="input-field font-mono" style="width:74px;height:32px;" type="number" step="0.5" placeholder="不限定" value="${s.target_qps != null ? escapeHtml(String(s.target_qps)) : ''}" data-sizing-field="target_qps" />
                     </div>
                   </div>
                   <div class="field-group">
-                    <label class="field-label">Prefix Cache 命中率预期</label>
+                    <label class="field-label"><span>Prefix Cache 命中率</span><span class="text-xs text-subtle">${s.prefix_cache_hit_rate != null ? '已锁定' : '不限定'}</span></label>
                     <div class="choice-pills">
                       ${[0, 30, 50, 70, 90].map((h) => `
-                        <button type="button" class="choice-pill ${Number(s.prefix_cache_hit_rate) === h ? 'is-selected' : ''}" data-pick-sizing="prefix_cache_hit_rate:${h}">${h}%</button>
+                        <button type="button" class="choice-pill ${s.prefix_cache_hit_rate != null && Number(s.prefix_cache_hit_rate) === h ? 'is-selected' : ''}" data-pick-sizing="prefix_cache_hit_rate:${h}">${h}%</button>
                       `).join('')}
                     </div>
                   </div>
@@ -1943,7 +1944,7 @@ function renderCampaignFormSubpage(ctx) {
               <div class="eng-section-body flex-col" style="gap:14px;">
                 <div class="form-grid-2">
                   <div class="field-group">
-                    <label class="field-label">部署卡数${getMachineProbe(selMachine)?.gpus?.length ? `（本机共 ${getMachineProbe(selMachine).gpus.length} 卡）` : ''}</label>
+                    <label class="field-label"><span>部署卡数${getMachineProbe(selMachine)?.gpus?.length ? `（本机共 ${getMachineProbe(selMachine).gpus.length} 卡）` : ''}</span><span class="text-xs text-subtle">${f.target_gpu_count != null && f.target_gpu_count !== '' ? '已锁定' : '不限定 · 按推荐'}</span></label>
                     <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
                       <div class="choice-pills">
                         ${(() => {
@@ -1952,14 +1953,14 @@ function renderCampaignFormSubpage(ctx) {
                           if (!opts.includes(totalG) && totalG > 0 && totalG <= 16) opts.push(totalG);
                           return opts;
                         })().map((n) => `
-                          <button type="button" class="choice-pill ${Number(f.target_gpu_count) === n ? 'is-selected' : ''}" data-pick-subform="campaign:target_gpu_count:${n}">${n} 卡</button>
+                          <button type="button" class="choice-pill ${f.target_gpu_count != null && Number(f.target_gpu_count) === n ? 'is-selected' : ''}" data-pick-subform="campaign:target_gpu_count:${n}">${n} 卡</button>
                         `).join('')}
                       </div>
-                      <input class="input-field font-mono" style="width:74px;height:32px;" type="number" min="1" max="${getMachineProbe(selMachine)?.gpus?.length || 64}" value="${escapeHtml(String(f.target_gpu_count || 1))}" data-subform="campaign" data-sub-field="target_gpu_count" />
+                      <input class="input-field font-mono" style="width:74px;height:32px;" type="number" min="1" max="${getMachineProbe(selMachine)?.gpus?.length || 64}" placeholder="不限定" value="${f.target_gpu_count != null ? escapeHtml(String(f.target_gpu_count)) : ''}" data-subform="campaign" data-sub-field="target_gpu_count" />
                     </div>
                   </div>
                   <div class="field-group">
-                    <label class="field-label">KV Cache 精度（独立于权重精度）</label>
+                    <label class="field-label"><span>KV Cache 精度</span><span class="text-xs text-subtle">${f.kv_cache_dtype ? '已锁定' : '不限定 · 可调优'}</span></label>
                     <div class="choice-pills">
                       ${['bf16', 'fp16', 'fp8', 'int8'].map((k) => `
                         <button type="button" class="choice-pill ${f.kv_cache_dtype === k ? 'is-selected' : ''}" data-pick-subform="campaign:kv_cache_dtype:${k}">${k.toUpperCase()}</button>
@@ -2047,35 +2048,35 @@ function renderCampaignFormSubpage(ctx) {
                     </div>
                   </div>
                   <div class="field-group">
-                    <label class="field-label">单机 / 跨节点</label>
+                    <label class="field-label"><span>单机 / 跨节点</span><span class="text-xs text-subtle">${s.multi_node != null ? '已锁定' : '不限定'}</span></label>
                     <div class="choice-pills">
-                      <button type="button" class="choice-pill ${!s.multi_node ? 'is-selected' : ''}" data-pick-sizing="multi_node:false">单机部署</button>
-                      <button type="button" class="choice-pill ${s.multi_node ? 'is-selected' : ''}" data-pick-sizing="multi_node:true">多机跨节点</button>
+                      <button type="button" class="choice-pill ${s.multi_node === false ? 'is-selected' : ''}" data-pick-sizing="multi_node:false">单机部署</button>
+                      <button type="button" class="choice-pill ${s.multi_node === true ? 'is-selected' : ''}" data-pick-sizing="multi_node:true">多机跨节点</button>
                     </div>
                   </div>
                 </div>
                 <div class="form-grid-3">
                   <div class="field-group">
-                    <label class="field-label">TP 张量并行</label>
+                    <label class="field-label"><span>TP 张量并行</span><span class="text-xs text-subtle">${s.tp_size != null ? '已锁定' : '不限定'}</span></label>
                     <div class="choice-pills">
                       ${[1, 2, 4, 8].map((n) => `
-                        <button type="button" class="choice-pill ${Number(s.tp_size || f.target_gpu_count) === n ? 'is-selected' : ''}" data-pick-sizing="tp_size:${n}">${n}</button>
+                        <button type="button" class="choice-pill ${s.tp_size != null && Number(s.tp_size) === n ? 'is-selected' : ''}" data-pick-sizing="tp_size:${n}">${n}</button>
                       `).join('')}
                     </div>
                   </div>
                   <div class="field-group">
-                    <label class="field-label">PP 流水线并行</label>
+                    <label class="field-label"><span>PP 流水线并行</span><span class="text-xs text-subtle">${s.pp_size != null ? '已锁定' : '不限定'}</span></label>
                     <div class="choice-pills">
                       ${[1, 2, 4].map((n) => `
-                        <button type="button" class="choice-pill ${Number(s.pp_size) === n ? 'is-selected' : ''}" data-pick-sizing="pp_size:${n}">${n}</button>
+                        <button type="button" class="choice-pill ${s.pp_size != null && Number(s.pp_size) === n ? 'is-selected' : ''}" data-pick-sizing="pp_size:${n}">${n}</button>
                       `).join('')}
                     </div>
                   </div>
                   <div class="field-group">
-                    <label class="field-label">DP 数据并行 / 副本数</label>
+                    <label class="field-label"><span>DP 数据并行</span><span class="text-xs text-subtle">${s.dp_size != null ? '已锁定' : '不限定'}</span></label>
                     <div class="choice-pills">
                       ${[1, 2, 4].map((n) => `
-                        <button type="button" class="choice-pill ${Number(s.dp_size) === n ? 'is-selected' : ''}" data-pick-sizing="dp_size:${n}">${n}</button>
+                        <button type="button" class="choice-pill ${s.dp_size != null && Number(s.dp_size) === n ? 'is-selected' : ''}" data-pick-sizing="dp_size:${n}">${n}</button>
                       `).join('')}
                     </div>
                   </div>
@@ -2097,11 +2098,15 @@ function renderCampaignFormSubpage(ctx) {
                   </div>
                 </div>
                 <div class="field-group">
-                  <label class="field-label">运行时优化开关（多选）</label>
+                  <label class="field-label"><span>运行时优化开关（三态点击：不限定 → 强制开启 ✓ → 强制关闭 ✕）</span></label>
                   <div class="choice-pills">
-                    ${[['enable_cuda_graph', 'CUDA Graph'], ['enable_chunked_prefill', 'Chunked Prefill'], ['enable_continuous_batching', 'Continuous Batching'], ['enable_prefix_caching', 'Prefix Caching']].map(([k, l]) => `
-                      <button type="button" class="choice-pill ${s[k] ? 'is-selected' : ''}" data-toggle-sizing="${k}">${s[k] ? '✓ ' : ''}${l}</button>
-                    `).join('')}
+                    ${[['enable_cuda_graph', 'CUDA Graph'], ['enable_chunked_prefill', 'Chunked Prefill'], ['enable_continuous_batching', 'Continuous Batching'], ['enable_prefix_caching', 'Prefix Caching']].map(([k, l]) => {
+                      const st = s[k];
+                      const cls = st === true ? 'is-selected' : '';
+                      const sty = st === false ? 'border-color:var(--c-error);color:var(--c-error-ink);background:var(--c-error-bg);' : '';
+                      const prefix = st === true ? '✓ ' : st === false ? '✕ 禁用 ' : '';
+                      return `<button type="button" class="choice-pill ${cls}" style="${sty}" data-toggle-sizing="${k}">${prefix}${l}</button>`;
+                    }).join('')}
                   </div>
                 </div>
                 <div class="form-grid-2">
@@ -2194,10 +2199,10 @@ function renderCampaignFormSubpage(ctx) {
                     </div>
                   </div>
                   <div class="field-group">
-                    <label class="field-label">投机解码 (Speculative Decoding / MTP)</label>
+                    <label class="field-label"><span>投机解码 (Speculative Decoding / MTP)</span><span class="text-xs text-subtle">${s.enable_speculative != null ? '已锁定' : '不限定'}</span></label>
                     <div class="choice-pills">
-                      <button type="button" class="choice-pill ${!s.enable_speculative ? 'is-selected' : ''}" data-pick-sizing="enable_speculative:false">关闭</button>
-                      <button type="button" class="choice-pill ${s.enable_speculative ? 'is-selected' : ''}" data-pick-sizing="enable_speculative:true">启用 (突破带宽墙)</button>
+                      <button type="button" class="choice-pill ${s.enable_speculative === false ? 'is-selected' : ''}" data-pick-sizing="enable_speculative:false">强制关闭</button>
+                      <button type="button" class="choice-pill ${s.enable_speculative === true ? 'is-selected' : ''}" data-pick-sizing="enable_speculative:true">强制启用</button>
                     </div>
                   </div>
                 </div>
@@ -2295,6 +2300,17 @@ function renderCampaignFormSubpage(ctx) {
                 ${renderLiveResourceBudget(ctx, selMachine, selWeight, f.target_gpu_count, f.offload_config)}
               </div>
             ` : ''}
+
+            <!-- 已锁定起始约束汇总（未选中的均为自由优化空间） -->
+            <div style="border-top:1px solid var(--c-border-light, var(--c-border));padding-top:10px;">
+              <div class="flex-between" style="margin-bottom:6px;">
+                <span class="text-xs" style="font-weight:600;color:var(--c-ink);">已锁定起始约束 (${sizing.lockedConstraints.length})</span>
+                <span class="text-xs text-subtle">其余均由优化阶段自由调优</span>
+              </div>
+              ${sizing.lockedConstraints.length
+                ? `<div class="flex-row" style="gap:5px;flex-wrap:wrap;">${sizing.lockedConstraints.map((c) => neutralTag(c)).join('')}</div>`
+                : `<div class="text-xs text-subtle">未锁定任何可调参数（右侧按推荐参考值估算）。</div>`}
+            </div>
 
             <!-- 风险与建议 -->
             ${sizing.risks.length ? `

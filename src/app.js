@@ -489,15 +489,19 @@ document.addEventListener('click', async (e) => {
       const raw = el.dataset.pickSizing.slice(idx + 1);
       const boolFields = new Set(['multi_node', 'enable_speculative']);
       const numFields = new Set(['avg_input_tokens', 'max_input_tokens', 'avg_output_tokens', 'max_output_tokens', 'target_qps', 'prefix_cache_hit_rate', 'tp_size', 'pp_size', 'dp_size', 'ep_size', 'cp_size', 'kv_block_size', 'network_bw_gbps', 'kv_transfer_concurrency', 'max_num_batched_tokens']);
-      ctx.ui.campaignForm.sizing_config[field] = boolFields.has(field)
+      const parsed = boolFields.has(field)
         ? (raw === 'true')
         : numFields.has(field) ? Number(raw) : raw;
+      // Clicking an already selected option unsets it back to null (free to optimize)
+      ctx.ui.campaignForm.sizing_config[field] = (ctx.ui.campaignForm.sizing_config[field] === parsed) ? null : parsed;
       renderPage();
       return;
     }
     if (el.dataset.toggleSizing && ctx.ui.campaignForm?.sizing_config) {
       const k = el.dataset.toggleSizing;
-      ctx.ui.campaignForm.sizing_config[k] = !ctx.ui.campaignForm.sizing_config[k];
+      const cur = ctx.ui.campaignForm.sizing_config[k];
+      // 3-state cycle: null (unset) -> true (force on) -> false (force off) -> null
+      ctx.ui.campaignForm.sizing_config[k] = cur === null || cur === undefined ? true : cur === true ? false : null;
       renderPage();
       return;
     }
@@ -1031,7 +1035,13 @@ document.addEventListener('click', async (e) => {
           : ctx.ui.roundForm;
       if (target) {
         const numericFields = new Set(['target_gpu_count', 'target_context_len', 'target_concurrency', 'context_len', 'concurrency', 'external_cache_gb']);
-        target[field] = numericFields.has(field) ? Number(val) : val;
+        const optionalToggleFields = new Set(['target_gpu_count', 'parallel_strategy', 'target_context_len', 'target_concurrency', 'kv_cache_dtype']);
+        const parsed = numericFields.has(field) ? Number(val) : val;
+        if (formKey === 'campaign' && optionalToggleFields.has(field) && target[field] === parsed) {
+          target[field] = null;
+        } else {
+          target[field] = parsed;
+        }
         if (formKey === 'campaign' && field === 'external_cache_type' && val !== 'none') {
           if (val === 'yanrong_yrcloudfile') target.external_cache_bw_gbps = target.external_cache_bw_gbps || 25;
           else if (val === 'dram_nvme') target.external_cache_bw_gbps = 12;
@@ -1184,19 +1194,19 @@ document.addEventListener('click', async (e) => {
         xengine_version_id: f.xengine_version_id || '',
         evalith_version_id: f.evalith_version_id || '',
         evolith_version_id: f.evolith_version_id || '',
-        target_gpu_count: Math.max(1, Number(f.target_gpu_count) || 1),
+        target_gpu_count: numOrNull(f.target_gpu_count),
         gpu_indices: '',
-        parallel_strategy: f.parallel_strategy || 'TP',
-        target_context_len: Math.max(1024, Number(f.target_context_len) || 32768),
+        parallel_strategy: f.parallel_strategy || null,
+        target_context_len: numOrNull(f.target_context_len),
         kv_pool_gb: null,
-        kv_cache_dtype: f.kv_cache_dtype || 'bf16',
+        kv_cache_dtype: f.kv_cache_dtype || null,
         external_cache_type: primaryExtType,
         external_cache_path: primaryExtPath,
         external_cache_gb: extSumGb > 0 ? extSumGb : null,
         external_cache_bw_gbps: cleanOffload.shared_storage.enabled ? cleanOffload.shared_storage.bw_gbps : null,
         offload_config: cleanOffload,
         sizing_config: f.sizing_config || {},
-        target_concurrency: Math.max(1, Number(f.target_concurrency) || 16),
+        target_concurrency: numOrNull(f.target_concurrency),
         slo_ttft_ms: null,
         slo_tpot_ms: null,
         slo_throughput_tps: null,

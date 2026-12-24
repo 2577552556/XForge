@@ -20,41 +20,39 @@ const GPU_SPEC_TABLE = [
 export function defaultSizingConfig(existing = null) {
   const s = existing?.sizing_config || {};
   return {
-    // Tier 1: Basic workload
-    avg_input_tokens: s.avg_input_tokens ?? 4096,
-    max_input_tokens: s.max_input_tokens ?? 16384,
-    avg_output_tokens: s.avg_output_tokens ?? 1024,
-    max_output_tokens: s.max_output_tokens ?? 4096,
-    target_qps: s.target_qps ?? 10,
-    prefix_cache_hit_rate: s.prefix_cache_hit_rate ?? 30,
-    // Tier 2: Precision, Parallelism, Engine, External Backend
-    weight_precision: s.weight_precision || 'auto',
-    weight_quant: s.weight_quant || 'none',
-    quant_granularity: s.quant_granularity || 'per_channel',
-    activation_dtype: s.activation_dtype || 'bf16',
+    // All optional dimensions default to null (unset = free to optimize)
+    avg_input_tokens: s.avg_input_tokens ?? null,
+    max_input_tokens: s.max_input_tokens ?? null,
+    avg_output_tokens: s.avg_output_tokens ?? null,
+    max_output_tokens: s.max_output_tokens ?? null,
+    target_qps: s.target_qps ?? null,
+    prefix_cache_hit_rate: s.prefix_cache_hit_rate ?? null,
+    weight_precision: s.weight_precision ?? null,
+    weight_quant: s.weight_quant ?? null,
+    quant_granularity: s.quant_granularity ?? null,
+    activation_dtype: s.activation_dtype ?? null,
     tp_size: s.tp_size ?? null,
-    pp_size: s.pp_size ?? 1,
-    dp_size: s.dp_size ?? 1,
-    ep_size: s.ep_size ?? 1,
-    cp_size: s.cp_size ?? 1,
-    replicas: s.replicas ?? 1,
-    multi_node: Boolean(s.multi_node),
-    attention_backend: s.attention_backend || 'auto',
-    enable_cuda_graph: s.enable_cuda_graph !== false,
-    enable_chunked_prefill: s.enable_chunked_prefill !== false,
-    enable_continuous_batching: s.enable_continuous_batching !== false,
-    enable_prefix_caching: s.enable_prefix_caching !== false,
-    external_kv_backend: s.external_kv_backend || 'native',
-    kv_migration_policy: s.kv_migration_policy || 'tiered',
-    // Tier 3: Expert
-    kv_block_size: s.kv_block_size ?? 16,
-    kv_transport: s.kv_transport || 'tcp',
-    network_bw_gbps: s.network_bw_gbps ?? 100,
-    eviction_policy: s.eviction_policy || 'lru',
-    kv_fetch_policy: s.kv_fetch_policy || 'on_demand',
-    kv_transfer_concurrency: s.kv_transfer_concurrency ?? 4,
-    enable_speculative: Boolean(s.enable_speculative),
-    max_num_batched_tokens: s.max_num_batched_tokens ?? 8192,
+    pp_size: s.pp_size ?? null,
+    dp_size: s.dp_size ?? null,
+    ep_size: s.ep_size ?? null,
+    cp_size: s.cp_size ?? null,
+    replicas: s.replicas ?? null,
+    multi_node: s.multi_node ?? null,
+    attention_backend: s.attention_backend ?? null,
+    enable_cuda_graph: s.enable_cuda_graph ?? null,
+    enable_chunked_prefill: s.enable_chunked_prefill ?? null,
+    enable_continuous_batching: s.enable_continuous_batching ?? null,
+    enable_prefix_caching: s.enable_prefix_caching ?? null,
+    external_kv_backend: s.external_kv_backend ?? null,
+    kv_migration_policy: s.kv_migration_policy ?? null,
+    kv_block_size: s.kv_block_size ?? null,
+    kv_transport: s.kv_transport ?? null,
+    network_bw_gbps: s.network_bw_gbps ?? null,
+    eviction_policy: s.eviction_policy ?? null,
+    kv_fetch_policy: s.kv_fetch_policy ?? null,
+    kv_transfer_concurrency: s.kv_transfer_concurrency ?? null,
+    enable_speculative: s.enable_speculative ?? null,
+    max_num_batched_tokens: s.max_num_batched_tokens ?? null,
   };
 }
 
@@ -305,8 +303,30 @@ export function computeLiveSizing(machine, weight, form, storageProbe = null) {
     risks.push(`Prefix Cache 命中率预期 ${(apcHit * 100).toFixed(0)}%，建议开启 CPU 内存或焱融共享存储卸载以保留更多复用前缀。`);
   }
 
+  // Collect explicitly locked constraints (everything else is free to optimize)
+  const lockedConstraints = [];
+  if (form?.target_gpu_count != null && form.target_gpu_count !== '') lockedConstraints.push(`${form.target_gpu_count}卡`);
+  if (form?.parallel_strategy) lockedConstraints.push(`并行:${form.parallel_strategy}`);
+  if (form?.target_context_len != null && form.target_context_len !== '') lockedConstraints.push(`上下文:${Math.round(Number(form.target_context_len) / 1024)}K`);
+  if (form?.target_concurrency != null && form.target_concurrency !== '') lockedConstraints.push(`并发:${form.target_concurrency}`);
+  if (form?.kv_cache_dtype) lockedConstraints.push(`KV:${String(form.kv_cache_dtype).toUpperCase()}`);
+  if (s.avg_input_tokens != null) lockedConstraints.push(`输入:${Math.round(s.avg_input_tokens / 1024)}K`);
+  if (s.avg_output_tokens != null) lockedConstraints.push(`输出:${s.avg_output_tokens}`);
+  if (s.target_qps != null && s.target_qps !== '') lockedConstraints.push(`${s.target_qps} QPS`);
+  if (s.prefix_cache_hit_rate != null) lockedConstraints.push(`APC:${s.prefix_cache_hit_rate}%`);
+  if (s.weight_quant) lockedConstraints.push(`量化:${s.weight_quant.toUpperCase()}`);
+  if (s.tp_size != null) lockedConstraints.push(`TP=${s.tp_size}`);
+  if (s.pp_size != null) lockedConstraints.push(`PP=${s.pp_size}`);
+  if (s.dp_size != null) lockedConstraints.push(`DP=${s.dp_size}`);
+  if (s.attention_backend) lockedConstraints.push(`Attn:${s.attention_backend}`);
+  if (s.external_kv_backend) lockedConstraints.push(`外置后端:${s.external_kv_backend}`);
+  if (oc.cpu_ram?.enabled) lockedConstraints.push(`CPU内存${oc.cpu_ram.quota_gb ? ` ${oc.cpu_ram.quota_gb}G` : ''}`);
+  if (oc.local_disk?.enabled) lockedConstraints.push(`本地磁盘${oc.local_disk.quota_gb ? ` ${oc.local_disk.quota_gb}G` : ''}`);
+  if (oc.shared_storage?.enabled) lockedConstraints.push(`共享存储${oc.shared_storage.quota_gb ? ` ${oc.shared_storage.quota_gb}G` : ''}`);
+
   return {
     status,
+    lockedConstraints,
     hw,
     arch,
     gpuCount,

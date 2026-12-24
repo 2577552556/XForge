@@ -240,6 +240,7 @@ def _load_campaigns(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         competitors = json.loads(d.pop("competitor_baselines_json", "[]") or "[]")
         d["competitor_baselines"] = competitors
         d["offload_config"] = json.loads(d.pop("offload_config_json", "{}") or "{}")
+        d["sizing_config"] = json.loads(d.pop("sizing_config_json", "{}") or "{}")
         rounds = []
         for rr in conn.execute(
             "SELECT * FROM campaign_rounds WHERE campaign_id = ? ORDER BY round_no ASC, created_at ASC",
@@ -653,6 +654,7 @@ class CampaignCreate(BaseModel):
     external_cache_gb: float | None = None
     external_cache_bw_gbps: float | None = None
     offload_config: dict[str, Any] = Field(default_factory=dict)
+    sizing_config: dict[str, Any] = Field(default_factory=dict)
     target_concurrency: int = Field(16, ge=1, le=4096)
     slo_ttft_ms: float | None = None
     slo_tpot_ms: float | None = None
@@ -682,6 +684,7 @@ class CampaignUpdate(BaseModel):
     external_cache_gb: float | None = None
     external_cache_bw_gbps: float | None = None
     offload_config: dict[str, Any] | None = None
+    sizing_config: dict[str, Any] | None = None
     target_concurrency: int | None = None
     slo_ttft_ms: float | None = None
     slo_tpot_ms: float | None = None
@@ -3188,10 +3191,10 @@ def create_campaign(body: CampaignCreate) -> dict[str, Any]:
              xengine_version_id, evalith_version_id, evolith_version_id,
              target_gpu_count, gpu_indices, parallel_strategy, target_context_len,
              kv_pool_gb, kv_cache_dtype, external_cache_type, external_cache_path,
-             external_cache_gb, external_cache_bw_gbps, offload_config_json, target_concurrency,
+             external_cache_gb, external_cache_bw_gbps, offload_config_json, sizing_config_json, target_concurrency,
              slo_ttft_ms, slo_tpot_ms, slo_throughput_tps, charter_notes,
              competitor_baselines_json, evo_repo_path, evo_branch, created_at, updated_at)
-            VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cid, body.name.strip(), body.trigger_source, body.machine_id, body.weight_id,
@@ -3201,7 +3204,8 @@ def create_campaign(body: CampaignCreate) -> dict[str, Any]:
                 body.target_context_len, body.kv_pool_gb, body.kv_cache_dtype,
                 body.external_cache_type, body.external_cache_path.strip(),
                 body.external_cache_gb, body.external_cache_bw_gbps,
-                json.dumps(body.offload_config or {}, ensure_ascii=False), body.target_concurrency,
+                json.dumps(body.offload_config or {}, ensure_ascii=False),
+                json.dumps(body.sizing_config or {}, ensure_ascii=False), body.target_concurrency,
                 body.slo_ttft_ms, body.slo_tpot_ms, body.slo_throughput_tps,
                 body.charter_notes.strip(), json.dumps(competitors, ensure_ascii=False),
                 body.evo_repo_path.strip(), body.evo_branch.strip(), now, now,
@@ -3226,6 +3230,8 @@ def update_campaign(campaign_id: str, body: CampaignUpdate) -> dict[str, Any]:
         if updates:
             if "offload_config" in updates:
                 updates["offload_config_json"] = json.dumps(updates.pop("offload_config") or {}, ensure_ascii=False)
+            if "sizing_config" in updates:
+                updates["sizing_config_json"] = json.dumps(updates.pop("sizing_config") or {}, ensure_ascii=False)
             updates["updated_at"] = now
             cols = ", ".join(f"{k} = ?" for k in updates.keys())
             conn.execute(f"UPDATE optimization_campaigns SET {cols} WHERE id = ?", (*updates.values(), campaign_id))
@@ -3350,6 +3356,8 @@ def update_campaign_round(campaign_id: str, round_id: str, body: CampaignRoundUp
         if updates:
             if "offload_config" in updates:
                 updates["offload_config_json"] = json.dumps(updates.pop("offload_config") or {}, ensure_ascii=False)
+            if "sizing_config" in updates:
+                updates["sizing_config_json"] = json.dumps(updates.pop("sizing_config") or {}, ensure_ascii=False)
             updates["updated_at"] = now
             cols = ", ".join(f"{k} = ?" for k in updates.keys())
             conn.execute(f"UPDATE campaign_rounds SET {cols} WHERE id = ?", (*updates.values(), round_id))

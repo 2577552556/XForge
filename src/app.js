@@ -340,7 +340,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-pick-sizing-tier],[data-pick-sizing],[data-toggle-sizing],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -476,6 +476,29 @@ document.addEventListener('click', async (e) => {
         oc[tier][field] = (field === 'quota_gb' || field === 'bw_gbps') ? Number(val) : val;
         renderPage();
       }
+      return;
+    }
+    if (el.dataset.pickSizingTier && ctx.ui.campaignForm) {
+      ctx.ui.campaignForm.sizingTier = el.dataset.pickSizingTier;
+      renderPage();
+      return;
+    }
+    if (el.dataset.pickSizing && ctx.ui.campaignForm?.sizing_config) {
+      const idx = el.dataset.pickSizing.indexOf(':');
+      const field = el.dataset.pickSizing.slice(0, idx);
+      const raw = el.dataset.pickSizing.slice(idx + 1);
+      const boolFields = new Set(['multi_node', 'enable_speculative']);
+      const numFields = new Set(['avg_input_tokens', 'max_input_tokens', 'avg_output_tokens', 'max_output_tokens', 'target_qps', 'prefix_cache_hit_rate', 'tp_size', 'pp_size', 'dp_size', 'ep_size', 'cp_size', 'kv_block_size', 'network_bw_gbps', 'kv_transfer_concurrency', 'max_num_batched_tokens']);
+      ctx.ui.campaignForm.sizing_config[field] = boolFields.has(field)
+        ? (raw === 'true')
+        : numFields.has(field) ? Number(raw) : raw;
+      renderPage();
+      return;
+    }
+    if (el.dataset.toggleSizing && ctx.ui.campaignForm?.sizing_config) {
+      const k = el.dataset.toggleSizing;
+      ctx.ui.campaignForm.sizing_config[k] = !ctx.ui.campaignForm.sizing_config[k];
+      renderPage();
       return;
     }
     if (el.dataset.pickTierMount && ctx.ui.campaignForm) {
@@ -1172,6 +1195,7 @@ document.addEventListener('click', async (e) => {
         external_cache_gb: extSumGb > 0 ? extSumGb : null,
         external_cache_bw_gbps: cleanOffload.shared_storage.enabled ? cleanOffload.shared_storage.bw_gbps : null,
         offload_config: cleanOffload,
+        sizing_config: f.sizing_config || {},
         target_concurrency: Math.max(1, Number(f.target_concurrency) || 16),
         slo_ttft_ms: null,
         slo_tpot_ms: null,
@@ -1865,6 +1889,9 @@ document.addEventListener('input', (e) => {
     ctx.ui.taskForm[t.dataset.taskField] = t.value;
     if (t.dataset.taskField === 'name') ctx.ui.taskForm.nameTouched = true;
   }
+  if (t.dataset.sizingField && ctx.ui.campaignForm?.sizing_config) {
+    ctx.ui.campaignForm.sizing_config[t.dataset.sizingField] = Number(t.value) || t.value;
+  }
   if (t.dataset.offloadField && ctx.ui.campaignForm?.offload_config) {
     const [tier, field] = t.dataset.offloadField.split(':');
     if (ctx.ui.campaignForm.offload_config[tier]) {
@@ -1967,6 +1994,11 @@ document.addEventListener('change', async (e) => {
     }
     if (t.dataset.taskCheck && ctx.ui.taskForm) {
       ctx.ui.taskForm[t.dataset.taskCheck] = t.checked;
+      renderPage();
+      return;
+    }
+    if (t.dataset.sizingField && ctx.ui.campaignForm?.sizing_config) {
+      ctx.ui.campaignForm.sizing_config[t.dataset.sizingField] = Number(t.value) || t.value;
       renderPage();
       return;
     }

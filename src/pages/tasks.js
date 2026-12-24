@@ -8,6 +8,7 @@ import {
   neutralTag,
   statusTag,
 } from '../components/primitives.js';
+import { computeLiveSizing, defaultSizingConfig } from '../data/sizingEngine.js';
 
 const MODE_LABELS = {
   onboarding_baseline: '① 校验 + 首次部署立基线',
@@ -1639,6 +1640,8 @@ export function initCampaignForm(ctx, id = 'new', trigger = 'initial_onboarding'
       external_cache_gb: existing.external_cache_gb ?? '',
       external_cache_bw_gbps: existing.external_cache_bw_gbps ?? 25,
       offload_config: defaultOffloadConfig(existing),
+      sizing_config: defaultSizingConfig(existing),
+      sizingTier: 'basic',
       target_concurrency: existing.target_concurrency || 16,
       slo_ttft_ms: existing.slo_ttft_ms ?? '',
       slo_tpot_ms: existing.slo_tpot_ms ?? '',
@@ -1670,6 +1673,8 @@ export function initCampaignForm(ctx, id = 'new', trigger = 'initial_onboarding'
     external_cache_gb: '',
     external_cache_bw_gbps: 25,
     offload_config: defaultOffloadConfig(null),
+    sizing_config: defaultSizingConfig(null),
+    sizingTier: 'basic',
     target_concurrency: 16,
     charter_notes: '',
     evo_repo_path: '',
@@ -1713,6 +1718,10 @@ export function initRoundForm(ctx, campaignId) {
 function renderCampaignFormSubpage(ctx) {
   const f = ctx.ui.campaignForm || initCampaignForm(ctx);
   ctx.ui.campaignForm = f;
+  if (!f.offload_config) f.offload_config = defaultOffloadConfig(null);
+  if (!f.sizing_config) f.sizing_config = defaultSizingConfig(null);
+  const tier = f.sizingTier || 'basic';
+  const s = f.sizing_config;
   const isEdit = f.editId && f.editId !== 'new';
   const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
   const weights = ctx.data.weights || [];
@@ -1721,6 +1730,14 @@ function renderCampaignFormSubpage(ctx) {
   const mWeights = weights.filter((w) => !f.machine_id || w.machine_id === f.machine_id);
   const weightOpts = mWeights.length ? mWeights : weights;
   const selWeight = weights.find((w) => w.id === f.weight_id);
+  const storageProbe = selMachine ? (ctx.ui.storageProbes || {})[selMachine.id] : null;
+
+  // Real-time 6-term GPU memory & inference sizing calculation
+  const sizing = computeLiveSizing(selMachine, selWeight, f, storageProbe);
+  const arch = sizing.arch;
+  const mb = sizing.memBreakdown;
+  const rec = sizing.recommendation;
+  const perf = sizing.perfEstimate;
 
   const triggers = [
     { id: 'initial_onboarding', title: '首次接入部署与基线优化', desc: '先校验能力并完成首次部署立基线，再按物理极限逐轮优化' },
@@ -1728,221 +1745,563 @@ function renderCampaignFormSubpage(ctx) {
     { id: 'review_rejection', title: '验收退回持续优化', desc: '基于验收退回的问题单与复现场景继续多轮调优' },
   ];
 
-  const extCaches = [
-    { id: 'none', title: '纯 GPU HBM 显存', desc: '不依赖外置存储，适合中小上下文与低并发' },
-    { id: 'yanrong_yrcloudfile', title: '焱融存储 (YRCloudFile)', desc: '外置高性能分布式 KV 池，突破显存容量墙并大幅降低 APC 命中 TTFT' },
-    { id: 'dram_nvme', title: '主机 DRAM + NVMe', desc: '利用宿主机内存与本地 NVMe 做分级卸载' },
-    { id: 'custom', title: '自定义外置共享存储', desc: '挂载其他 NAS / 并行文件系统目录作为 KV 池' },
-  ];
+  const statusMeta = sizing.status === 'error'
+    ? { label: '超出当前硬件极限', tone: 'error' }
+    : sizing.status === 'warn'
+      ? { label: '显存/容量偏紧，存在风险', tone: 'warning' }
+      : { label: '当前硬件满足部署要求', tone: 'success' };
+
+  const segPct = (v) => Math.min(100, (v / Math.max(1, sizing.vramPerGpu)) * 100).toFixed(1);
 
   return `
     <div class="page-body">
       <div class="subpage-header">
         <div>
-          <h2 style="font-size:18px;font-weight:700;margin:0;">${isEdit ? `编辑优化项目与约束 · ${escapeHtml(f.name)}` : '新建优化项目（目标与部署约束）'}</h2>
-          <div class="text-xs text-muted" style="margin-top:3px;">设定硬性部署约束与外置缓存策略后，系统将自动计算这台算力机的硬件物理极限（Roofline）并生成逼近/突破路径。</div>
+          <h2 style="font-size:18px;font-weight:700;margin:0;">${isEdit ? `编辑优化项目 · ${escapeHtml(f.name)}` : '新建优化项目 · 推理部署资源预估与起始配置'}</h2>
+          <div class="text-xs text-muted" style="margin-top:3px;">基础模式仅需填 9 项核心起始条件，模型 9 项架构与机器硬件自动识别；右侧实时推算 6 项 GPU 显存分解、推荐卡数、并行策略与预估性能区间。</div>
         </div>
-        <div class="flex-row">
-          <button type="button" class="btn" data-task-view="campaigns">返回优化项目</button>
-          <button type="button" class="btn btn-primary" data-submit-campaign="${isEdit ? escapeHtml(f.editId) : 'new'}">${isEdit ? '保存约束并重算物理极限' : '创建优化项目并测算物理极限'}</button>
+        <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
+          <div class="pill-tabs" role="tablist">
+            <button type="button" class="pill-tab ${tier === 'basic' ? 'active' : ''}" data-pick-sizing-tier="basic">基础配置（推荐）</button>
+            <button type="button" class="pill-tab ${tier === 'advanced' ? 'active' : ''}" data-pick-sizing-tier="advanced">高级配置</button>
+            <button type="button" class="pill-tab ${tier === 'expert' ? 'active' : ''}" data-pick-sizing-tier="expert">专家配置</button>
+          </div>
+          <button type="button" class="btn" data-task-view="campaigns">返回</button>
+          <button type="button" class="btn btn-primary" data-submit-campaign="${isEdit ? escapeHtml(f.editId) : 'new'}">${isEdit ? '保存项目' : '创建优化项目'}</button>
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:minmax(0,2.1fr) minmax(290px,0.9fr);gap:16px;align-items:start;">
+      <div style="display:grid;grid-template-columns:minmax(0,1.95fr) minmax(330px,1.05fr);gap:18px;align-items:start;">
+        <!-- 左栏：三级渐进式配置 -->
         <div class="flex-col" style="gap:16px;">
-          <!-- 1. 触发来源与目标资产 -->
-          <div class="form-section-card">
-            <div class="form-section-head">
-              <div class="form-section-title"><span class="form-section-num">1</span> 优化触发来源与目标资产</div>
-              <span class="form-section-sub">点击卡片直接选择</span>
+          ${tier === 'basic' ? `
+            <!-- 基础配置 1：目标资产与自动解析模型架构 -->
+            <div class="eng-section">
+              <div class="eng-section-head">
+                <div class="form-section-title"><span class="form-section-num">1</span> 目标算力机、模型与运行镜像</div>
+                <span class="form-section-sub">模型 9 项架构参数自动读取，无需手填</span>
+              </div>
+              <div class="eng-section-body flex-col" style="gap:14px;">
+                <div class="field-group">
+                  <label class="field-label">优化项目名称 *</label>
+                  <input class="input-field" type="text" value="${escapeHtml(f.name || '')}" placeholder="例如：MiMo-V2.6-Distill-Qwen-9B 性能优化" data-subform="campaign" data-sub-field="name" />
+                </div>
+
+                ${!isEdit ? `
+                  <div class="field-group">
+                    <label class="field-label">触发来源</label>
+                    <div class="choice-grid-3">
+                      ${triggers.map((tr) => `
+                        <button type="button" class="choice-card ${f.trigger_source === tr.id ? 'is-selected' : ''}" data-pick-subform="campaign:trigger_source:${tr.id}">
+                          <div class="choice-card-title">${escapeHtml(tr.title)}</div>
+                          <div class="choice-card-desc">${escapeHtml(tr.desc)}</div>
+                        </button>
+                      `).join('')}
+                    </div>
+                  </div>
+                ` : ''}
+
+                <div class="field-group">
+                  <label class="field-label">目标算力机器 *</label>
+                  <div class="choice-grid-3">
+                    ${machines.map((m) => {
+                      const sel = f.machine_id === m.id;
+                      const gpus = getMachineProbe(m)?.gpus || [];
+                      const freeCnt = gpus.filter((g) => (g.memUsedMiB || 0) < 4096).length;
+                      return `
+                        <button type="button" class="choice-card ${sel ? 'is-selected' : ''}" ${isEdit ? 'disabled' : ''} data-pick-subform="campaign:machine_id:${escapeHtml(m.id)}">
+                          <div class="choice-card-title"><span>${escapeHtml(m.name)}</span><span class="font-mono text-xs">${escapeHtml(m.backend)}</span></div>
+                          <div class="choice-card-desc">${gpus.length ? `${gpus.length} 卡 · ${freeCnt} 卡空闲` : escapeHtml(m.hardware_summary || '算力节点')}</div>
+                        </button>
+                      `;
+                    }).join('')}
+                  </div>
+                </div>
+
+                ${renderMachineHardwarePanel(ctx, selMachine, f.target_gpu_count)}
+
+                <div class="field-group">
+                  <label class="field-label">目标模型权重 *</label>
+                  <div class="choice-pills">
+                    ${weightOpts.map((w) => `
+                      <button type="button" class="choice-pill ${f.weight_id === w.id ? 'is-selected' : ''}" ${isEdit ? 'disabled' : ''} data-pick-subform="campaign:weight_id:${escapeHtml(w.id)}">${escapeHtml(w.name)}</button>
+                    `).join('')}
+                  </div>
+                </div>
+
+                <!-- 自动识别的 9 项模型架构只读条 -->
+                <div class="eng-soft-block">
+                  <div class="flex-between" style="margin-bottom:6px;flex-wrap:wrap;gap:6px;">
+                    <span class="text-xs" style="font-weight:600;color:var(--c-ink);">自动识别模型特征（${arch.hasInspected ? '已解析 config.json' : '按名称估算'}）</span>
+                    <div class="flex-row" style="gap:6px;">
+                      ${statusTag(arch.archKind, 'info', false)}
+                      ${arch.isMultimodal ? neutralTag('多模态') : neutralTag('纯文本')}
+                    </div>
+                  </div>
+                  <div class="flex-row" style="gap:14px;flex-wrap:wrap;font-size:11.5px;color:var(--c-ink-2);font-family:var(--f-mono);">
+                    <span>规模 ${arch.paramsB}B${arch.isMoe ? ` (激活 ${arch.activeParamsB}B · ${arch.numExperts}E/Top${arch.expertsTopK})` : ''}</span>
+                    <span>权重 ~${arch.baseWeightGb}GB (${escapeHtml(arch.dtypeRaw)})</span>
+                    <span>${arch.numLayers} 层 · H=${arch.hiddenSize}</span>
+                    <span>Heads ${arch.numHeads} / KV ${arch.numKvHeads} · Dim ${arch.headDim}</span>
+                    ${arch.isMla ? `<span>MLA kv_lora=${arch.kvLoraRank}</span>` : ''}
+                    <span>KV ~${sizing.kvPer1kMb} MB / 1K tok</span>
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label class="field-label">基础运行镜像</label>
+                  <div class="choice-pills">
+                    ${images.map((i) => `
+                      <button type="button" class="choice-pill ${f.base_image_id === i.id ? 'is-selected' : ''}" data-pick-subform="campaign:base_image_id:${escapeHtml(i.id)}">${escapeHtml(i.name)}</button>
+                    `).join('')}
+                  </div>
+                </div>
+              </div>
             </div>
 
-            <div class="field-group">
-              <label class="field-label">优化项目名称 *</label>
-              <input class="input-field" type="text" value="${escapeHtml(f.name || '')}" placeholder="例如：MiMo-V2.6-Distill-Qwen-9B 性能优化" data-subform="campaign" data-sub-field="name" />
+            <!-- 基础配置 2：推理负载特征 -->
+            <div class="eng-section">
+              <div class="eng-section-head">
+                <div class="form-section-title"><span class="form-section-num">2</span> 推理负载特征</div>
+                <span class="form-section-sub">并发数决定活跃 KV，QPS 与输入/输出长度决定算力与延迟</span>
+              </div>
+              <div class="eng-section-body flex-col" style="gap:14px;">
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label">最大上下文长度</label>
+                    <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
+                      <div class="choice-pills">
+                        ${[[8192, '8K'], [32768, '32K'], [65536, '64K'], [131072, '128K'], [262144, '256K']].map(([val, lbl]) => `
+                          <button type="button" class="choice-pill ${Number(f.target_context_len) === val ? 'is-selected' : ''}" data-pick-subform="campaign:target_context_len:${val}">${lbl}</button>
+                        `).join('')}
+                      </div>
+                      <input class="input-field font-mono" style="width:94px;height:32px;" type="number" value="${escapeHtml(String(f.target_context_len || 32768))}" data-subform="campaign" data-sub-field="target_context_len" />
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">目标并发数 (Concurrency)</label>
+                    <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
+                      <div class="choice-pills">
+                        ${[1, 8, 16, 32, 64, 128].map((c) => `
+                          <button type="button" class="choice-pill ${Number(f.target_concurrency) === c ? 'is-selected' : ''}" data-pick-subform="campaign:target_concurrency:${c}">${c}</button>
+                        `).join('')}
+                      </div>
+                      <input class="input-field font-mono" style="width:74px;height:32px;" type="number" value="${escapeHtml(String(f.target_concurrency || 16))}" data-subform="campaign" data-sub-field="target_concurrency" />
+                    </div>
+                  </div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label">平均输入 Token（影响 Prefill 计算量）</label>
+                    <div class="choice-pills">
+                      ${[[1024, '1K'], [4096, '4K'], [8192, '8K'], [16384, '16K'], [32768, '32K']].map(([v, l]) => `
+                        <button type="button" class="choice-pill ${Number(s.avg_input_tokens) === v ? 'is-selected' : ''}" data-pick-sizing="avg_input_tokens:${v}">${l}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">平均输出 Token（影响 Decode 长度）</label>
+                    <div class="choice-pills">
+                      ${[[256, '256'], [512, '512'], [1024, '1K'], [2048, '2K'], [4096, '4K']].map(([v, l]) => `
+                        <button type="button" class="choice-pill ${Number(s.avg_output_tokens) === v ? 'is-selected' : ''}" data-pick-sizing="avg_output_tokens:${v}">${l}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label">请求到达速率 (QPS)</label>
+                    <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
+                      <div class="choice-pills">
+                        ${[1, 5, 10, 20, 50].map((q) => `
+                          <button type="button" class="choice-pill ${Number(s.target_qps) === q ? 'is-selected' : ''}" data-pick-sizing="target_qps:${q}">${q} QPS</button>
+                        `).join('')}
+                      </div>
+                      <input class="input-field font-mono" style="width:74px;height:32px;" type="number" step="0.5" value="${escapeHtml(String(s.target_qps ?? 10))}" data-sizing-field="target_qps" />
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">Prefix Cache 命中率预期</label>
+                    <div class="choice-pills">
+                      ${[0, 30, 50, 70, 90].map((h) => `
+                        <button type="button" class="choice-pill ${Number(s.prefix_cache_hit_rate) === h ? 'is-selected' : ''}" data-pick-sizing="prefix_cache_hit_rate:${h}">${h}%</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
 
-            ${!isEdit ? `
-              <div class="field-group">
-                <label class="field-label">触发来源</label>
-                <div class="choice-grid-3">
-                  ${triggers.map((tr) => `
-                    <button type="button" class="choice-card ${f.trigger_source === tr.id ? 'is-selected' : ''}" data-pick-subform="campaign:trigger_source:${tr.id}">
-                      <div class="choice-card-title">${escapeHtml(tr.title)}</div>
-                      <div class="choice-card-desc">${escapeHtml(tr.desc)}</div>
-                    </button>
-                  `).join('')}
+            <!-- 基础配置 3：部署卡数、KV 精度与分级外置卸载 -->
+            <div class="eng-section">
+              <div class="eng-section-head">
+                <div class="form-section-title"><span class="form-section-num">3</span> 部署卡数、KV 精度与分级卸载挂载</div>
+                <span class="form-section-sub">外置 KV 扩展复用容量，但不替代 GPU 活跃 KV</span>
+              </div>
+              <div class="eng-section-body flex-col" style="gap:14px;">
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label">部署卡数${getMachineProbe(selMachine)?.gpus?.length ? `（本机共 ${getMachineProbe(selMachine).gpus.length} 卡）` : ''}</label>
+                    <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
+                      <div class="choice-pills">
+                        ${(() => {
+                          const totalG = getMachineProbe(selMachine)?.gpus?.length || 8;
+                          const opts = [1, 2, 4, 8].filter((n) => n <= totalG);
+                          if (!opts.includes(totalG) && totalG > 0 && totalG <= 16) opts.push(totalG);
+                          return opts;
+                        })().map((n) => `
+                          <button type="button" class="choice-pill ${Number(f.target_gpu_count) === n ? 'is-selected' : ''}" data-pick-subform="campaign:target_gpu_count:${n}">${n} 卡</button>
+                        `).join('')}
+                      </div>
+                      <input class="input-field font-mono" style="width:74px;height:32px;" type="number" min="1" max="${getMachineProbe(selMachine)?.gpus?.length || 64}" value="${escapeHtml(String(f.target_gpu_count || 1))}" data-subform="campaign" data-sub-field="target_gpu_count" />
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">KV Cache 精度（独立于权重精度）</label>
+                    <div class="choice-pills">
+                      ${['bf16', 'fp16', 'fp8', 'int8'].map((k) => `
+                        <button type="button" class="choice-pill ${f.kv_cache_dtype === k ? 'is-selected' : ''}" data-pick-subform="campaign:kv_cache_dtype:${k}">${k.toUpperCase()}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                </div>
+
+                ${renderOffloadTiersSection(ctx, selMachine, f.offload_config)}
+              </div>
+            </div>
+
+            ${!isEdit && f.trigger_source === 'tester_report' ? `
+              <div class="eng-section">
+                <div class="eng-section-head">
+                  <div class="form-section-title"><span class="form-section-num">4</span> 测试人员初始测试报告</div>
+                  <span class="form-section-sub">粘贴后创建时自动解析 TTFT / TPOT / 吞吐 / 并发</span>
+                </div>
+                <div class="eng-section-body form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label">报告标题</label>
+                    <input class="input-field" type="text" value="${escapeHtml(f.initial_report_title || '')}" data-subform="campaign" data-sub-field="initial_report_title" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">对标 / 被测引擎</label>
+                    <input class="input-field" type="text" value="${escapeHtml(f.initial_report_engine || 'vLLM')}" data-subform="campaign" data-sub-field="initial_report_engine" />
+                  </div>
+                  <div class="field-group" style="grid-column:span 2;">
+                    <label class="field-label">粘贴原始测试报告（Markdown / 文本 / JSON）</label>
+                    <textarea class="textarea-field font-mono" rows="3" placeholder="例：vLLM 0.33 在 32K 上下文 concurrency=16 时 TTFT 1850ms，TPOT 52ms，吞吐 420 tok/s…" data-subform="campaign" data-sub-field="initial_report_raw_text">${escapeHtml(f.initial_report_raw_text || '')}</textarea>
+                  </div>
                 </div>
               </div>
             ` : ''}
-
-            <div class="field-group">
-              <label class="field-label">目标算力机器 *</label>
-              <div class="choice-grid-3">
-                ${machines.map((m) => {
-                  const sel = f.machine_id === m.id;
-                  const gpus = getMachineProbe(m)?.gpus || [];
-                  const freeCnt = gpus.filter((g) => (g.memUsedMiB || 0) < 4096).length;
-                  return `
-                    <button type="button" class="choice-card ${sel ? 'is-selected' : ''}" ${isEdit ? 'disabled' : ''} data-pick-subform="campaign:machine_id:${escapeHtml(m.id)}">
-                      <div class="choice-card-title"><span>${escapeHtml(m.name)}</span><span class="font-mono text-xs">${escapeHtml(m.backend)}</span></div>
-                      <div class="choice-card-desc">${gpus.length ? `${gpus.length} 卡 · ${freeCnt} 卡空闲` : escapeHtml(m.hardware_summary || '算力节点')}</div>
-                    </button>
-                  `;
-                }).join('')}
+          ` : tier === 'advanced' ? `
+            <!-- 高级配置：量化精度 + 并行拓扑 + 引擎优化 + 外置后端 -->
+            <div class="eng-section">
+              <div class="eng-section-head">
+                <div class="form-section-title"><span class="form-section-num">A1</span> 权重与计算精度</div>
+                <span class="form-section-sub">权重精度与 KV Cache 精度独立配置</span>
               </div>
-            </div>
-
-            ${renderMachineHardwarePanel(ctx, selMachine, f.target_gpu_count)}
-
-            <div class="field-group">
-              <label class="field-label">目标模型权重 *</label>
-              <div class="choice-pills">
-                ${weightOpts.map((w) => `
-                  <button type="button" class="choice-pill ${f.weight_id === w.id ? 'is-selected' : ''}" ${isEdit ? 'disabled' : ''} data-pick-subform="campaign:weight_id:${escapeHtml(w.id)}">${escapeHtml(w.name)}</button>
-                `).join('')}
-              </div>
-            </div>
-
-            <div class="field-group">
-              <label class="field-label">基础运行镜像</label>
-              <div class="choice-pills">
-                ${images.map((i) => `
-                  <button type="button" class="choice-pill ${f.base_image_id === i.id ? 'is-selected' : ''}" data-pick-subform="campaign:base_image_id:${escapeHtml(i.id)}">${escapeHtml(i.name)}</button>
-                `).join('')}
-              </div>
-            </div>
-          </div>
-
-          <!-- 2. 部署约束与外置 KV Cache -->
-          <div class="form-section-card">
-            <div class="form-section-head">
-              <div class="form-section-title"><span class="form-section-num">2</span> 部署约束与外置 KV Cache 池期望</div>
-              <span class="form-section-sub">自动参与物理极限计算并透传给沙箱</span>
-            </div>
-
-            <div class="form-grid-2">
-              <div class="field-group">
-                <label class="field-label">部署卡数${getMachineProbe(selMachine)?.gpus?.length ? `（本机共 ${getMachineProbe(selMachine).gpus.length} 卡）` : ''}</label>
-                <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
-                  <div class="choice-pills">
-                    ${(() => {
-                      const totalG = getMachineProbe(selMachine)?.gpus?.length || 8;
-                      const opts = [1, 2, 4, 8].filter((n) => n <= totalG);
-                      if (!opts.includes(totalG) && totalG > 0 && totalG <= 16) opts.push(totalG);
-                      return opts;
-                    })().map((n) => `
-                      <button type="button" class="choice-pill ${Number(f.target_gpu_count) === n ? 'is-selected' : ''}" data-pick-subform="campaign:target_gpu_count:${n}">${n} 卡</button>
-                    `).join('')}
-                  </div>
-                  <input class="input-field font-mono" style="width:82px;height:34px;" type="number" min="1" max="${getMachineProbe(selMachine)?.gpus?.length || 64}" value="${escapeHtml(String(f.target_gpu_count || 1))}" data-subform="campaign" data-sub-field="target_gpu_count" />
-                </div>
-              </div>
-              <div class="field-group">
-                <label class="field-label">并行拓扑策略</label>
-                <div class="choice-pills">
-                  ${['TP', 'DP+TP', 'EP', 'PP+TP'].map((p) => `
-                    <button type="button" class="choice-pill ${f.parallel_strategy === p ? 'is-selected' : ''}" data-pick-subform="campaign:parallel_strategy:${p}">${p}</button>
-                  `).join('')}
-                </div>
-              </div>
-            </div>
-
-            <div class="form-grid-2">
-              <div class="field-group">
-                <label class="field-label">目标上下文长度 (tokens)</label>
-                <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
-                  <div class="choice-pills">
-                    ${[[8192, '8K'], [32768, '32K'], [65536, '64K'], [131072, '128K'], [262144, '256K']].map(([val, lbl]) => `
-                      <button type="button" class="choice-pill ${Number(f.target_context_len) === val ? 'is-selected' : ''}" data-pick-subform="campaign:target_context_len:${val}">${lbl}</button>
-                    `).join('')}
-                  </div>
-                  <input class="input-field font-mono" style="width:104px;height:34px;" type="number" value="${escapeHtml(String(f.target_context_len || 32768))}" data-subform="campaign" data-sub-field="target_context_len" />
-                </div>
-              </div>
-              <div class="field-group">
-                <label class="field-label">目标并发数 (Concurrency)</label>
-                <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
-                  <div class="choice-pills">
-                    ${[1, 8, 16, 32, 64].map((c) => `
-                      <button type="button" class="choice-pill ${Number(f.target_concurrency) === c ? 'is-selected' : ''}" data-pick-subform="campaign:target_concurrency:${c}">C=${c}</button>
-                    `).join('')}
-                  </div>
-                  <input class="input-field font-mono" style="width:82px;height:34px;" type="number" value="${escapeHtml(String(f.target_concurrency || 16))}" data-subform="campaign" data-sub-field="target_concurrency" />
-                </div>
-              </div>
-            </div>
-
-            <div class="field-group">
-              <label class="field-label">KV Cache 精度</label>
-              <div class="choice-pills">
-                ${['bf16', 'fp16', 'fp8', 'int8', 'auto'].map((k) => `
-                  <button type="button" class="choice-pill ${f.kv_cache_dtype === k ? 'is-selected' : ''}" data-pick-subform="campaign:kv_cache_dtype:${k}">${k.toUpperCase()}</button>
-                `).join('')}
-              </div>
-              <span class="field-help">GPU 空闲卡槽与 HBM KV 池容量将在每次实际执行时按显存余量动态分配</span>
-            </div>
-
-            ${renderOffloadTiersSection(ctx, selMachine, f.offload_config || (f.offload_config = defaultOffloadConfig(null)))}
-          </div>
-
-          ${!isEdit && f.trigger_source === 'tester_report' ? `
-            <div class="form-section-card">
-              <div class="form-section-head">
-                <div class="form-section-title"><span class="form-section-num">3</span> 测试人员初始测试报告</div>
-                <span class="form-section-sub">粘贴后创建时自动解析 TTFT / TPOT / 吞吐 / 并发</span>
-              </div>
-              <div class="form-grid-2">
+              <div class="eng-section-body flex-col" style="gap:14px;">
                 <div class="field-group">
-                  <label class="field-label">报告标题</label>
-                  <input class="input-field" type="text" value="${escapeHtml(f.initial_report_title || '')}" data-subform="campaign" data-sub-field="initial_report_title" />
+                  <label class="field-label">权重量化方式</label>
+                  <div class="choice-pills">
+                    ${[['none', '无额外量化 (按权重原样)'], ['fp8', 'FP8'], ['awq', 'AWQ (INT4)'], ['gptq', 'GPTQ (INT4)'], ['int8', 'INT8'], ['int4', 'INT4']].map(([k, l]) => `
+                      <button type="button" class="choice-pill ${s.weight_quant === k ? 'is-selected' : ''}" data-pick-sizing="weight_quant:${k}">${l}</button>
+                    `).join('')}
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label">量化粒度</label>
+                    <div class="choice-pills">
+                      ${[['per_tensor', 'Per-Tensor'], ['per_channel', 'Per-Channel'], ['per_group', 'Per-Group']].map(([k, l]) => `
+                        <button type="button" class="choice-pill ${s.quant_granularity === k ? 'is-selected' : ''}" data-pick-sizing="quant_granularity:${k}">${l}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">激活计算精度</label>
+                    <div class="choice-pills">
+                      ${['bf16', 'fp16', 'fp8'].map((k) => `
+                        <button type="button" class="choice-pill ${s.activation_dtype === k ? 'is-selected' : ''}" data-pick-sizing="activation_dtype:${k}">${k.toUpperCase()}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="eng-section">
+              <div class="eng-section-head">
+                <div class="form-section-title"><span class="form-section-num">A2</span> 并行部署拓扑（受模型架构与卡数约束）</div>
+                <span class="form-section-sub">${arch.isMoe ? '当前为 MoE 架构，支持 EP 专家并行' : '当前为非 MoE 架构，EP 自动锁定为 1'}</span>
+              </div>
+              <div class="eng-section-body flex-col" style="gap:14px;">
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label">并行策略主模式</label>
+                    <div class="choice-pills">
+                      ${['TP', 'DP+TP', 'EP', 'PP+TP'].map((p) => `
+                        <button type="button" class="choice-pill ${f.parallel_strategy === p ? 'is-selected' : ''}" ${p === 'EP' && !arch.isMoe ? 'disabled title="非 MoE 模型不支持 EP"' : ''} data-pick-subform="campaign:parallel_strategy:${p}">${p}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">单机 / 跨节点</label>
+                    <div class="choice-pills">
+                      <button type="button" class="choice-pill ${!s.multi_node ? 'is-selected' : ''}" data-pick-sizing="multi_node:false">单机部署</button>
+                      <button type="button" class="choice-pill ${s.multi_node ? 'is-selected' : ''}" data-pick-sizing="multi_node:true">多机跨节点</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="form-grid-3">
+                  <div class="field-group">
+                    <label class="field-label">TP 张量并行</label>
+                    <div class="choice-pills">
+                      ${[1, 2, 4, 8].map((n) => `
+                        <button type="button" class="choice-pill ${Number(s.tp_size || f.target_gpu_count) === n ? 'is-selected' : ''}" data-pick-sizing="tp_size:${n}">${n}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">PP 流水线并行</label>
+                    <div class="choice-pills">
+                      ${[1, 2, 4].map((n) => `
+                        <button type="button" class="choice-pill ${Number(s.pp_size) === n ? 'is-selected' : ''}" data-pick-sizing="pp_size:${n}">${n}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">DP 数据并行 / 副本数</label>
+                    <div class="choice-pills">
+                      ${[1, 2, 4].map((n) => `
+                        <button type="button" class="choice-pill ${Number(s.dp_size) === n ? 'is-selected' : ''}" data-pick-sizing="dp_size:${n}">${n}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="eng-section">
+              <div class="eng-section-head">
+                <div class="form-section-title"><span class="form-section-num">A3</span> 引擎优化与外置 KV 后端</div>
+              </div>
+              <div class="eng-section-body flex-col" style="gap:14px;">
+                <div class="field-group">
+                  <label class="field-label">Attention Backend</label>
+                  <div class="choice-pills">
+                    ${[['auto', '自动选择'], ['flash_attn', 'FlashAttention'], ['flashinfer', 'FlashInfer'], ['paged_attn', 'PagedAttention']].map(([k, l]) => `
+                      <button type="button" class="choice-pill ${s.attention_backend === k ? 'is-selected' : ''}" data-pick-sizing="attention_backend:${k}">${l}</button>
+                    `).join('')}
+                  </div>
                 </div>
                 <div class="field-group">
-                  <label class="field-label">对标 / 被测引擎</label>
-                  <input class="input-field" type="text" value="${escapeHtml(f.initial_report_engine || 'vLLM')}" data-subform="campaign" data-sub-field="initial_report_engine" />
+                  <label class="field-label">运行时优化开关（多选）</label>
+                  <div class="choice-pills">
+                    ${[['enable_cuda_graph', 'CUDA Graph'], ['enable_chunked_prefill', 'Chunked Prefill'], ['enable_continuous_batching', 'Continuous Batching'], ['enable_prefix_caching', 'Prefix Caching']].map(([k, l]) => `
+                      <button type="button" class="choice-pill ${s[k] ? 'is-selected' : ''}" data-toggle-sizing="${k}">${s[k] ? '✓ ' : ''}${l}</button>
+                    `).join('')}
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label">外置 KV 后端框架</label>
+                    <div class="choice-pills">
+                      ${[['native', '原生卸载'], ['lmcache', 'LMCache'], ['mooncake', 'Mooncake'], ['nixl', 'NIXL'], ['yanrong_direct', '焱融直连']].map(([k, l]) => `
+                        <button type="button" class="choice-pill ${s.external_kv_backend === k ? 'is-selected' : ''}" data-pick-sizing="external_kv_backend:${k}">${l}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">KV 迁移策略</label>
+                    <div class="choice-pills">
+                      ${[['tiered', '分层缓存 (HBM→CPU→存储)'], ['gpu_to_cpu', 'GPU→CPU'], ['gpu_to_remote', 'GPU→远端存储']].map(([k, l]) => `
+                        <button type="button" class="choice-pill ${s.kv_migration_policy === k ? 'is-selected' : ''}" data-pick-sizing="kv_migration_policy:${k}">${l}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ` : `
+            <!-- 专家配置：Block Size / 传输协议 / 淘汰与调度 / 本地 Git -->
+            <div class="eng-section">
+              <div class="eng-section-head">
+                <div class="form-section-title"><span class="form-section-num">E1</span> KV 传输架构与淘汰策略</div>
+                <span class="form-section-sub">面向 LMCache / Mooncake / NIXL 与 RDMA 深度调优</span>
+              </div>
+              <div class="eng-section-body flex-col" style="gap:14px;">
+                <div class="form-grid-3">
+                  <div class="field-group">
+                    <label class="field-label">KV Block Size</label>
+                    <div class="choice-pills">
+                      ${[16, 32, 64].map((b) => `
+                        <button type="button" class="choice-pill ${Number(s.kv_block_size) === b ? 'is-selected' : ''}" data-pick-sizing="kv_block_size:${b}">${b}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">传输协议</label>
+                    <div class="choice-pills">
+                      ${[['tcp', 'TCP'], ['rdma', 'RDMA (RoCE/IB)']].map(([k, l]) => `
+                        <button type="button" class="choice-pill ${s.kv_transport === k ? 'is-selected' : ''}" data-pick-sizing="kv_transport:${k}">${l}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">网络带宽</label>
+                    <div class="choice-pills">
+                      ${[25, 100, 200, 400].map((bw) => `
+                        <button type="button" class="choice-pill ${Number(s.network_bw_gbps) === bw ? 'is-selected' : ''}" data-pick-sizing="network_bw_gbps:${bw}">${bw}GbE</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                </div>
+                <div class="form-grid-3">
+                  <div class="field-group">
+                    <label class="field-label">缓存淘汰策略</label>
+                    <div class="choice-pills">
+                      ${[['lru', 'LRU'], ['lfu', 'LFU']].map(([k, l]) => `
+                        <button type="button" class="choice-pill ${s.eviction_policy === k ? 'is-selected' : ''}" data-pick-sizing="eviction_policy:${k}">${l}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">KV 命中加载策略</label>
+                    <div class="choice-pills">
+                      ${[['on_demand', '按需加载'], ['prefetch', '异步预取']].map(([k, l]) => `
+                        <button type="button" class="choice-pill ${s.kv_fetch_policy === k ? 'is-selected' : ''}" data-pick-sizing="kv_fetch_policy:${k}">${l}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">并发传输流数</label>
+                    <div class="choice-pills">
+                      ${[2, 4, 8, 16].map((c) => `
+                        <button type="button" class="choice-pill ${Number(s.kv_transfer_concurrency) === c ? 'is-selected' : ''}" data-pick-sizing="kv_transfer_concurrency:${c}">${c}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label">Scheduler max_num_batched_tokens</label>
+                    <div class="choice-pills">
+                      ${[2048, 4096, 8192, 16384].map((t) => `
+                        <button type="button" class="choice-pill ${Number(s.max_num_batched_tokens) === t ? 'is-selected' : ''}" data-pick-sizing="max_num_batched_tokens:${t}">${t}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">投机解码 (Speculative Decoding / MTP)</label>
+                    <div class="choice-pills">
+                      <button type="button" class="choice-pill ${!s.enable_speculative ? 'is-selected' : ''}" data-pick-sizing="enable_speculative:false">关闭</button>
+                      <button type="button" class="choice-pill ${s.enable_speculative ? 'is-selected' : ''}" data-pick-sizing="enable_speculative:true">启用 (突破带宽墙)</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="eng-section">
+              <div class="eng-section-head">
+                <div class="form-section-title"><span class="form-section-num">E2</span> 本地 Git 演化工作区与工程备注</div>
+              </div>
+              <div class="eng-section-body form-grid-2">
+                <div class="field-group">
+                  <label class="field-label">本地 Git 演化工作区路径</label>
+                  <input class="input-field font-mono" type="text" value="${escapeHtml(f.evo_repo_path || '')}" placeholder="/data/xforge-work/evolve/xengine-xxx" data-subform="campaign" data-sub-field="evo_repo_path" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label">本地演化分支名</label>
+                  <input class="input-field font-mono" type="text" value="${escapeHtml(f.evo_branch || '')}" placeholder="xforge/evolve/sm120-opt" data-subform="campaign" data-sub-field="evo_branch" />
                 </div>
                 <div class="field-group" style="grid-column:span 2;">
-                  <label class="field-label">粘贴原始测试报告（Markdown / 文本 / JSON）</label>
-                  <textarea class="textarea-field font-mono" rows="3" placeholder="例：vLLM 0.33 在 32K 上下文 concurrency=16 时 TTFT 1850ms，TPOT 52ms，吞吐 420 tok/s…" data-subform="campaign" data-sub-field="initial_report_raw_text">${escapeHtml(f.initial_report_raw_text || '')}</textarea>
+                  <label class="field-label">工程约束备注</label>
+                  <textarea class="textarea-field" rows="2" placeholder="补充特殊交付要求或精度红线…" data-subform="campaign" data-sub-field="charter_notes">${escapeHtml(f.charter_notes || '')}</textarea>
                 </div>
               </div>
             </div>
-          ` : ''}
-
-          <details class="form-details-box" ${f.evo_repo_path || f.evo_branch || f.charter_notes ? 'open' : ''}>
-            <summary><span>高级选项：本地 Git 演化分支与工程备注（可选）</span><span class="text-xs text-subtle">展开/收起</span></summary>
-            <div class="form-grid-2">
-              <div class="field-group">
-                <label class="field-label">本地 Git 演化工作区路径</label>
-                <input class="input-field font-mono" type="text" value="${escapeHtml(f.evo_repo_path || '')}" placeholder="/data/xforge-work/evolve/xengine-xxx" data-subform="campaign" data-sub-field="evo_repo_path" />
-              </div>
-              <div class="field-group">
-                <label class="field-label">本地演化分支名</label>
-                <input class="input-field font-mono" type="text" value="${escapeHtml(f.evo_branch || '')}" placeholder="xforge/evolve/sm120-opt" data-subform="campaign" data-sub-field="evo_branch" />
-              </div>
-              <div class="field-group" style="grid-column:span 2;">
-                <label class="field-label">工程约束备注</label>
-                <textarea class="textarea-field" rows="2" placeholder="补充特殊交付要求或精度红线…" data-subform="campaign" data-sub-field="charter_notes">${escapeHtml(f.charter_notes || '')}</textarea>
-              </div>
-            </div>
-          </details>
+          `}
         </div>
 
-        <!-- 右侧粘性配置摘要 + 实时资源配额预算 -->
+        <!-- 右栏：实时推理部署资源预估引擎（Live Sizing & 6-Term Memory Model） -->
         <div class="eng-section" style="position:sticky;top:16px;">
-          <div class="eng-section-head"><h3 style="font-size:14px;font-weight:600;margin:0;">起始条件与实时资源预算</h3></div>
+          <div class="eng-section-head">
+            <div>
+              <h3 style="font-size:14px;font-weight:700;margin:0;color:var(--c-ink);">实时部署资源预估</h3>
+              <div class="text-xs text-subtle" style="margin-top:2px;">${escapeHtml(arch.archKind)} · 6 项完整显存模型</div>
+            </div>
+            ${statusTag(statusMeta.label, statusMeta.tone, false)}
+          </div>
           <div class="eng-section-body flex-col" style="gap:14px;font-size:12.5px;">
-            <div class="flex-col" style="gap:6px;">
-              <div class="flex-between"><span class="text-muted">算力机</span><strong class="font-mono">${escapeHtml(selMachine?.name || '未选')}</strong></div>
-              <div class="flex-between"><span class="text-muted">模型权重</span><strong class="truncate" style="max-width:170px;" title="${escapeHtml(selWeight?.name || '')}">${escapeHtml(selWeight?.name || '未选')}</strong></div>
-              <div class="flex-between"><span class="text-muted">卡数 / 拓扑</span><strong class="font-mono">${f.target_gpu_count} 卡 · ${escapeHtml(f.parallel_strategy)}</strong></div>
-              <div class="flex-between"><span class="text-muted">上下文 / 并发</span><strong class="font-mono">${Math.round((f.target_context_len || 32768) / 1024)}K · C=${f.target_concurrency} · ${escapeHtml((f.kv_cache_dtype || 'bf16').toUpperCase())}</strong></div>
-              <div class="flex-between"><span class="text-muted">分级挂载</span><strong style="text-align:right;">${escapeHtml(summarizeOffloadConfig(f.offload_config, f.external_cache_type))}</strong></div>
+            <!-- 推荐部署结论 -->
+            <div class="eng-soft-block" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+              <div>
+                <div class="text-xs text-subtle">推荐卡数与并行</div>
+                <div class="font-mono" style="font-size:15px;font-weight:700;margin-top:2px;color:var(--c-ink);">${rec.recGpu} 卡 · ${escapeHtml(rec.recParallel)}</div>
+              </div>
+              <div>
+                <div class="text-xs text-subtle">单卡显存预估</div>
+                <div class="font-mono" style="font-size:15px;font-weight:700;margin-top:2px;color:${sizing.vramUtilPct > 100 ? 'var(--c-error-ink)' : sizing.vramUtilPct > 88 ? 'var(--c-warning-ink)' : 'var(--c-ink)'};">
+                  ${mb.total} / ${sizing.vramPerGpu} GB (${sizing.vramUtilPct}%)
+                </div>
+              </div>
             </div>
 
-            <div style="border-top:1px solid var(--c-border-light, var(--c-border));padding-top:12px;">
-              ${renderLiveResourceBudget(ctx, selMachine, selWeight, f.target_gpu_count, f.offload_config)}
+            <!-- 6 项 GPU 显存分解堆叠条 -->
+            <div class="eng-budget-item">
+              <div class="eng-budget-head">
+                <span style="font-weight:600;color:var(--c-ink);">单卡 6 项显存构成</span>
+                <span class="font-mono text-xs text-subtle">可用 KV 余量 ${mb.kvHeadroom} GB</span>
+              </div>
+              <div class="eng-budget-track" style="height:9px;">
+                <div class="eng-budget-seg" style="width:${segPct(mb.weights)}%;background:var(--c-primary);" title="权重 ${mb.weights}GB"></div>
+                <div class="eng-budget-seg" style="width:${segPct(mb.kvActive)}%;background:var(--c-success);" title="活跃 KV ${mb.kvActive}GB"></div>
+                <div class="eng-budget-seg" style="width:${segPct(mb.activation)}%;background:var(--c-info);" title="激活 ${mb.activation}GB"></div>
+                <div class="eng-budget-seg" style="width:${segPct(mb.workspace + mb.comm + mb.overhead)}%;background:var(--c-ink-4);" title="工作区+通信+开销"></div>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;font-size:11.5px;font-family:var(--f-mono);color:var(--c-ink-2);margin-top:4px;">
+                <span>■ 权重：${mb.weights} GB</span>
+                <span>■ 活跃 KV：${mb.kvActive} GB</span>
+                <span>■ 激活：${mb.activation} GB</span>
+                <span>■ 工作区：${mb.workspace} GB</span>
+                <span>■ 通信缓冲：${mb.comm} GB</span>
+                <span>■ 运行/传输：${mb.overhead} GB</span>
+              </div>
             </div>
+
+            <!-- 预估性能区间 -->
+            <div class="eng-soft-block" style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center;">
+              <div>
+                <div class="text-xs text-subtle">预估 TTFT</div>
+                <div class="font-mono" style="font-size:13px;font-weight:700;margin-top:2px;">${perf.ttftMinMs}–${perf.ttftMaxMs}<span class="text-xs" style="font-weight:400;">ms</span></div>
+              </div>
+              <div>
+                <div class="text-xs text-subtle">预估 TPOT</div>
+                <div class="font-mono" style="font-size:13px;font-weight:700;margin-top:2px;">${perf.tpotMinMs}–${perf.tpotMaxMs}<span class="text-xs" style="font-weight:400;">ms</span></div>
+              </div>
+              <div>
+                <div class="text-xs text-subtle">预估吞吐</div>
+                <div class="font-mono" style="font-size:13px;font-weight:700;margin-top:2px;">~${perf.sysTps}<span class="text-xs" style="font-weight:400;">t/s</span></div>
+              </div>
+            </div>
+
+            <!-- 外置分层配额预算（若开启） -->
+            ${(f.offload_config.cpu_ram?.enabled || f.offload_config.local_disk?.enabled || f.offload_config.shared_storage?.enabled) ? `
+              <div style="border-top:1px solid var(--c-border-light, var(--c-border));padding-top:10px;">
+                <div class="text-xs" style="font-weight:600;color:var(--c-ink);margin-bottom:8px;">外置分层 KV 容量（总计 ${sizing.extTotalGb} GB · 独立于 GPU）</div>
+                ${renderLiveResourceBudget(ctx, selMachine, selWeight, f.target_gpu_count, f.offload_config)}
+              </div>
+            ` : ''}
+
+            <!-- 风险与建议 -->
+            ${sizing.risks.length ? `
+              <div style="padding:9px 11px;border-radius:8px;background:${sizing.status === 'error' ? 'var(--c-error-bg)' : 'var(--c-warning-bg)'};font-size:12px;color:${sizing.status === 'error' ? 'var(--c-error-ink)' : 'var(--c-warning-ink)'};line-height:1.5;">
+                ${sizing.risks.map((rk) => `<div>• ${escapeHtml(rk)}</div>`).join('')}
+              </div>
+            ` : `<div class="text-xs" style="color:var(--c-success-ink);">✓ 当前硬件与负载均衡，无明显显存或存储超载风险。</div>`}
 
             <div style="border-top:1px solid var(--c-border-light, var(--c-border));padding-top:12px;display:flex;flex-direction:column;gap:8px;">
               <button type="button" class="btn btn-primary" style="width:100%;justify-content:center;" data-submit-campaign="${isEdit ? escapeHtml(f.editId) : 'new'}">${isEdit ? '保存并重算物理极限' : '创建优化项目并测算物理极限'}</button>

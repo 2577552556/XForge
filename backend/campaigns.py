@@ -108,10 +108,28 @@ def _extract_model_physics(weight: dict[str, Any] | None) -> dict[str, Any]:
     else:
         params_b = round(weight_gb / max(0.5, weight_bpp), 2)
 
-    # Active params (MoE vs dense)
+    # Active params (MoE vs MLA vs Hybrid vs Dense)
     num_experts = int(cfg.get("num_local_experts") or cfg.get("n_routed_experts") or 0)
     num_experts_per_tok = int(cfg.get("num_experts_per_tok") or 0)
     is_moe = num_experts > 1 and num_experts_per_tok > 0
+    kv_lora_rank = int(cfg.get("kv_lora_rank") or 0)
+    qk_rope_head_dim = int(cfg.get("qk_rope_head_dim") or 0)
+    is_mla = kv_lora_rank > 0
+    model_type_str = str(cfg.get("model_type") or meta.get("modelType") or "").lower()
+    is_hybrid = any(k in model_type_str for k in ("qwen3_5", "jamba", "mamba", "hybrid", "minimax", "bamba")) or bool(cfg.get("layer_types"))
+    is_multimodal = bool(cfg.get("vision_config") or cfg.get("audio_config") or "vl" in model_type_str)
+
+    if is_mla and is_moe:
+        arch_kind = "MoE + MLA"
+    elif is_mla:
+        arch_kind = "MLA"
+    elif is_hybrid:
+        arch_kind = "Hybrid"
+    elif is_moe:
+        arch_kind = "MoE"
+    else:
+        arch_kind = "Dense"
+
     if is_moe:
         active_ratio = min(1.0, max(0.08, (num_experts_per_tok / num_experts) * 1.15))
         active_params_b = round(params_b * active_ratio, 2)
@@ -122,13 +140,22 @@ def _extract_model_physics(weight: dict[str, Any] | None) -> dict[str, Any]:
 
     return {
         "modelName": weight.get("name") or "未绑定权重",
+        "archKind": arch_kind,
         "weightGb": round(weight_gb, 2),
         "activeWeightGb": round(active_weight_gb, 2),
         "paramsB": round(params_b, 2),
         "activeParamsB": round(active_params_b, 2),
         "isMoe": is_moe,
+        "isMla": is_mla,
+        "isHybrid": is_hybrid,
+        "isMultimodal": is_multimodal,
+        "numExperts": num_experts,
+        "expertsTopK": num_experts_per_tok,
+        "kvLoraRank": kv_lora_rank,
+        "qkRopeHeadDim": qk_rope_head_dim,
         "numLayers": num_layers,
         "hiddenSize": hidden_size,
+        "numHeads": num_heads,
         "numKvHeads": num_kv_heads,
         "headDim": head_dim,
         "weightDtype": dtype_str,
@@ -197,8 +224,17 @@ def compute_roofline(
     kv_dtype = (charter.get("kv_cache_dtype") or "bf16").lower()
     kv_bytes_per_elem = 1.0 if ("fp8" in kv_dtype or "int8" in kv_dtype) else 2.0
 
-    # Per-token KV cache bytes across all layers: 2 (K+V) * layers * kv_heads * head_dim * bytes
-    kv_bytes_per_token = 2.0 * model_phys["numLayers"] * model_phys["numKvHeads"] * model_phys["headDim"] * kv_bytes_per_elem
+    # Architecture-aware per-token KV cache bytes across all layers
+    if model_phys.get("isMla"):
+        # MLA stores compressed latent KV + RoPE key per layer
+        kv_dim = max(64, model_phys["kvLoraRank"] + (model_phys["qkRopeHeadDim"] or 64))
+        kv_bytes_per_token = float(model_phys["numLayers"] * kv_dim) * kv_bytes_per_elem
+    elif model_phys.get("isHybrid"):
+        # Hybrid (e.g. Qwen3.5 linear+full attention): ~25% full-attention KV layers
+        full_attn_layers = max(1, int(round(model_phys["numLayers"] * 0.25)))
+        kv_bytes_per_token = 2.0 * full_attn_layers * model_phys["numKvHeads"] * model_phys["headDim"] * kv_bytes_per_elem
+    else:
+        kv_bytes_per_token = 2.0 * model_phys["numLayers"] * model_phys["numKvHeads"] * model_phys["headDim"] * kv_bytes_per_elem
     kv_mb_per_1k = (kv_bytes_per_token * 1024.0) / (1024 ** 2)
 
     # 1. Decode Memory-Bandwidth Roofline (single stream C=1)

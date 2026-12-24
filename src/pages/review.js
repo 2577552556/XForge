@@ -215,37 +215,22 @@ export function renderReview(ctx) {
                   )).join('')}
                 </div>
 
-                <!-- 四维核心指标横向对标 -->
-                <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;">
-                  <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
-                    <div class="text-xs text-muted">TTFT P50（越低越好）</div>
-                    <div class="font-mono" style="font-size:18px;font-weight:700;margin-top:4px;">
-                      ${curPm.ttftP50Ms != null ? `${curPm.ttftP50Ms} ms` : '—'}
-                      ${fmtDelta(curPm.ttftP50Ms, incPm.ttftP50Ms, false)}
-                    </div>
-                    <div class="text-xs text-subtle" style="margin-top:4px;">
-                      基线 ${incPm.ttftP50Ms ?? '—'}ms · 竞品 ${primaryComp?.ttft_ms ?? '—'}ms · 极限 ${pre.practicalTtftMs ?? '—'}ms
-                    </div>
+                <!-- 四维核心指标横向对标（Linear 精密大数字风格） -->
+                <div class="eng-metric-grid-3">
+                  <div class="eng-kpi">
+                    <div class="eng-kpi-label"><span>TTFT P50（越低越好）</span>${fmtDelta(curPm.ttftP50Ms, incPm.ttftP50Ms, false)}</div>
+                    <div class="eng-kpi-num">${curPm.ttftP50Ms != null ? curPm.ttftP50Ms : '—'}<span class="eng-kpi-unit">ms</span></div>
+                    <div class="eng-kpi-sub">基线 ${incPm.ttftP50Ms ?? '—'}ms · 竞品 ${primaryComp?.ttft_ms ?? '—'}ms · 极限 ${pre.practicalTtftMs ?? '—'}ms</div>
                   </div>
-                  <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
-                    <div class="text-xs text-muted">TPOT P50（越低越好）</div>
-                    <div class="font-mono" style="font-size:18px;font-weight:700;margin-top:4px;">
-                      ${curPm.tpotP50Ms != null ? `${curPm.tpotP50Ms} ms` : '—'}
-                      ${fmtDelta(curPm.tpotP50Ms, incPm.tpotP50Ms, false)}
-                    </div>
-                    <div class="text-xs text-subtle" style="margin-top:4px;">
-                      基线 ${incPm.tpotP50Ms ?? '—'}ms · 竞品 ${primaryComp?.tpot_ms ?? '—'}ms · 极限 ${dec.practicalTpotMs ?? '—'}ms (MBU ${dec.mbuPct ?? '—'}%)
-                    </div>
+                  <div class="eng-kpi">
+                    <div class="eng-kpi-label"><span>TPOT P50（越低越好）</span>${fmtDelta(curPm.tpotP50Ms, incPm.tpotP50Ms, false)}</div>
+                    <div class="eng-kpi-num">${curPm.tpotP50Ms != null ? curPm.tpotP50Ms : '—'}<span class="eng-kpi-unit">ms</span></div>
+                    <div class="eng-kpi-sub">基线 ${incPm.tpotP50Ms ?? '—'}ms · 竞品 ${primaryComp?.tpot_ms ?? '—'}ms · 极限 ${dec.practicalTpotMs ?? '—'}ms (MBU ${dec.mbuPct ?? '—'}%)</div>
                   </div>
-                  <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
-                    <div class="text-xs text-muted">峰值吞吐（越高越好）</div>
-                    <div class="font-mono" style="font-size:18px;font-weight:700;margin-top:4px;">
-                      ${curPm.throughputTps != null ? `${curPm.throughputTps} tok/s` : '—'}
-                      ${fmtDelta(curPm.throughputTps, incPm.throughputTps, true)}
-                    </div>
-                    <div class="text-xs text-subtle" style="margin-top:4px;">
-                      基线 ${incPm.throughputTps ?? '—'} · 竞品 ${primaryComp?.throughput_tps ?? '—'} tok/s
-                    </div>
+                  <div class="eng-kpi">
+                    <div class="eng-kpi-label"><span>峰值吞吐（越高越好）</span>${fmtDelta(curPm.throughputTps, incPm.throughputTps, true)}</div>
+                    <div class="eng-kpi-num">${curPm.throughputTps != null ? curPm.throughputTps : '—'}<span class="eng-kpi-unit">tok/s</span></div>
+                    <div class="eng-kpi-sub">基线 ${incPm.throughputTps ?? '—'} · 竞品 ${primaryComp?.throughput_tps ?? '—'} tok/s</div>
                   </div>
                 </div>
 

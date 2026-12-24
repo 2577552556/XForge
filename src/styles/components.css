@@ -1760,3 +1760,230 @@
   color: #ffffff;
   font-weight: 600;
 }
+
+/* ── Precision Engineering Aesthetic (Linear / Vercel Inspired, Light & Dark) ── */
+.eng-section {
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  overflow: hidden;
+}
+
+.eng-section-head {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--c-border-light, var(--c-border));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.eng-section-body {
+  padding: 18px 20px;
+}
+
+.eng-soft-block {
+  background: var(--c-surface-tray);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+
+.eng-metric-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 900px) {
+  .eng-metric-grid-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.eng-kpi {
+  background: var(--c-surface-tray);
+  border-radius: 10px;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.eng-kpi-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--c-ink-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.eng-kpi-num {
+  font-family: var(--f-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--c-ink);
+  line-height: 1.2;
+}
+
+.eng-kpi-unit {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--c-ink-3);
+  margin-left: 4px;
+}
+
+.eng-kpi-sub {
+  font-size: 12px;
+  color: var(--c-ink-3);
+  line-height: 1.45;
+}
+
+/* Linear-style Horizontal 6-Stage Flow */
+.eng-flow-strip {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(150px, 1fr));
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.eng-flow-step {
+  background: var(--c-surface-tray);
+  border-radius: 10px;
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  border: 1px solid transparent;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.eng-flow-step.is-done {
+  background: var(--c-surface);
+  border-color: var(--c-border);
+}
+
+.eng-flow-step.is-current,
+.eng-flow-step.is-active {
+  background: var(--c-surface);
+  border-color: var(--c-primary);
+  box-shadow: 0 0 0 2px var(--c-primary-light);
+}
+
+.eng-flow-step.is-warning {
+  background: var(--c-surface);
+  border-color: var(--c-warning);
+}
+
+.eng-step-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.eng-step-dot.is-done { background: var(--c-success); }
+.eng-step-dot.is-current,
+.eng-step-dot.is-active { background: var(--c-primary); box-shadow: 0 0 0 3px var(--c-primary-20); }
+.eng-step-dot.is-warning { background: var(--c-warning); }
+.eng-step-dot.is-todo { background: var(--c-ink-4); }
+
+/* Live Resource Budget Bars */
+.eng-budget-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.eng-budget-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--c-ink-2);
+}
+
+.eng-budget-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--c-surface-2);
+  overflow: hidden;
+  display: flex;
+}
+
+.eng-budget-seg {
+  height: 100%;
+  transition: width 0.2s ease;
+}
+
+/* Compact Inline GPU Strip */
+.eng-gpu-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 6px;
+}
+
+.eng-gpu-chip {
+  background: var(--c-surface);
+  border-radius: 8px;
+  padding: 7px 9px;
+  font-family: var(--f-mono);
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* Independent Tier Toggle Row (Clean, No Heavy Nested Borders) */
+.eng-tier-item {
+  border-radius: 10px;
+  background: var(--c-surface-tray);
+  padding: 13px 16px;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
+  border-left: 3px solid transparent;
+}
+
+.eng-tier-item.is-enabled {
+  background: var(--c-surface);
+  box-shadow: inset 0 0 0 1px var(--c-border);
+  border-left-color: var(--c-primary);
+}
+
+.eng-tier-item.is-error {
+  box-shadow: inset 0 0 0 1px var(--c-error);
+  border-left-color: var(--c-error);
+}
+
+/* Native SVG Trend Chart Container */
+.eng-svg-box {
+  background: var(--c-surface-tray);
+  border-radius: 10px;
+  padding: 14px 16px;
+}
+
+.eng-svg-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--c-ink-2);
+  margin-bottom: 8px;
+}
+
+.eng-legend-dot {
+  display: inline-block;
+  width: 10px;
+  height: 3px;
+  border-radius: 2px;
+  margin-right: 5px;
+  vertical-align: middle;
+}

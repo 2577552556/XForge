@@ -149,66 +149,235 @@ function renderMachineHardwarePanel(ctx, machine, targetGpuCount = null) {
   const overFree = targetGpuCount != null && gpus.length > 0 && !overTotal && Number(targetGpuCount) > freeGpus.length;
 
   return `
-    <div style="border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface);padding:12px 14px;">
-      <div class="flex-between" style="flex-wrap:wrap;gap:8px;margin-bottom:${probe ? '10px' : '0'};">
+    <div class="eng-soft-block" style="display:flex;flex-direction:column;gap:10px;">
+      <div class="flex-between" style="flex-wrap:wrap;gap:8px;">
         <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
-          <span class="text-xs" style="font-weight:700;color:var(--c-ink);">当前选中机器硬件配置：${escapeHtml(machine.name)}</span>
+          <span class="eng-step-dot ${probe ? 'is-done' : 'is-warning'}"></span>
+          <span class="text-xs" style="font-weight:600;color:var(--c-ink);">${escapeHtml(machine.name)} 硬件配置</span>
           ${probe
-            ? statusTag(`已检测 · ${gpus.length}卡 (${freeGpus.length}空闲)`, 'success', false)
-            : statusTag('尚未实时检测', 'warning', false)}
-          ${machine.last_probe_at ? `<span class="text-xs text-subtle font-mono">上次检测 ${fmtDate(machine.last_probe_at)}</span>` : ''}
+            ? `<span class="text-xs font-mono text-muted">${gpus.length}× ${escapeHtml(firstGpu?.name || machine.backend)} · ${vramGb ? `${vramGb}GB/卡` : ''} · ${probe.cpuCount || '—'}核 · ${probe.memTotalGiB ? `${probe.memTotalGiB}GiB RAM` : ''} · 驱动 ${escapeHtml(probe.driverVersion || '—')}</span>`
+            : `<span class="text-xs text-muted">尚未检测，点击右侧实时拉取</span>`}
         </div>
         <button type="button" class="btn btn-sm ${probe ? '' : 'btn-primary'}" data-probe-machine="${escapeHtml(machine.id)}" ${isProbing ? 'disabled' : ''}>
-          ${icon('refresh', 13)} ${isProbing ? '正在 SSH 检测硬件…' : '实时检测硬件配置'}
+          ${icon('refresh', 12)} ${isProbing ? '检测中…' : '检测硬件'}
         </button>
       </div>
 
-      ${probe ? `
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-bottom:${gpus.length ? '10px' : '0'};">
-          <div style="padding:8px 10px;border-radius:8px;background:var(--c-surface-tray);border:1px solid var(--c-border);">
-            <div class="text-xs text-subtle">GPU 型号与数量</div>
-            <div class="text-xs font-mono" style="font-weight:700;margin-top:2px;color:var(--c-ink);">${gpus.length}× ${escapeHtml(firstGpu?.name || machine.backend || '未知')}</div>
-          </div>
-          <div style="padding:8px 10px;border-radius:8px;background:var(--c-surface-tray);border:1px solid var(--c-border);">
-            <div class="text-xs text-subtle">单卡 / 总显存</div>
-            <div class="text-xs font-mono" style="font-weight:700;margin-top:2px;color:var(--c-ink);">${vramGb ? `${vramGb} GB / ${(Number(vramGb) * gpus.length).toFixed(0)} GB` : '—'}</div>
-          </div>
-          <div style="padding:8px 10px;border-radius:8px;background:var(--c-surface-tray);border:1px solid var(--c-border);">
-            <div class="text-xs text-subtle">宿主机 CPU / 内存</div>
-            <div class="text-xs font-mono" style="font-weight:700;margin-top:2px;color:var(--c-ink);">${probe.cpuCount || '—'} 核 · ${probe.memTotalGiB ? `${probe.memTotalGiB} GiB` : '—'}</div>
-          </div>
-          <div style="padding:8px 10px;border-radius:8px;background:var(--c-surface-tray);border:1px solid var(--c-border);">
-            <div class="text-xs text-subtle">驱动 / 架构</div>
-            <div class="text-xs font-mono" style="font-weight:700;margin-top:2px;color:var(--c-ink);">${escapeHtml(probe.driverVersion || '—')} · ${escapeHtml(probe.arch || '')}</div>
-          </div>
-        </div>
-
-        ${gpus.length ? `
-          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(126px,1fr));gap:6px;">
-            ${gpus.map((g) => {
-              const usedGb = ((g.memUsedMiB || 0) / 1024).toFixed(1);
-              const totGb = ((g.memTotalMiB || 0) / 1024).toFixed(0);
-              const isFree = (g.memUsedMiB || 0) < 4096;
-              return `
-                <div style="padding:6px 8px;border-radius:8px;border:1px solid ${isFree ? 'var(--c-success-border, rgba(16,185,129,0.35))' : 'var(--c-warning-border, rgba(245,158,11,0.4))'};background:${isFree ? 'rgba(16,185,129,0.05)' : 'rgba(245,158,11,0.06)'};font-family:var(--f-mono);font-size:11px;">
-                  <div class="flex-between">
-                    <strong>GPU ${g.index}</strong>
-                    <span style="color:${isFree ? 'var(--c-success)' : 'var(--c-warning)'};font-weight:600;">${isFree ? '空闲' : '已占'}</span>
-                  </div>
-                  <div class="text-subtle" style="margin-top:2px;">${usedGb}/${totGb}GB${g.tempC != null ? ` · ${g.tempC}°C` : ''}</div>
+      ${gpus.length ? `
+        <div class="eng-gpu-strip">
+          ${gpus.map((g) => {
+            const usedGb = (g.memUsedMiB || 0) / 1024;
+            const totGb = Math.max(1, (g.memTotalMiB || 1) / 1024);
+            const pct = Math.min(100, Math.round((usedGb / totGb) * 100));
+            const isFree = (g.memUsedMiB || 0) < 4096;
+            return `
+              <div class="eng-gpu-chip">
+                <div class="flex-between">
+                  <span style="font-weight:600;color:var(--c-ink);">GPU ${g.index}</span>
+                  <span style="color:${isFree ? 'var(--c-success-ink)' : 'var(--c-warning-ink)'};">${isFree ? '空闲' : `${usedGb.toFixed(0)}G`}</span>
                 </div>
-              `;
-            }).join('')}
-          </div>
-        ` : ''}
+                <div class="eng-budget-track" style="height:4px;">
+                  <div class="eng-budget-seg" style="width:${pct}%;background:${isFree ? 'var(--c-success)' : 'var(--c-warning)'};"></div>
+                </div>
+                <div class="text-subtle" style="font-size:10px;">${usedGb.toFixed(1)}/${totGb.toFixed(0)}G${g.tempC != null ? ` · ${g.tempC}°C` : ''}</div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      ` : ''}
 
-        ${overTotal ? `<div class="text-xs" style="color:var(--c-error);margin-top:8px;font-weight:600;">⚠ 所选部署卡数 (${targetGpuCount}) 超出该机器物理总卡数 (${gpus.length} 卡)，请调整为 ≤ ${gpus.length} 卡。</div>` : ''}
-        ${overFree ? `<div class="text-xs" style="color:var(--c-warning);margin-top:8px;">提示：当前空闲 GPU 为 ${freeGpus.length} 张（所选 ${targetGpuCount} 卡），实际执行前请释放占用卡或调整卡数。</div>` : ''}
-      ` : `
-        <div class="text-xs text-muted" style="margin-top:6px;">尚未拉取该节点的实时 GPU 型号、显存、CPU 与内存信息，建议点击右上角「实时检测硬件配置」以便准确设计卡数与物理极限。</div>
-      `}
+      ${overTotal ? `<div class="text-xs" style="color:var(--c-error-ink);font-weight:600;">⚠ 所选部署卡数 (${targetGpuCount}) 超出该机器物理总卡数 (${gpus.length} 卡)，请调小。</div>` : ''}
+      ${overFree ? `<div class="text-xs" style="color:var(--c-warning-ink);">提示：当前空闲 GPU 为 ${freeGpus.length} 张（所选 ${targetGpuCount} 卡），执行前请确认释放占用卡。</div>` : ''}
     </div>
   `;
+}
+
+function renderEvolutionTrendSvg(rounds, roofline, competitors) {
+  const dec = roofline?.decodeRoofline || {};
+  const ceiling = dec.practicalTpotMs ? Number(dec.practicalTpotMs) : null;
+  const compWithTpot = (competitors || []).find((c) => c.tpot_ms != null && Number(c.tpot_ms) > 0);
+  const compVal = compWithTpot ? Number(compWithTpot.tpot_ms) : null;
+
+  const pts = (rounds || [])
+    .map((r) => ({ no: r.round_no, title: r.title, val: r.metrics_snapshot?.tpotMs }))
+    .filter((p) => p.val != null && Number(p.val) > 0);
+
+  const vals = [...pts.map((p) => Number(p.val))];
+  if (ceiling) vals.push(ceiling);
+  if (compVal) vals.push(compVal);
+  const maxVal = Math.max(10, ...(vals.length ? vals : [50])) * 1.18;
+  const W = 540;
+  const H = 138;
+  const padL = 42;
+  const padR = 18;
+  const padT = 14;
+  const padB = 24;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const yOf = (v) => padT + plotH - Math.min(1, Math.max(0, v / maxVal)) * plotH;
+
+  const gridYs = [0, 0.5, 1].map((t) => {
+    const v = maxVal * t;
+    const y = yOf(v);
+    return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--c-border)" stroke-width="1" stroke-dasharray="2 3" />
+            <text x="${padL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--c-ink-3)" font-family="var(--f-mono)">${v.toFixed(0)}</text>`;
+  }).join('');
+
+  const ceilLine = ceiling ? (() => {
+    const y = yOf(ceiling);
+    return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--c-success)" stroke-width="1.5" stroke-dasharray="5 4" />
+            <text x="${W - padR}" y="${(y - 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--c-success-ink)" font-family="var(--f-mono)">实用极限 ${ceiling}ms</text>`;
+  })() : '';
+
+  const compLine = compVal ? (() => {
+    const y = yOf(compVal);
+    return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--c-warning)" stroke-width="1.5" stroke-dasharray="4 4" />
+            <text x="${W - padR}" y="${(y - 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--c-warning-ink)" font-family="var(--f-mono)">${escapeHtml(compWithTpot.engine || '对标')} ${compVal}ms</text>`;
+  })() : '';
+
+  let pathHtml = '';
+  let dotsHtml = '';
+  if (pts.length > 0) {
+    const coords = pts.map((p, idx) => {
+      const x = pts.length === 1 ? padL + plotW * 0.35 : padL + (idx / (pts.length - 1)) * plotW;
+      const y = yOf(Number(p.val));
+      return { ...p, x, y };
+    });
+    if (coords.length > 1) {
+      const d = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+      pathHtml = `<path d="${d}" fill="none" stroke="var(--c-primary)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />`;
+    }
+    dotsHtml = coords.map((c) => `
+      <circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4" fill="var(--c-surface)" stroke="var(--c-primary)" stroke-width="2.2" />
+      <text x="${c.x.toFixed(1)}" y="${(c.y - 8).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--c-ink)" font-family="var(--f-mono)">${c.val}ms</text>
+      <text x="${c.x.toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="var(--c-ink-3)">第${c.no}轮</text>
+    `).join('');
+  } else {
+    dotsHtml = `<text x="${padL + plotW / 2}" y="${padT + plotH / 2 + 4}" text-anchor="middle" font-size="11.5" fill="var(--c-ink-3)">完成第 1 轮首次部署立基线后，自动绘制多轮 TPOT 演进曲线</text>`;
+  }
+
+  return `
+    <div class="eng-svg-box">
+      <div class="flex-between" style="flex-wrap:wrap;gap:6px;margin-bottom:6px;">
+        <span class="text-xs" style="font-weight:600;color:var(--c-ink);">多轮优化演进趋势（TPOT ms · 越低越好）</span>
+        <div class="eng-svg-legend" style="margin:0;">
+          <span><span class="eng-legend-dot" style="background:var(--c-primary);"></span>XEngine 实测</span>
+          ${ceiling ? `<span><span class="eng-legend-dot" style="background:var(--c-success);"></span>硬件实用极限</span>` : ''}
+          ${compVal ? `<span><span class="eng-legend-dot" style="background:var(--c-warning);"></span>竞品/测试报告</span>` : ''}
+        </div>
+      </div>
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;" role="img" aria-label="多轮优化趋势图">
+        ${gridYs}
+        ${ceilLine}
+        ${compLine}
+        ${pathHtml}
+        ${dotsHtml}
+      </svg>
+    </div>
+  `;
+}
+
+function renderLiveResourceBudget(ctx, machine, weight, gpuCount, oc) {
+  const probe = getMachineProbe(machine);
+  const gpus = probe?.gpus || [];
+  const st = machine ? (ctx.ui.storageProbes || {})[machine.id] : null;
+  const nGpus = Math.max(1, Number(gpuCount || 1));
+  const vramPerGpu = gpus[0]?.memTotalMiB ? (gpus[0].memTotalMiB / 1024) : 32;
+  const totalVram = vramPerGpu * nGpus;
+
+  // Real weight size from inspected metadata if present
+  let wGb = 0;
+  try {
+    const meta = typeof weight?.metadata === 'object' && weight?.metadata ? weight.metadata : JSON.parse(weight?.metadata_json || '{}');
+    const bytes = meta?.total_size_bytes || meta?.totalSizeBytes || 0;
+    if (bytes) wGb = bytes / (1024 ** 3);
+    else if (meta?.totalWeightGiB) wGb = Number(meta.totalWeightGiB);
+  } catch (_) {}
+  if (!wGb && weight?.name) {
+    const m = String(weight.name).match(/(\d+(?:\.\d+)?)\s*[bB]\b/);
+    if (m) wGb = Number(m[1]) * (/fp4|int4|awq|gptq/i.test(weight.name) ? 0.6 : /fp8|int8/i.test(weight.name) ? 1.0 : 2.0);
+  }
+  const rtGb = 2.2 * nGpus;
+  const kvAvailGb = Math.max(0, totalVram - wGb - rtGb);
+  const vramOver = (wGb + rtGb) > totalVram;
+  const wPct = Math.min(100, (wGb / Math.max(1, totalVram)) * 100);
+  const rtPct = Math.min(100 - wPct, (rtGb / Math.max(1, totalVram)) * 100);
+  const kvPct = Math.max(0, 100 - wPct - rtPct);
+
+  const items = [];
+  items.push(`
+    <div class="eng-budget-item">
+      <div class="eng-budget-head">
+        <span>GPU 显存分布 (${nGpus}×${vramPerGpu.toFixed(0)}GB)</span>
+        <span class="font-mono" style="color:${vramOver ? 'var(--c-error-ink)' : 'var(--c-ink)'};">${vramOver ? '显存不足' : `余 KV ${kvAvailGb.toFixed(1)} GB`}</span>
+      </div>
+      <div class="eng-budget-track">
+        <div class="eng-budget-seg" style="width:${wPct.toFixed(1)}%;background:${vramOver ? 'var(--c-error)' : 'var(--c-primary)'};" title="模型权重 ${wGb.toFixed(1)}GB"></div>
+        <div class="eng-budget-seg" style="width:${rtPct.toFixed(1)}%;background:var(--c-ink-4);" title="Runtime ${rtGb.toFixed(1)}GB"></div>
+        <div class="eng-budget-seg" style="width:${kvPct.toFixed(1)}%;background:var(--c-success);" title="可用 KV ${kvAvailGb.toFixed(1)}GB"></div>
+      </div>
+      <div class="text-xs text-subtle font-mono">权重 ~${wGb.toFixed(1)}G · 运行时 ~${rtGb.toFixed(1)}G · 可用 KV ${kvAvailGb.toFixed(1)}G</div>
+    </div>
+  `);
+
+  if (oc?.cpu_ram?.enabled) {
+    const q = Number(oc.cpu_ram.quota_gb || 0);
+    const avail = st?.memAvailableGiB ?? probe?.memTotalGiB ?? null;
+    const pct = avail ? Math.min(100, (q / avail) * 100) : 0;
+    const over = avail != null && q > avail;
+    const warn = !over && st?.safeDramQuotaGiB != null && q > st.safeDramQuotaGiB;
+    items.push(`
+      <div class="eng-budget-item">
+        <div class="eng-budget-head">
+          <span>CPU 内存配额</span>
+          <span class="font-mono" style="color:${over ? 'var(--c-error-ink)' : warn ? 'var(--c-warning-ink)' : 'var(--c-ink)'};">${q || 0} / ${avail ? `${avail} GiB` : '待检测'}</span>
+        </div>
+        <div class="eng-budget-track">
+          <div class="eng-budget-seg" style="width:${pct.toFixed(1)}%;background:${over ? 'var(--c-error)' : warn ? 'var(--c-warning)' : 'var(--c-info)'};"></div>
+        </div>
+      </div>
+    `);
+  }
+
+  if (oc?.local_disk?.enabled) {
+    const q = Number(oc.local_disk.quota_gb || 0);
+    const mp = matchPathMount(st?.mounts || [], oc.local_disk.path);
+    const avail = mp?.availGiB ?? null;
+    const pct = avail ? Math.min(100, (q / avail) * 100) : 0;
+    const over = avail != null && q > avail;
+    items.push(`
+      <div class="eng-budget-item">
+        <div class="eng-budget-head">
+          <span>本地磁盘配额</span>
+          <span class="font-mono" style="color:${over ? 'var(--c-error-ink)' : 'var(--c-ink)'};">${q || 0} / ${avail ? `${avail} GB` : '待检测'}</span>
+        </div>
+        <div class="eng-budget-track">
+          <div class="eng-budget-seg" style="width:${pct.toFixed(1)}%;background:${over ? 'var(--c-error)' : 'var(--c-primary)'};"></div>
+        </div>
+      </div>
+    `);
+  }
+
+  if (oc?.shared_storage?.enabled) {
+    const q = Number(oc.shared_storage.quota_gb || 0);
+    const mp = matchPathMount(st?.mounts || [], oc.shared_storage.path);
+    const avail = mp?.availGiB ?? null;
+    const pct = avail ? Math.min(100, (q / avail) * 100) : 0;
+    const over = avail != null && q > avail;
+    items.push(`
+      <div class="eng-budget-item">
+        <div class="eng-budget-head">
+          <span>共享存储配额</span>
+          <span class="font-mono" style="color:${over ? 'var(--c-error-ink)' : 'var(--c-ink)'};">${q || 0} / ${avail ? `${avail} GB` : '待检测'}</span>
+        </div>
+        <div class="eng-budget-track">
+          <div class="eng-budget-seg" style="width:${pct.toFixed(1)}%;background:${over ? 'var(--c-error)' : 'var(--c-auxiliary)'};"></div>
+        </div>
+      </div>
+    `);
+  }
+
+  return `<div class="flex-col" style="gap:12px;">${items.join('')}</div>`;
 }
 
 function defaultOffloadConfig(existing = null) {
@@ -692,197 +861,129 @@ function renderCampaignOverview(ctx) {
         }).join('')}
       </div>
 
-      <!-- 0. 端到端优化流程可视化图 -->
-      <div class="card-l2" style="margin-bottom:16px;">
-        <div class="card-header" style="flex-wrap:wrap;gap:8px;">
+      <!-- 0. 端到端优化流程可视化图（Linear 极简精密风格） -->
+      <div class="eng-section" style="margin-bottom:16px;">
+        <div class="eng-section-head">
           <div>
-            <h3 class="card-title">优化推进流程（可视化状态与快捷入口）</h3>
-            <div class="card-subtitle">支持从任意节点查看进度、发起执行；人工退回或测试人员提交新报告时，自动回到第 04 步开启新一轮迭代</div>
-          </div>
-          <div class="flex-row" style="gap:6px;">
-            ${campStatus}
-            ${camp.trigger_source === 'tester_report' ? statusTag('测试报告驱动', 'warning', false) : neutralTag('首次接入优化')}
-          </div>
-        </div>
-        <div class="card-body">
-          <div class="flow-strip">
-            ${flowNodes.map((n, idx) => {
-              const p = statePalette[n.state] || statePalette.todo;
-              return `
-                <div class="flow-node is-${n.state}">
-                  <div>
-                    <div class="flex-between" style="gap:4px;">
-                      <span class="font-mono text-xs" style="font-weight:700;color:var(--c-ink-3);">STEP ${n.step}</span>
-                      ${statusTag(p.badge, p.tone, n.state === 'active')}
-                    </div>
-                    <div style="font-size:14px;font-weight:700;margin-top:6px;color:var(--c-ink);">${escapeHtml(n.title)}</div>
-                    <div class="font-mono text-xs" style="font-weight:600;margin-top:5px;color:var(--c-ink);">${escapeHtml(n.metric)}</div>
-                    <div class="text-xs text-muted" style="margin-top:3px;line-height:1.45;">${escapeHtml(n.sub)}</div>
-                  </div>
-                  <div style="margin-top:12px;">${n.actionHtml}</div>
-                </div>
-                ${idx < flowNodes.length - 1 ? `
-                  <div class="flow-arrow" aria-hidden="true">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 5 7 7-7 7"/></svg>
-                  </div>
-                ` : ''}
-              `;
-            }).join('')}
-          </div>
-          <div class="flow-loop-bar">
-            <span>↺ <strong>多轮优化回环</strong>：人工验收退回、或阶段交付后测试人员提交新报告，均可基于当前里程碑继续开启 <strong>第 ${nextRoundNo} 轮</strong>（保留完整本地 Git 提交历史与回滚经验）。</span>
-            <span class="font-mono">本地分支：${escapeHtml(camp.evo_branch || '未绑定')}</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- 1. 项目总览 & 优化目标与部署约束 -->
-      <div class="card-l2" style="margin-bottom:16px;">
-        <div class="card-header" style="flex-wrap:wrap;gap:10px;">
-          <div>
-            <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
-              <h2 class="card-title" style="font-size:16px;">${escapeHtml(camp.name)} · 优化目标与部署约束</h2>
-              ${camp.external_cache_type && camp.external_cache_type !== 'none' ? statusTag(EXT_CACHE_LABELS[camp.external_cache_type] || camp.external_cache_type, 'info', false) : ''}
+            <div class="flex-row" style="gap:10px;flex-wrap:wrap;">
+              <h2 style="font-size:16px;font-weight:700;margin:0;color:var(--c-ink);">${escapeHtml(camp.name)}</h2>
+              ${campStatus}
+              ${camp.trigger_source === 'tester_report' ? statusTag('测试报告驱动', 'warning', false) : neutralTag('首次接入优化')}
             </div>
-            <div class="card-subtitle" style="margin-top:4px;">
-              算力机：<strong>${escapeHtml(camp.machine_name || camp.machine_id)}</strong>（${escapeHtml(hw.label || camp.machine_backend || '')}） ·
-              模型权重：<strong>${escapeHtml(camp.weight_name || camp.weight_id)}</strong>（${mp.weightGb || '—'} GB · ${mp.weightDtype || ''}）
+            <div class="text-xs text-muted" style="margin-top:4px;">
+              ${escapeHtml(camp.machine_name || camp.machine_id)} (${escapeHtml(hw.label || camp.machine_backend || '')}) ·
+              ${escapeHtml(camp.weight_name || camp.weight_id)} (${mp.weightGb || '—'}GB) ·
+              ${camp.target_gpu_count}卡 ${escapeHtml(camp.parallel_strategy || 'TP')} · ${Math.round((camp.target_context_len || 32768) / 1024)}K · C=${camp.target_concurrency || 16} · ${escapeHtml(summarizeOffloadConfig(camp.offload_config, camp.external_cache_type))}
             </div>
           </div>
           <div class="flex-row" style="gap:6px;flex-wrap:wrap;">
-            ${!hasBaseline ? `
-              <button type="button" class="btn btn-primary" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-mode="onboarding_baseline">
-                ${icon('play', 14)} 校验并首次部署立基线
-              </button>
-            ` : `
-              <button type="button" class="btn btn-primary" data-open-round-form="${escapeHtml(camp.id)}">
-                ${icon('plus', 14)} 开启第 ${nextRoundNo} 轮优化
-              </button>
-              <button type="button" class="btn" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-mode="candidate_verify">
-                ${icon('checkCircle', 14)} 发起正式验收
-              </button>
-            `}
-            <button type="button" class="btn" data-open-competitor-form="${escapeHtml(camp.id)}">
-              ${icon('upload', 14)} 录入测试报告 / 竞品基线
-            </button>
-            <button type="button" class="btn" data-open-campaign-form="${escapeHtml(camp.id)}">
-              ${icon('edit', 14)} 编辑约束
-            </button>
-            <button type="button" class="btn btn-sm" style="color:var(--c-error);" data-confirm-delete="campaign:${escapeHtml(camp.id)}" data-delete-label="${escapeHtml(camp.name)}">
-              ${icon('trash', 13)}
-            </button>
+            <button type="button" class="btn btn-sm" data-open-competitor-form="${escapeHtml(camp.id)}">${icon('upload', 13)} 录入测试报告</button>
+            <button type="button" class="btn btn-sm" data-open-campaign-form="${escapeHtml(camp.id)}">${icon('edit', 13)} 编辑起始条件</button>
+            <button type="button" class="btn btn-sm" style="color:var(--c-error);" data-confirm-delete="campaign:${escapeHtml(camp.id)}" data-delete-label="${escapeHtml(camp.name)}">${icon('trash', 13)}</button>
           </div>
         </div>
-
-        <div class="card-body">
-          <!-- 静态起始条件卡片 -->
-          <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:10px;">
-            <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
-              <div class="text-xs text-muted">部署卡数与并行拓扑</div>
-              <div class="font-mono" style="font-size:15px;font-weight:700;margin-top:3px;">${camp.target_gpu_count} 卡 · ${escapeHtml(camp.parallel_strategy || 'TP')}</div>
-              <div class="text-xs text-subtle">执行时按实时空闲 GPU 动态分配卡槽</div>
-            </div>
-            <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
-              <div class="text-xs text-muted">目标上下文、并发与 KV 精度</div>
-              <div class="font-mono" style="font-size:15px;font-weight:700;margin-top:3px;">${Math.round((camp.target_context_len || 32768) / 1024)}K · C=${camp.target_concurrency || 16} · ${escapeHtml((camp.kv_cache_dtype || 'bf16').toUpperCase())}</div>
-              <div class="text-xs text-subtle">HBM KV 池容量由显存余量动态推导</div>
-            </div>
-            <div style="padding:10px 12px;border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface-2);">
-              <div class="text-xs text-muted">分级 KV 卸载与挂载</div>
-              <div style="font-size:13px;font-weight:700;margin-top:3px;">${escapeHtml(summarizeOffloadConfig(camp.offload_config, camp.external_cache_type))}</div>
-              <div class="text-xs text-subtle truncate">
-                ${camp.offload_config?.shared_storage?.enabled ? escapeHtml(camp.offload_config.shared_storage.path || '') : camp.offload_config?.local_disk?.enabled ? escapeHtml(camp.offload_config.local_disk.path || '') : 'GPU HBM 默认常开'}
+        <div class="eng-section-body">
+          <div class="eng-flow-strip">
+            ${flowNodes.map((n) => `
+              <div class="eng-flow-step is-${n.state}">
+                <div>
+                  <div class="flex-between" style="gap:6px;">
+                    <span class="flex-row" style="gap:6px;"><span class="eng-step-dot is-${n.state}"></span><span class="font-mono text-xs text-subtle">${n.step}</span></span>
+                    <span class="text-xs text-subtle">${(statePalette[n.state] || statePalette.todo).badge}</span>
+                  </div>
+                  <div style="font-size:13.5px;font-weight:600;margin-top:8px;color:var(--c-ink);">${escapeHtml(n.title)}</div>
+                  <div class="font-mono text-xs" style="font-weight:600;margin-top:4px;color:var(--c-ink);">${escapeHtml(n.metric)}</div>
+                  <div class="text-xs text-subtle" style="margin-top:2px;line-height:1.4;">${escapeHtml(n.sub)}</div>
+                </div>
+                <div>${n.actionHtml}</div>
               </div>
-            </div>
+            `).join('')}
           </div>
-
-          ${camp.charter_notes ? `<div class="text-xs text-muted" style="padding:8px 10px;border-left:3px solid var(--c-accent);background:var(--c-surface-2);border-radius:4px;">工程期望备注：${escapeHtml(camp.charter_notes)}</div>` : ''}
+          <div class="flow-loop-bar">
+            <span>↺ <strong>多轮闭环</strong>：验收退回或测试人员提交新报告后，直接基于当前里程碑开启 <strong>第 ${nextRoundNo} 轮</strong>，保留完整本地 Git 提交历史。</span>
+            <span class="font-mono">分支：${escapeHtml(camp.evo_branch || '未绑定')}</span>
+          </div>
         </div>
       </div>
 
-      <!-- 2. 硬件物理极限 (Roofline) + 逼近与扩展物理极限路径 -->
-      <div class="card-l2" style="margin-bottom:16px;">
-        <div class="card-header">
+      <!-- 2. 硬件物理极限 (Roofline) + 原生 SVG 多轮演进趋势图 + 策略诊断 -->
+      <div class="eng-section" style="margin-bottom:16px;">
+        <div class="eng-section-head">
           <div>
-            <h3 class="card-title">硬件物理极限（Roofline）与天花板突破分析</h3>
-            <div class="card-subtitle">
-              基于实测硬件 ${escapeHtml(hw.label || '未知')} × ${hw.gpuCount || 1}（有效带宽 ${hw.effectiveBwGbps || '—'} GB/s · 有效算力 ${hw.effectiveTflops || '—'} TFLOPS · 总显存 ${hw.totalVramGb || '—'} GB）与模型真实元数据计算${hw.specExact ? '' : '（估算值）'}
+            <h3 style="font-size:14.5px;font-weight:600;margin:0;color:var(--c-ink);">硬件物理极限（Roofline）与多轮演进趋势</h3>
+            <div class="text-xs text-muted" style="margin-top:3px;">
+              ${escapeHtml(hw.label || '未知')} × ${hw.gpuCount || 1} · 有效带宽 ${hw.effectiveBwGbps || '—'} GB/s · 有效算力 ${hw.effectiveTflops || '—'} TFLOPS · 总显存 ${hw.totalVramGb || '—'} GB${hw.specExact ? '' : '（估算）'}
             </div>
           </div>
           <div class="flex-row">
-            ${curM.receiptId ? statusTag(`当前最佳：${curM.receiptId.slice(0, 14)}`, 'info', false) : statusTag('待建立首次实测基线', 'warning', false)}
+            ${curM.receiptId ? statusTag(`当前最佳：${curM.receiptId.slice(0, 14)}`, 'info', false) : neutralTag('待建立首次实测基线')}
           </div>
         </div>
-        <div class="card-body">
-          <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:14px;">
+        <div class="eng-section-body flex-col" style="gap:16px;">
+          <div class="eng-metric-grid-3">
             <!-- Decode 带宽墙 -->
-            <div style="padding:12px;border:1px solid var(--c-border);border-radius:var(--r-md);">
-              <div class="flex-between">
-                <span class="text-xs text-muted" style="font-weight:600;">① Decode 显存带宽墙 (单流)</span>
+            <div class="eng-kpi">
+              <div class="eng-kpi-label">
+                <span>Decode 显存带宽墙</span>
                 ${dec.mbuPct != null ? statusTag(`MBU ${dec.mbuPct}%`, dec.mbuPct >= 75 ? 'success' : dec.mbuPct >= 50 ? 'info' : 'warning', false) : neutralTag('待实测')}
               </div>
-              <div class="font-mono" style="font-size:18px;font-weight:700;margin-top:6px;">
-                ${dec.practicalTpotMs || '—'} ms <span class="text-xs text-muted" style="font-weight:400;">实用极限 (理论 ${dec.theoryTpotMs || '—'}ms)</span>
+              <div class="eng-kpi-num">${dec.practicalTpotMs || '—'}<span class="eng-kpi-unit">ms 实用极限</span></div>
+              <div class="eng-kpi-sub">
+                理论 ${dec.theoryTpotMs || '—'}ms (${dec.practicalTps || '—'} tok/s) · 实测 <strong>${dec.currentTpotMs != null ? `${dec.currentTpotMs}ms` : '未测'}</strong>
               </div>
-              <div class="text-xs text-subtle" style="margin-top:3px;">
-                极限单流：${dec.practicalTps || '—'} tok/s · 当前实测：<strong>${dec.currentTpotMs != null ? `${dec.currentTpotMs} ms (${dec.currentC1Tps} tok/s)` : '尚未实测'}</strong>
-              </div>
-              ${pctBar(dec.mbuPct, (dec.mbuPct || 0) >= 75 ? 'var(--c-success)' : 'var(--c-accent)')}
+              ${pctBar(dec.mbuPct, (dec.mbuPct || 0) >= 75 ? 'var(--c-success)' : 'var(--c-primary)')}
             </div>
 
             <!-- Prefill 算力墙 -->
-            <div style="padding:12px;border:1px solid var(--c-border);border-radius:var(--r-md);">
-              <div class="flex-between">
-                <span class="text-xs text-muted" style="font-weight:600;">② Prefill 算力墙 (${Math.round((pre.refTokens || 8192) / 1024)}K 提示)</span>
+            <div class="eng-kpi">
+              <div class="eng-kpi-label">
+                <span>Prefill 算力墙 (${Math.round((pre.refTokens || 8192) / 1024)}K)</span>
                 ${pre.mfuPct != null ? statusTag(`MFU ${pre.mfuPct}%`, pre.mfuPct >= 60 ? 'success' : 'info', false) : neutralTag('待实测')}
               </div>
-              <div class="font-mono" style="font-size:18px;font-weight:700;margin-top:6px;">
-                ${pre.practicalTtftMs || '—'} ms <span class="text-xs text-muted" style="font-weight:400;">实用极限 (理论 ${pre.theoryTtftMs || '—'}ms)</span>
-              </div>
-              <div class="text-xs text-subtle" style="margin-top:3px;">
-                当前实测 TTFT：<strong>${pre.currentTtftMs != null ? `${pre.currentTtftMs} ms` : '尚未实测'}</strong>
-                ${cap.externalApcTtftMs ? ` · 焱融 APC 命中突破值：<strong style="color:var(--c-success);">~${cap.externalApcTtftMs}ms</strong>` : ''}
+              <div class="eng-kpi-num">${pre.practicalTtftMs || '—'}<span class="eng-kpi-unit">ms 实用极限</span></div>
+              <div class="eng-kpi-sub">
+                理论 ${pre.theoryTtftMs || '—'}ms · 实测 <strong>${pre.currentTtftMs != null ? `${pre.currentTtftMs}ms` : '未测'}</strong>
+                ${cap.externalApcTtftMs ? ` · APC 命中 <strong style="color:var(--c-success-ink);">~${cap.externalApcTtftMs}ms</strong>` : ''}
               </div>
               ${pctBar(pre.mfuPct, (pre.mfuPct || 0) >= 60 ? 'var(--c-success)' : 'var(--c-info)')}
             </div>
 
             <!-- 容量与并发墙 -->
-            <div style="padding:12px;border:1px solid var(--c-border);border-radius:var(--r-md);">
-              <div class="flex-between">
-                <span class="text-xs text-muted" style="font-weight:600;">③ 显存与外置 KV 容量墙</span>
-                ${cap.externalCacheEnabled ? statusTag('已扩展外置池', 'success', false) : neutralTag('纯 HBM')}
+            <div class="eng-kpi">
+              <div class="eng-kpi-label">
+                <span>显存与分级 KV 容量墙</span>
+                ${cap.externalCacheEnabled ? statusTag('已启用分级扩展', 'success', false) : neutralTag('纯 HBM')}
               </div>
-              <div class="font-mono" style="font-size:18px;font-weight:700;margin-top:6px;">
-                ${cap.externalCacheEnabled ? `${cap.totalMaxConcurrency} 路` : `${cap.hbmMaxConcurrency || 0} 路`}
-                <span class="text-xs text-muted" style="font-weight:400;">@${Math.round((cap.targetContextLen || 32768) / 1024)}K (目标 ${cap.targetConcurrency} 路)</span>
-              </div>
-              <div class="text-xs text-subtle" style="margin-top:3px;">
-                纯 HBM 可用 KV ${cap.availableHbmKvGb || 0}GB (${cap.hbmMaxConcurrency || 0}路) · 每 1K token 占 ${cap.kvMbPer1kTokens || '—'} MB
+              <div class="eng-kpi-num">${cap.externalCacheEnabled ? cap.totalMaxConcurrency : (cap.hbmMaxConcurrency || 0)}<span class="eng-kpi-unit">路 @${Math.round((cap.targetContextLen || 32768) / 1024)}K</span></div>
+              <div class="eng-kpi-sub">
+                目标 ${cap.targetConcurrency} 路 · 纯 HBM 可用 ${cap.availableHbmKvGb || 0}GB (${cap.hbmMaxConcurrency || 0}路)
               </div>
               ${pctBar(Math.min(100, ((cap.externalCacheEnabled ? cap.totalMaxConcurrency : cap.hbmMaxConcurrency) / Math.max(1, cap.targetConcurrency)) * 100), (cap.externalCacheEnabled ? cap.totalMaxConcurrency : cap.hbmMaxConcurrency) >= cap.targetConcurrency ? 'var(--c-success)' : 'var(--c-warning)')}
             </div>
           </div>
 
+          ${renderEvolutionTrendSvg(rounds, rf, competitors)}
+
           <!-- 逼近极限 vs 扩展极限 vs 竞品反超 -->
-          <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;">
-            <div style="padding:10px 12px;border-radius:var(--r-md);background:var(--c-surface-2);border:1px solid var(--c-border);">
-              <div class="text-xs" style="font-weight:700;color:var(--c-ink);margin-bottom:6px;">如何逼近当前物理极限（L1 / L3）</div>
-              <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-muted);line-height:1.6;">
+          <div class="eng-metric-grid-3">
+            <div class="eng-soft-block">
+              <div class="text-xs" style="font-weight:600;color:var(--c-ink);margin-bottom:6px;">逼近当前物理极限（L1 / L3）</div>
+              <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-ink-2);line-height:1.6;">
                 ${(recs.approaching || []).map((t) => `<li>${escapeHtml(t)}</li>`).join('') || '<li>采集首次基线后自动生成诊断建议</li>'}
               </ul>
             </div>
-            <div style="padding:10px 12px;border-radius:var(--r-md);background:var(--c-surface-2);border:1px solid var(--c-border);">
-              <div class="text-xs" style="font-weight:700;color:var(--c-ink);margin-bottom:6px;">如何扩展/突破物理极限（L2 / L4）</div>
-              <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-muted);line-height:1.6;">
+            <div class="eng-soft-block">
+              <div class="text-xs" style="font-weight:600;color:var(--c-ink);margin-bottom:6px;">扩展与突破物理极限（L2 / L4）</div>
+              <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-ink-2);line-height:1.6;">
                 ${(recs.expanding || []).map((t) => `<li>${escapeHtml(t)}</li>`).join('')}
               </ul>
             </div>
-            <div style="padding:10px 12px;border-radius:var(--r-md);background:var(--c-surface-2);border:1px solid var(--c-border);">
-              <div class="text-xs" style="font-weight:700;color:var(--c-ink);margin-bottom:6px;">竞品对标与测试报告反超策略</div>
-              <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-muted);line-height:1.6;">
+            <div class="eng-soft-block">
+              <div class="text-xs" style="font-weight:600;color:var(--c-ink);margin-bottom:6px;">竞品与测试报告反超建议</div>
+              <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-ink-2);line-height:1.6;">
                 ${(recs.competitor || []).length
                   ? recs.competitor.map((t) => `<li>${escapeHtml(t)}</li>`).join('')
-                  : '<li>点击右上角「录入测试报告 / 竞品基线」导入 vLLM/SGLang 或测试人员报告，系统将自动计算逐项差距。</li>'}
+                  : '<li>点击右上角「录入测试报告」导入外部实测，自动计算逐项差距。</li>'}
               </ul>
             </div>
           </div>
@@ -1827,17 +1928,23 @@ function renderCampaignFormSubpage(ctx) {
           </details>
         </div>
 
-        <!-- 右侧粘性配置摘要 -->
-        <div class="card-l2" style="position:sticky;top:16px;">
-          <div class="card-header"><h3 class="card-title">起始条件核对</h3></div>
-          <div class="card-body flex-col" style="gap:10px;font-size:12.5px;">
-            <div><span class="text-muted">算力机：</span><strong>${escapeHtml(selMachine?.name || '未选')}</strong> (${escapeHtml(selMachine?.backend || '')})</div>
-            <div><span class="text-muted">模型权重：</span><strong>${escapeHtml(selWeight?.name || '未选')}</strong></div>
-            <div><span class="text-muted">卡数与拓扑：</span><strong class="font-mono">${f.target_gpu_count} 卡 · ${escapeHtml(f.parallel_strategy)}</strong></div>
-            <div><span class="text-muted">上下文与并发：</span><strong class="font-mono">${Math.round((f.target_context_len || 32768) / 1024)}K · C=${f.target_concurrency} · ${escapeHtml((f.kv_cache_dtype || 'bf16').toUpperCase())}</strong></div>
-            <div><span class="text-muted">分级挂载：</span><strong>${escapeHtml(summarizeOffloadConfig(f.offload_config, f.external_cache_type))}</strong></div>
-            <div class="text-xs text-subtle">GPU 卡槽、HBM KV 池容量及性能对标目标均在运行与迭代阶段动态计算。</div>
-            <div style="border-top:1px solid var(--c-border);padding-top:12px;display:flex;flex-direction:column;gap:8px;">
+        <!-- 右侧粘性配置摘要 + 实时资源配额预算 -->
+        <div class="eng-section" style="position:sticky;top:16px;">
+          <div class="eng-section-head"><h3 style="font-size:14px;font-weight:600;margin:0;">起始条件与实时资源预算</h3></div>
+          <div class="eng-section-body flex-col" style="gap:14px;font-size:12.5px;">
+            <div class="flex-col" style="gap:6px;">
+              <div class="flex-between"><span class="text-muted">算力机</span><strong class="font-mono">${escapeHtml(selMachine?.name || '未选')}</strong></div>
+              <div class="flex-between"><span class="text-muted">模型权重</span><strong class="truncate" style="max-width:170px;" title="${escapeHtml(selWeight?.name || '')}">${escapeHtml(selWeight?.name || '未选')}</strong></div>
+              <div class="flex-between"><span class="text-muted">卡数 / 拓扑</span><strong class="font-mono">${f.target_gpu_count} 卡 · ${escapeHtml(f.parallel_strategy)}</strong></div>
+              <div class="flex-between"><span class="text-muted">上下文 / 并发</span><strong class="font-mono">${Math.round((f.target_context_len || 32768) / 1024)}K · C=${f.target_concurrency} · ${escapeHtml((f.kv_cache_dtype || 'bf16').toUpperCase())}</strong></div>
+              <div class="flex-between"><span class="text-muted">分级挂载</span><strong style="text-align:right;">${escapeHtml(summarizeOffloadConfig(f.offload_config, f.external_cache_type))}</strong></div>
+            </div>
+
+            <div style="border-top:1px solid var(--c-border-light, var(--c-border));padding-top:12px;">
+              ${renderLiveResourceBudget(ctx, selMachine, selWeight, f.target_gpu_count, f.offload_config)}
+            </div>
+
+            <div style="border-top:1px solid var(--c-border-light, var(--c-border));padding-top:12px;display:flex;flex-direction:column;gap:8px;">
               <button type="button" class="btn btn-primary" style="width:100%;justify-content:center;" data-submit-campaign="${isEdit ? escapeHtml(f.editId) : 'new'}">${isEdit ? '保存并重算物理极限' : '创建优化项目并测算物理极限'}</button>
               <button type="button" class="btn" style="width:100%;justify-content:center;" data-task-view="campaigns">取消返回</button>
             </div>

@@ -18,6 +18,15 @@ from pydantic import BaseModel, Field
 
 from .ai_tester import BUILTIN_PROVIDER_PRESETS, discover_provider_models, test_ai_model, test_ai_provider
 from .campaigns import compute_roofline, parse_tester_report_text
+from .day0_agent import (
+    DEFAULT_DAY0_SYSTEM_PROMPT,
+    DEFAULT_DAY0_USER_PROMPT_TEMPLATE,
+    build_rendered_day0_prompt,
+    get_day0_prompt_template,
+    row_to_day0_run,
+    save_day0_prompt_template,
+    trigger_day0_run,
+)
 from .db import REPO_ROOT, get_conn, get_db_path, init_db, mask_secret, utc_now
 from .local_catalog import (
     _COMP_CACHE_DIRNAME,
@@ -854,6 +863,23 @@ def api_bootstrap() -> dict[str, Any]:
             ).fetchall()
         except Exception:
             custom_suites_rows = []
+        try:
+            day0_runs = [
+                row_to_day0_run(r)
+                for r in conn.execute(
+                    "SELECT * FROM day0_runs ORDER BY created_at DESC LIMIT 120"
+                ).fetchall()
+            ]
+            day0_prompt_tpl = get_day0_prompt_template(conn)
+        except Exception:
+            day0_runs = []
+            day0_prompt_tpl = {
+                "key": "day0_runner",
+                "title": "Day-0 StepRunner 自动编写提示词模板",
+                "system_prompt": DEFAULT_DAY0_SYSTEM_PROMPT,
+                "user_prompt_template": DEFAULT_DAY0_USER_PROMPT_TEMPLATE,
+                "is_default": True,
+            }
     finally:
         conn.close()
 
@@ -873,6 +899,8 @@ def api_bootstrap() -> dict[str, Any]:
         "evolutionExports": evolution_exports,
         "campaigns": campaigns,
         "tasks": tasks,
+        "day0Runs": day0_runs,
+        "day0PromptTemplate": day0_prompt_tpl,
         "sandboxes": sandboxes,
         "releases": releases,
         "evalithSuites": merged_suites,
@@ -3781,6 +3809,113 @@ def delete_custom_suite(suite_id: str) -> dict[str, Any]:
         return {"deleted": True, "id": suite_id}
     finally:
         conn.close()
+
+
+# ── Day-0 AI Runner Auto-Generation, Prompt Editing & Manual Retry APIs ──
+
+
+class Day0PromptTemplateIn(BaseModel):
+    system_prompt: str = ""
+    user_prompt_template: str = ""
+    reset: bool = False
+
+
+class Day0TriggerIn(BaseModel):
+    model_pk: str = ""
+    system_prompt: str = ""
+    user_prompt: str = ""
+    user_feedback: str = ""
+    auto_apply: bool = True
+    save_as_default_prompt: bool = False
+
+
+class Day0PreviewIn(BaseModel):
+    user_feedback: str = ""
+
+
+@app.get("/api/day0/prompt-template")
+def api_get_day0_prompt_template() -> dict[str, Any]:
+    tpl = get_day0_prompt_template()
+    return {
+        **tpl,
+        "default_system_prompt": DEFAULT_DAY0_SYSTEM_PROMPT,
+        "default_user_prompt_template": DEFAULT_DAY0_USER_PROMPT_TEMPLATE,
+    }
+
+
+@app.put("/api/day0/prompt-template")
+def api_update_day0_prompt_template(body: Day0PromptTemplateIn) -> dict[str, Any]:
+    return save_day0_prompt_template(
+        system_prompt=body.system_prompt,
+        user_prompt_template=body.user_prompt_template,
+        reset=body.reset,
+    )
+
+
+@app.get("/api/tasks/{task_id}/day0-runs")
+def api_list_task_day0_runs(task_id: str) -> list[dict[str, Any]]:
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM day0_runs WHERE task_id = ? ORDER BY attempt_no DESC, created_at DESC",
+            (task_id,),
+        ).fetchall()
+        return [row_to_day0_run(r) for r in rows]
+    finally:
+        conn.close()
+
+
+@app.post("/api/tasks/{task_id}/day0-runs/preview-prompt")
+def api_preview_task_day0_prompt(task_id: str, body: Day0PreviewIn | None = None) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        task = conn.execute("SELECT * FROM pipeline_tasks WHERE id = ?", (task_id,)).fetchone()
+        if not task:
+            raise HTTPException(status_code=404, detail=f"任务不存在：{task_id}")
+        task_d = dict(task)
+        machine = conn.execute("SELECT * FROM machines WHERE id = ?", (task_d["machine_id"],)).fetchone()
+        weight = conn.execute("SELECT * FROM model_weights WHERE id = ?", (task_d["weight_id"],)).fetchone()
+        prev_row = conn.execute(
+            "SELECT * FROM day0_runs WHERE task_id = ? ORDER BY attempt_no DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        prev_d = row_to_day0_run(prev_row) if prev_row else None
+        tpl = get_day0_prompt_template(conn)
+        sp, up, diag = build_rendered_day0_prompt(
+            task=task_d,
+            machine=dict(machine) if machine else None,
+            weight=dict(weight) if weight else None,
+            template=tpl,
+            previous_run=prev_d,
+            user_feedback=(body.user_feedback if body else ""),
+        )
+        return {
+            "system_prompt": sp,
+            "user_prompt": up,
+            "template_system_prompt": tpl["system_prompt"],
+            "template_user_prompt": tpl["user_prompt_template"],
+            "next_attempt_no": (prev_d["attempt_no"] + 1) if prev_d else 1,
+            "diag": diag,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/tasks/{task_id}/day0-runs")
+def api_trigger_task_day0_run(task_id: str, body: Day0TriggerIn) -> dict[str, Any]:
+    try:
+        return trigger_day0_run(
+            task_id=task_id,
+            trigger_source="manual_retry",
+            model_pk=body.model_pk.strip(),
+            system_prompt=body.system_prompt,
+            user_prompt=body.user_prompt,
+            user_feedback=body.user_feedback,
+            auto_apply=body.auto_apply,
+            save_as_default_prompt=body.save_as_default_prompt,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 # ── Static Frontend Hosting ──

@@ -427,6 +427,47 @@ def init_db() -> None:
                 FOREIGN KEY (machine_id) REFERENCES machines(id) ON DELETE RESTRICT,
                 FOREIGN KEY (weight_id) REFERENCES model_weights(id) ON DELETE RESTRICT
             );
+
+            CREATE TABLE IF NOT EXISTS prompt_templates (
+                key TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                system_prompt TEXT NOT NULL,
+                user_prompt_template TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS day0_runs (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                campaign_id TEXT NOT NULL DEFAULT '',
+                machine_id TEXT NOT NULL DEFAULT '',
+                weight_id TEXT NOT NULL DEFAULT '',
+                attempt_no INTEGER NOT NULL DEFAULT 1,
+                trigger_source TEXT NOT NULL DEFAULT 'auto_preflight',
+                status TEXT NOT NULL DEFAULT 'queued',
+                backend TEXT NOT NULL DEFAULT '',
+                model_type TEXT NOT NULL DEFAULT '',
+                precision TEXT NOT NULL DEFAULT '',
+                world_size INTEGER NOT NULL DEFAULT 1,
+                ai_model_pk TEXT NOT NULL DEFAULT '',
+                ai_model_label TEXT NOT NULL DEFAULT '',
+                system_prompt TEXT NOT NULL DEFAULT '',
+                user_prompt TEXT NOT NULL DEFAULT '',
+                user_feedback TEXT NOT NULL DEFAULT '',
+                raw_response TEXT NOT NULL DEFAULT '',
+                generated_files_json TEXT NOT NULL DEFAULT '[]',
+                apply_dir TEXT NOT NULL DEFAULT '',
+                applied INTEGER NOT NULL DEFAULT 0,
+                validation_ok INTEGER,
+                validation_summary TEXT NOT NULL DEFAULT '',
+                validation_log TEXT NOT NULL DEFAULT '',
+                error_message TEXT NOT NULL DEFAULT '',
+                log_text TEXT NOT NULL DEFAULT '',
+                started_at TEXT,
+                finished_at TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
 

@@ -1529,11 +1529,20 @@ function renderTaskQueue(ctx) {
             </div>
             ${liveTask.error_message ? (() => {
               const isDay0 = /Day-0|capabilities ERROR|does not support model_type|runner=NONE/i.test(`${liveTask.error_message || ''}\n${liveTask.log_text || ''}`);
+              const latestD0 = (ctx.data.day0Runs || []).find((r) => r.task_id === liveTask.id);
               return `
                 <div class="flex-between flex-wrap" style="gap:10px;margin-top:12px;padding:10px 12px;border-radius:var(--r-md);background:var(--c-error-bg);border:1px solid var(--c-error-border);">
-                  <div class="text-xs" style="color:var(--c-error-ink);font-weight:500;">当前阻断：${escapeHtml(liveTask.error_message)}</div>
+                  <div class="flex-row flex-wrap" style="gap:8px;">
+                    <span class="text-xs" style="color:var(--c-error-ink);font-weight:500;">当前阻断：${escapeHtml(liveTask.error_message)}</span>
+                    ${latestD0 ? statusTag(
+                      ['queued', 'running'].includes(latestD0.status) ? `AI 编写中 #${latestD0.attempt_no}` : (latestD0.validation_ok ? `AI 已生成 #${latestD0.attempt_no}` : `AI #${latestD0.attempt_no} 待重试`),
+                      ['queued', 'running'].includes(latestD0.status) ? 'navy' : (latestD0.validation_ok ? 'success' : 'warning'),
+                      ['queued', 'running'].includes(latestD0.status),
+                    ) : ''}
+                  </div>
                   <div class="flex-row flex-wrap" style="gap:6px;">
-                    ${isDay0 && liveTask.campaign_id ? `<button type="button" class="btn btn-sm btn-primary" data-jump-day0-round="${escapeHtml(liveTask.id)}">${icon('plus', 12)} 发起 Day-0 适配轮次</button>` : ''}
+                    ${isDay0 ? `<button type="button" class="btn btn-sm btn-primary" data-open-day0-retry="${escapeHtml(liveTask.id)}">${icon('sparkles', 12)} ${latestD0 ? '再次触发 AI / 改提示词' : '触发 AI 编写 Runner'}</button>` : ''}
+                    ${isDay0 && liveTask.campaign_id ? `<button type="button" class="btn btn-sm" data-jump-day0-round="${escapeHtml(liveTask.id)}">${icon('plus', 12)} 发起 Day-0 轮次</button>` : ''}
                     ${isDay0 ? `<button type="button" class="btn btn-sm" data-jump-components="xengine">切换 XEngine 版本</button>` : ''}
                     <button type="button" class="btn btn-sm" data-retry-task="${escapeHtml(liveTask.id)}">调整参数重跑</button>
                     <button type="button" class="btn btn-sm" data-jump-task-issue="${escapeHtml(liveTask.id)}">建档问题单</button>
@@ -1597,8 +1606,8 @@ function renderTaskQueue(ctx) {
                       <td class="col-actions">
                         <div class="flex-row" style="justify-content:flex-end;gap:4px;">
                           <button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(t.id)}">日志</button>
-                          ${isDay0 && t.campaign_id ? `<button type="button" class="btn btn-sm btn-primary" data-jump-day0-round="${escapeHtml(t.id)}">Day-0 适配</button>` : ''}
-                          ${t.status === 'failed' && !(isDay0 && t.campaign_id) ? `<button type="button" class="btn btn-sm" data-retry-task="${escapeHtml(t.id)}">重跑</button>` : ''}
+                          ${isDay0 ? `<button type="button" class="btn btn-sm btn-primary" data-open-day0-retry="${escapeHtml(t.id)}">${icon('sparkles', 12)} AI 编写</button>` : ''}
+                          ${t.status === 'failed' && !isDay0 ? `<button type="button" class="btn btn-sm" data-retry-task="${escapeHtml(t.id)}">重跑</button>` : ''}
                           ${t.result_receipt_id ? `<button type="button" class="btn btn-sm btn-primary" data-goto-review="${escapeHtml(t.result_receipt_id)}">验收</button>` : ''}
                           ${t.status === 'running' || t.status === 'queued' ? `<button type="button" class="btn btn-sm" data-cancel-task="${escapeHtml(t.id)}">取消</button>` : ''}
                           <button type="button" class="btn btn-sm" style="color:var(--c-error);" data-confirm-delete="task:${escapeHtml(t.id)}" data-delete-label="${escapeHtml(t.name)}">${icon('trash', 12)}</button>

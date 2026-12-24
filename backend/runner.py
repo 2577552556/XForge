@@ -22,6 +22,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from .day0_agent import trigger_day0_run
 from .db import get_conn, utc_now
 from .local_catalog import load_cached_local_catalog
 from .prober import _run_remote_or_local
@@ -523,6 +524,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         preflight_ok = False
         day0_required = False
         preflight_errors: list[str] = []
+        preflight_diag: dict[str, Any] = {}
 
         if image_uri:
             ok_img, out_img, _ = _run_remote_or_local(machine, f"docker images -q {shlex.quote(image_uri)}", timeout_s=10)
@@ -549,6 +551,13 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                 if raw_json_str:
                     try:
                         diag = json.loads(raw_json_str)
+                        preflight_diag = {
+                            "backend": diag.get("backend") or machine["backend"],
+                            "model_type": diag.get("model_type") or "",
+                            "precision": diag.get("precision") or "bf16",
+                            "world_size": diag.get("tp_size") or world_size,
+                            "capabilities_error": "\n".join(diag.get("errors") or []),
+                        }
                         preflight_ok = bool(diag.get("ok"))
                         runner_cls = diag.get("runner_class")
                         preflight_errors = diag.get("errors") or []
@@ -592,11 +601,24 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                 _finish_task(task_id, "completed", "预检通过（可直接部署）")
             elif day0_required:
                 msg = (
-                    "Day-0 新模型场景：当前 XEngine 后端暂无该模型架构的 StepRunner。"
-                    "请先基于基础容器（如 vLLM 0.33）采集 HF Eager 逐层 logits 参考，编写首个 StepRunner 后再发起基线验证。"
+                    "Day-0 新模型场景：当前 XEngine 后端暂无该模型架构的 StepRunner，"
+                    "已自动触发 AI 编写 Day-0 Runner。"
                 )
                 _append_log(task_id, f"RESULT: {msg}")
-                _finish_task(task_id, "failed", "需 Day-0 Runner", msg)
+                try:
+                    d0 = trigger_day0_run(
+                        task_id=task_id,
+                        trigger_source="auto_preflight",
+                        diag=preflight_diag or None,
+                        auto_apply=True,
+                    )
+                    if d0.get("status") == "needs_model":
+                        _append_log(task_id, f"[Day-0 AI] 已创建记录 {d0['id']}（未配置可用 AI 模型，请绑定后在任务详情中手动触发）。")
+                    else:
+                        _append_log(task_id, f"[Day-0 AI] 已自动启动第 {d0['attempt_no']} 次 AI 编写（run_id={d0['id']}，模型={d0.get('ai_model_label') or '默认'}）…")
+                except Exception as exc_d0:
+                    _append_log(task_id, f"[Day-0 AI WARN] 自动触发失败：{exc_d0}")
+                _finish_task(task_id, "failed", "需 Day-0 Runner（已自动触发 AI）", msg)
             else:
                 msg = "部署参数不满足 Runner 约束：" + "；".join(preflight_errors)
                 _append_log(task_id, f"RESULT: {msg}")
@@ -624,11 +646,25 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             if not preflight_ok:
                 msg = (
                     "离线预检未通过（"
-                    + ("需先编写 Day-0 Runner" if day0_required else "；".join(preflight_errors) or "环境未通过")
+                    + ("需先编写 Day-0 Runner，已自动触发 AI 编写" if day0_required else "；".join(preflight_errors) or "环境未通过")
                     + "），已中止自动拉起沙箱。"
                 )
                 _append_log(task_id, f"BLOCKED: {msg}")
-                _finish_task(task_id, "failed", "预检阻断", msg)
+                if day0_required:
+                    try:
+                        d0 = trigger_day0_run(
+                            task_id=task_id,
+                            trigger_source="auto_preflight",
+                            diag=preflight_diag or None,
+                            auto_apply=True,
+                        )
+                        if d0.get("status") == "needs_model":
+                            _append_log(task_id, f"[Day-0 AI] 已创建记录 {d0['id']}（未配置可用 AI 模型，请绑定后在任务详情中手动触发）。")
+                        else:
+                            _append_log(task_id, f"[Day-0 AI] 已自动启动第 {d0['attempt_no']} 次 AI 编写（run_id={d0['id']}，模型={d0.get('ai_model_label') or '默认'}）…")
+                    except Exception as exc_d0:
+                        _append_log(task_id, f"[Day-0 AI WARN] 自动触发失败：{exc_d0}")
+                _finish_task(task_id, "failed", "预检阻断（已自动触发 Day-0 AI）" if day0_required else "预检阻断", msg)
                 return
             if not base_image:
                 msg = "自动拉起受管沙箱必须选择一个基础运行镜像。"

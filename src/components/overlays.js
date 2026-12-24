@@ -63,6 +63,8 @@ export function renderOverlays(ctx) {
     else if (d.type === 'image-load-tar') c = buildImageLoadTarDrawer(ctx, d);
     else if (d.type === 'oenv-form') c = buildOfflineEnvForm(ctx, d);
     else if (d.type === 'task-detail') c = buildTaskDetail(ctx, d);
+    else if (d.type === 'day0-retry') c = buildDay0RetryDrawer(ctx, d);
+    else if (d.type === 'day0-prompt') c = buildDay0PromptDrawer(ctx, d);
     else if (d.type === 'sandbox-form') c = buildSandboxForm(ctx, d);
     else if (d.type === 'sandbox-logs') c = buildSandboxLogs(ctx, d);
     else if (d.type === 'release-form') c = buildReleaseForm(ctx, d);
@@ -1435,6 +1437,16 @@ function parseTaskBlockInfo(t) {
   return { isDay0, mType, backend, capErrLine };
 }
 
+function day0StatusTag(run) {
+  if (!run) return statusTag('未触发', 'neutral', false);
+  if (run.status === 'running' || run.status === 'queued') return statusTag(`AI 编写中 #${run.attempt_no}`, 'navy', true);
+  if (run.status === 'completed' && run.validation_ok === true) return statusTag(`已生成 · 校验通过 #${run.attempt_no}`, 'success', false);
+  if (run.status === 'completed') return statusTag(`已生成 #${run.attempt_no}`, 'info', false);
+  if (run.status === 'needs_retry') return statusTag(`效果未达标 · 可重试 #${run.attempt_no}`, 'warning', false);
+  if (run.status === 'needs_model') return statusTag('待配置 AI 模型', 'warning', false);
+  return statusTag(`编写失败 #${run.attempt_no}`, 'error', false);
+}
+
 function buildTaskDetail(ctx, d) {
   const t = (ctx.data.tasks || []).find((x) => x.id === d.id);
   if (!t) return { titleHtml: '任务详情', size: 'xl', tabs: [], bodyHtml: '', footerHtml: '' };
@@ -1444,14 +1456,101 @@ function buildTaskDetail(ctx, d) {
   const sbx = t.sandbox_id ? (ctx.data.sandboxes || []).find((s) => s.id === t.sandbox_id) : null;
   const blk = parseTaskBlockInfo(t);
   const camp = t.campaign_id ? (ctx.data.campaigns || []).find((c) => c.id === t.campaign_id) : null;
+  const day0Runs = (ctx.data.day0Runs || [])
+    .filter((r) => r.task_id === t.id)
+    .sort((a, b) => (b.attempt_no || 0) - (a.attempt_no || 0));
+  const activeRunId = d.day0RunId && day0Runs.some((r) => r.id === d.day0RunId) ? d.day0RunId : day0Runs[0]?.id;
+  const activeRun = day0Runs.find((r) => r.id === activeRunId) || null;
+  const anyDay0Running = day0Runs.some((r) => ['queued', 'running'].includes(r.status));
 
   const blockActionHtml = t.error_message ? `
     <div class="flex-row flex-wrap" style="gap:6px;">
-      ${blk.isDay0 && t.campaign_id ? `<button type="button" class="btn btn-sm btn-primary" data-jump-day0-round="${escapeHtml(t.id)}">${icon('plus', 13)} 发起 Day-0 适配轮次</button>` : ''}
+      ${blk.isDay0 ? `<button type="button" class="btn btn-sm btn-primary" data-open-day0-retry="${escapeHtml(t.id)}">${icon('sparkles', 13)} ${day0Runs.length ? '不达标 · 再次触发 AI 编写' : '立即触发 AI 编写 Runner'}</button>` : ''}
+      ${blk.isDay0 ? `<button type="button" class="btn btn-sm" data-open-day0-prompt="1">修改提示词</button>` : ''}
+      ${blk.isDay0 && t.campaign_id ? `<button type="button" class="btn btn-sm" data-jump-day0-round="${escapeHtml(t.id)}">${icon('plus', 13)} 发起 Day-0 适配轮次</button>` : ''}
       ${blk.isDay0 ? `<button type="button" class="btn btn-sm" data-jump-components="xengine">切换 XEngine 版本</button>` : ''}
       <button type="button" class="btn btn-sm" data-retry-task="${escapeHtml(t.id)}">调整参数重跑</button>
       <button type="button" class="btn btn-sm" data-jump-task-issue="${escapeHtml(t.id)}">建档到问题库</button>
       ${t.campaign_id ? `<button type="button" class="btn btn-sm" data-jump-campaign="${escapeHtml(t.campaign_id)}">查看所属项目</button>` : ''}
+    </div>
+  ` : '';
+
+  const day0PanelHtml = (blk.isDay0 || day0Runs.length > 0) ? `
+    <div class="eng-section" style="margin:0;">
+      <div class="eng-section-head">
+        <div class="flex-row flex-wrap" style="gap:8px;">
+          <strong class="text-sm">${icon('sparkles', 14)} Day-0 StepRunner AI 自动编写与迭代</strong>
+          ${day0StatusTag(activeRun)}
+          ${day0Runs.length > 1 ? `
+            <div class="choice-pills" style="gap:4px;">
+              ${day0Runs.map((r) => `
+                <button type="button" class="choice-pill ${r.id === activeRun?.id ? 'is-selected' : ''}" style="padding:2px 8px;font-size:11.5px;" data-select-day0-attempt="${escapeHtml(r.id)}">
+                  #${r.attempt_no} ${r.trigger_source === 'auto_preflight' ? '自动' : '手动'}
+                </button>
+              `).join('')}
+            </div>
+          ` : ''}
+        </div>
+        <div class="flex-row flex-wrap" style="gap:6px;">
+          <button type="button" class="btn btn-sm" data-open-day0-prompt="1">修改默认提示词</button>
+          <button type="button" class="btn btn-sm btn-primary" data-open-day0-retry="${escapeHtml(t.id)}" ${anyDay0Running ? 'disabled' : ''}>
+            ${icon('sparkles', 13)} ${day0Runs.length ? '效果不达标 · 再次触发 AI' : '手动触发 AI 编写'}
+          </button>
+        </div>
+      </div>
+      <div class="eng-section-body flex-col" style="gap:10px;">
+        ${!activeRun ? `
+          <div class="text-xs text-muted">
+            检测到当前后端（<code>${escapeHtml(blk.backend || '未知')}</code>）缺少 <code>${escapeHtml(blk.model_type || '该模型')}</code> 的 StepRunner。新任务在离线预检发现缺少 Runner 时会自动触发 AI 编写；您也可以点击右上角按钮立即手动触发或修改提示词。
+          </div>
+        ` : `
+          <div class="kv-grid cols-3" style="margin:0;">
+            <div class="kv-item">
+              <div class="kv-key">使用 AI 模型</div>
+              <div class="kv-val text-xs font-mono">${escapeHtml(activeRun.ai_model_label || '尚未绑定可用模型')}</div>
+            </div>
+            <div class="kv-item">
+              <div class="kv-key">触发方式 / 目标</div>
+              <div class="kv-val text-xs font-mono">${activeRun.trigger_source === 'auto_preflight' ? '预检自动触发' : '人工手动触发'} · ${escapeHtml(activeRun.backend)} / ${escapeHtml(activeRun.model_type)}</div>
+            </div>
+            <div class="kv-item">
+              <div class="kv-key">校验结论</div>
+              <div class="kv-val text-xs">${escapeHtml(activeRun.validation_summary || activeRun.error_message || (['queued', 'running'].includes(activeRun.status) ? 'AI 正在编写与校验中…' : '—'))}</div>
+            </div>
+          </div>
+          ${activeRun.status === 'needs_model' ? `
+            <div class="flex-between flex-wrap" style="gap:8px;padding:8px 10px;border-radius:var(--r-md);background:var(--c-warning-bg);border:1px solid var(--c-warning-border);">
+              <span class="text-xs" style="color:var(--c-warning-ink);">${escapeHtml(activeRun.error_message || '尚未配置可用 AI 模型')}</span>
+              <button type="button" class="btn btn-sm btn-primary" data-nav="ai-models">前往 AI 模型配置</button>
+            </div>
+          ` : ''}
+          ${activeRun.user_feedback ? `
+            <div class="text-xs" style="padding:8px 10px;border-radius:var(--r-md);background:var(--c-bg-soft);color:var(--c-ink);">
+              <strong>本轮人工改进要求：</strong>${escapeHtml(activeRun.user_feedback)}
+            </div>
+          ` : ''}
+          ${(activeRun.generated_files || []).length ? `
+            <details class="card-l3" open>
+              <summary class="text-xs fw-600" style="cursor:pointer;">
+                AI 生成源码（${activeRun.generated_files.length} 个文件${activeRun.applied && activeRun.apply_dir ? ` · 已写入 ${escapeHtml(activeRun.apply_dir)}` : ''}）
+              </summary>
+              <div class="flex-col" style="gap:8px;margin-top:8px;">
+                ${activeRun.generated_files.map((gf) => codeBlock({ title: gf.path, lang: 'python', content: gf.content })).join('')}
+              </div>
+            </details>
+          ` : ''}
+          ${activeRun.validation_log ? `
+            <details class="card-l3">
+              <summary class="text-xs fw-600" style="cursor:pointer;">自动校验日志（py_compile + capabilities --json）</summary>
+              <div style="margin-top:8px;">${codeBlock({ title: 'validation.log', lang: 'log', content: activeRun.validation_log })}</div>
+            </details>
+          ` : ''}
+          <details class="card-l3" ${['queued', 'running', 'failed'].includes(activeRun.status) ? 'open' : ''}>
+            <summary class="text-xs fw-600" style="cursor:pointer;">AI 编写执行日志（${['queued', 'running'].includes(activeRun.status) ? '实时刷新中' : '已结束'}）</summary>
+            <div style="margin-top:8px;">${codeBlock({ title: `day0-${activeRun.attempt_no}.log`, lang: 'log', content: activeRun.log_text || '等待输出…' })}</div>
+          </details>
+        `}
+      </div>
     </div>
   ` : '';
 
@@ -1465,10 +1564,11 @@ function buildTaskDetail(ctx, d) {
         title: blk.isDay0 ? '离线预检阻断 · 需 Day-0 架构适配' : '任务阻断 / 报错信息',
         fact: t.error_message,
         cause: blk.isDay0
-          ? `后端 ${blk.backend || '当前目标机'} 锁定的 XEngine 版本暂未支持 ${blk.mType || '该模型架构'}，可直接发起 Day-0 适配轮次、切换含最新适配的 XEngine 版本，或建档至问题库跟踪。`
+          ? `后端 ${blk.backend || '当前目标机'} 锁定的 XEngine 版本暂未支持 ${blk.mType || '该模型架构'}。系统在检测到缺少 Runner 时会自动触发 AI 编写；若效果不达标，可修改提示词并手动再次触发。`
           : '',
         actionHtml: blockActionHtml,
       }) : ''}
+      ${day0PanelHtml}
       ${kvGrid([
         { key: '任务 ID', val: t.id, mono: true, copy: t.id },
         { key: '当前步骤 / Verdict', val: `${t.current_step}${t.verdict_status ? ` · ${t.verdict_status}` : ''}` },
@@ -1487,12 +1587,150 @@ function buildTaskDetail(ctx, d) {
     `,
     footerHtml: `
       ${t.result_receipt_id ? `<button type="button" class="btn btn-primary" data-goto-review="${escapeHtml(t.result_receipt_id)}">${icon('review', 14)} 去人工验收台试测与签核</button>` : ''}
-      ${!isActive && blk.isDay0 && t.campaign_id ? `<button type="button" class="btn btn-primary" data-jump-day0-round="${escapeHtml(t.id)}">${icon('plus', 14)} 发起 Day-0 适配轮次</button>` : ''}
+      ${!isActive && blk.isDay0 ? `<button type="button" class="btn btn-primary" data-open-day0-retry="${escapeHtml(t.id)}" ${anyDay0Running ? 'disabled' : ''}>${icon('sparkles', 14)} ${day0Runs.length ? '再次触发 AI 编写' : '触发 AI 编写 Runner'}</button>` : ''}
+      ${!isActive && blk.isDay0 && t.campaign_id ? `<button type="button" class="btn" data-jump-day0-round="${escapeHtml(t.id)}">${icon('plus', 14)} 发起 Day-0 适配轮次</button>` : ''}
       ${!isActive && t.status === 'failed' ? `<button type="button" class="btn" data-retry-task="${escapeHtml(t.id)}">${icon('play', 14)} 调整参数重跑</button>` : ''}
       ${!isActive && t.status === 'failed' ? `<button type="button" class="btn" data-jump-task-issue="${escapeHtml(t.id)}">${icon('agent', 14)} 建档问题单</button>` : ''}
       ${!isActive && t.campaign_id ? `<button type="button" class="btn" data-jump-campaign="${escapeHtml(t.campaign_id)}">回到所属项目</button>` : ''}
       ${sbx?.status === 'running' ? `<button type="button" class="btn btn-danger-soft" data-confirm-stop-sandbox="${escapeHtml(sbx.id)}" data-target-name="${escapeHtml(sbx.container_name)}">停止沙箱释卡</button>` : ''}
       ${isActive ? `<button type="button" class="btn btn-danger-soft" data-cancel-task="${escapeHtml(t.id)}">终止任务</button>` : ''}
+      <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
+    `,
+  };
+}
+
+function buildDay0RetryDrawer(ctx, d) {
+  const t = (ctx.data.tasks || []).find((x) => x.id === d.taskId);
+  const f = d.form || {
+    model_pk: '',
+    user_feedback: '',
+    system_prompt: '',
+    user_prompt: '',
+    auto_apply: true,
+    save_as_default_prompt: false,
+    next_attempt_no: 1,
+  };
+  d.form = f;
+  const models = (ctx.data.aiModels || []).filter((m) => m.enabled);
+  const roleBinding = (ctx.data.roleBindings || []).find((r) => r.role_key === 'day0_runner');
+  const quickChips = [
+    '补齐 NVFP4 / FP8 量化权重加载与反量化逻辑',
+    '修复 py_compile 语法或模块导入错误',
+    '确保 capabilities.py 的 BackendCapability 注册项与 model_type 完全匹配',
+    '严格对齐 Hugging Face Eager 逐层前向与 RoPE / Norm 语义',
+  ];
+
+  return {
+    size: 'xl',
+    titleHtml: `<span>${icon('sparkles', 16)} 手动触发第 ${f.next_attempt_no || 1} 次 Day-0 AI 编写</span> ${t ? neutralTag(t.name) : ''}`,
+    tabs: [],
+    bodyHtml: `
+      ${models.length === 0 ? alertBanner({
+        tone: 'warning',
+        title: '尚未配置可用 AI 模型',
+        fact: '当前没有已启用的 AI 模型，触发后将无法直接调用 LLM。',
+        actionHtml: `<button type="button" class="btn btn-sm btn-primary" data-nav="ai-models">前往 AI 模型配置</button>`,
+      }) : ''}
+
+      <div class="field-group">
+        <label class="field-label">选择编写模型（不选则自动使用 Day-0 Agent 绑定模型）</label>
+        <div class="choice-pills">
+          <button type="button" class="choice-pill ${!f.model_pk ? 'is-selected' : ''}" data-pick-day0-model="">
+            自动选择（Day-0 Agent 默认）
+          </button>
+          ${models.map((m) => {
+            const isBound = roleBinding && (roleBinding.primary_model_id === m.id || roleBinding.fallback_model_id === m.id);
+            return `
+              <button type="button" class="choice-pill ${f.model_pk === m.id ? 'is-selected' : ''}" data-pick-day0-model="${escapeHtml(m.id)}">
+                ${escapeHtml(m.display_name || m.model_id)}${isBound ? ' · 已绑定' : ''}
+              </button>
+            `;
+          }).join('')}
+        </div>
+      </div>
+
+      <div class="field-group">
+        <div class="flex-between" style="margin-bottom:6px;">
+          <label class="field-label" style="margin:0;">效果不达标原因 / 本轮改进要求（可选，会注入上下文）</label>
+          <button type="button" class="btn btn-sm" data-day0-rerender-prompt="${escapeHtml(d.taskId)}">按反馈重新生成提示词</button>
+        </div>
+        <div class="choice-pills" style="margin-bottom:8px;">
+          ${quickChips.map((chip) => `
+            <button type="button" class="choice-pill" style="font-size:11.5px;padding:3px 9px;" data-day0-quick-feedback="${escapeHtml(chip)}">+ ${escapeHtml(chip)}</button>
+          `).join('')}
+        </div>
+        <textarea class="textarea-field" rows="3" placeholder="例如：上一版缺少 modelopt NVFP4 权重解析，或 capabilities 复检仍报错，请重点修正…" data-form-field="user_feedback">${escapeHtml(f.user_feedback || '')}</textarea>
+      </div>
+
+      <div class="field-group">
+        <div class="flex-between" style="margin-bottom:4px;">
+          <label class="field-label" style="margin:0;">System Prompt（系统提示词 · 可直接修改）</label>
+          <button type="button" class="btn btn-sm" data-open-day0-prompt="1">编辑全局模板</button>
+        </div>
+        <textarea class="textarea-field font-mono" rows="6" style="font-size:12px;line-height:1.55;" data-form-field="system_prompt">${escapeHtml(f.system_prompt || '')}</textarea>
+      </div>
+
+      <div class="field-group">
+        <label class="field-label">User Prompt（本次发送给 AI 的完整提示词 · 可直接任意修改）</label>
+        <textarea class="textarea-field font-mono" rows="12" style="font-size:12px;line-height:1.55;" data-form-field="user_prompt">${escapeHtml(f.user_prompt || '')}</textarea>
+      </div>
+
+      <div class="flex-col" style="gap:8px;">
+        <label class="flex-row" style="cursor:pointer;">
+          <input type="checkbox" class="checkbox-ctrl" ${f.auto_apply !== false ? 'checked' : ''} data-form-check="auto_apply" />
+          <span class="text-sm">生成后自动写入目标机隔离工作区并执行 <code>py_compile</code> + <code>capabilities --json</code> 复检</span>
+        </label>
+        <label class="flex-row" style="cursor:pointer;">
+          <input type="checkbox" class="checkbox-ctrl" ${f.save_as_default_prompt ? 'checked' : ''} data-form-check="save_as_default_prompt" />
+          <span class="text-sm">同步将当前 System Prompt 保存为全局默认 Day-0 提示词</span>
+        </label>
+      </div>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-submit-day0-retry="${escapeHtml(d.taskId)}">${icon('sparkles', 14)} 立即触发第 ${f.next_attempt_no || 1} 次 AI 编写</button>
+      <button type="button" class="btn" data-open-task-detail="${escapeHtml(d.taskId)}">返回任务日志</button>
+      <button type="button" class="btn" data-close-overlay="drawer">取消</button>
+    `,
+  };
+}
+
+function buildDay0PromptDrawer(ctx, d) {
+  const tpl = ctx.data.day0PromptTemplate || {};
+  const f = d.form || {
+    system_prompt: tpl.system_prompt || '',
+    user_prompt_template: tpl.user_prompt_template || '',
+  };
+  d.form = f;
+  const vars = [
+    '{{model_name}}', '{{model_path}}', '{{backend}}', '{{model_type}}',
+    '{{precision}}', '{{world_size}}', '{{suggested_file_path}}', '{{suggested_class_name}}',
+    '{{capabilities_error}}', '{{model_config_json}}', '{{reference_excerpt}}',
+    '{{previous_attempt_summary}}', '{{user_feedback}}',
+  ];
+
+  return {
+    size: 'xl',
+    titleHtml: `<span>编辑全局默认 Day-0 提示词模板</span> ${neutralTag('自动触发 & 手动重试共用')}`,
+    tabs: [],
+    bodyHtml: `
+      <div class="text-xs text-muted" style="line-height:1.6;">
+        当离线预检检测到目标后端缺少 Runner 时，系统会使用此模板自动渲染上下文并触发 AI 编写。可用模板变量：
+        <div class="flex-row flex-wrap" style="gap:4px;margin-top:6px;">
+          ${vars.map((v) => `<code style="padding:2px 6px;border-radius:4px;background:var(--c-bg-soft);font-size:11px;">${escapeHtml(v)}</code>`).join('')}
+        </div>
+      </div>
+      <div class="field-group">
+        <label class="field-label">默认 System Prompt（系统角色与输出格式规范）</label>
+        <textarea class="textarea-field font-mono" rows="9" style="font-size:12px;line-height:1.55;" data-form-field="system_prompt">${escapeHtml(f.system_prompt || '')}</textarea>
+      </div>
+      <div class="field-group">
+        <label class="field-label">默认 User Prompt 模板（支持上方模板变量）</label>
+        <textarea class="textarea-field font-mono" rows="13" style="font-size:12px;line-height:1.55;" data-form-field="user_prompt_template">${escapeHtml(f.user_prompt_template || '')}</textarea>
+      </div>
+    `,
+    footerHtml: `
+      <button type="button" class="btn btn-primary" data-submit-day0-prompt="save">${icon('check', 14)} 保存为全局默认</button>
+      <button type="button" class="btn" data-submit-day0-prompt="reset">恢复内置默认</button>
       <button type="button" class="btn" data-close-overlay="drawer">关闭</button>
     `,
   };

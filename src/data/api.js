@@ -157,4 +157,13 @@ export const api = {
   createSuite: (payload) => request('POST', '/api/suites', payload),
   updateSuite: (id, payload) => request('PUT', `/api/suites/${encodeURIComponent(id)}`, payload),
   deleteSuite: (id) => request('DELETE', `/api/suites/${encodeURIComponent(id)}`),
+
+  // Day-0 AI Runner Auto-Generation, Prompt Editing & Manual Retry
+  getDay0PromptTemplate: () => request('GET', '/api/day0/prompt-template'),
+  updateDay0PromptTemplate: (payload) => request('PUT', '/api/day0/prompt-template', payload),
+  listTaskDay0Runs: (taskId) => request('GET', `/api/tasks/${encodeURIComponent(taskId)}/day0-runs`),
+  previewDay0Prompt: (taskId, userFeedback = '') =>
+    request('POST', `/api/tasks/${encodeURIComponent(taskId)}/day0-runs/preview-prompt`, { user_feedback: userFeedback }),
+  triggerDay0Run: (taskId, payload) =>
+    request('POST', `/api/tasks/${encodeURIComponent(taskId)}/day0-runs`, payload),
 };

@@ -352,7 +352,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-pick-sizing-tier],[data-pick-sizing],[data-toggle-sizing],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-open-suite-form],[data-suite-template],[data-suite-pick],[data-suite-toggle-gate],[data-suite-add-gate],[data-suite-remove-gate],[data-suite-cgate-pick],[data-suite-add-scenario],[data-suite-remove-scenario],[data-suite-sc-pick],[data-suite-toggle-agent-trace],[data-submit-suite],[data-delete-suite],[data-use-suite-for-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-jump-day0-round],[data-jump-task-issue],[data-retry-task],[data-jump-campaign],[data-jump-components],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-pick-sizing-tier],[data-pick-sizing],[data-toggle-sizing],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-open-suite-form],[data-suite-template],[data-suite-pick],[data-suite-toggle-gate],[data-suite-add-gate],[data-suite-remove-gate],[data-suite-cgate-pick],[data-suite-add-scenario],[data-suite-remove-scenario],[data-suite-sc-pick],[data-suite-toggle-agent-trace],[data-submit-suite],[data-delete-suite],[data-use-suite-for-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-select-day0-attempt],[data-open-day0-retry],[data-pick-day0-model],[data-day0-quick-feedback],[data-day0-rerender-prompt],[data-submit-day0-retry],[data-open-day0-prompt],[data-submit-day0-prompt],[data-jump-day0-round],[data-jump-task-issue],[data-retry-task],[data-jump-campaign],[data-jump-components],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -1652,6 +1652,112 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (el.dataset.openTaskDetail) { ctx.ui.drawer = { type: 'task-detail', id: el.dataset.openTaskDetail }; renderOverlays(ctx); return; }
+    if (el.dataset.selectDay0Attempt && ctx.ui.drawer?.type === 'task-detail') {
+      ctx.ui.drawer.day0RunId = el.dataset.selectDay0Attempt;
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.openDay0Retry) {
+      const tid = el.dataset.openDay0Retry;
+      await withBusy(`day0-preview:${tid}`, async () => {
+        const prev = await api.previewDay0Prompt(tid, '');
+        ctx.ui.drawer = {
+          type: 'day0-retry',
+          taskId: tid,
+          form: {
+            model_pk: '',
+            user_feedback: '',
+            system_prompt: prev.system_prompt || '',
+            user_prompt: prev.user_prompt || '',
+            auto_apply: true,
+            save_as_default_prompt: false,
+            next_attempt_no: prev.next_attempt_no || 1,
+          },
+        };
+        renderOverlays(ctx);
+      });
+      return;
+    }
+    if (el.dataset.pickDay0Model !== undefined && ctx.ui.drawer?.type === 'day0-retry') {
+      ctx.ui.drawer.form.model_pk = el.dataset.pickDay0Model;
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.day0QuickFeedback && ctx.ui.drawer?.type === 'day0-retry') {
+      const f = ctx.ui.drawer.form;
+      const chip = el.dataset.day0QuickFeedback;
+      f.user_feedback = f.user_feedback?.trim() ? `${f.user_feedback.trim()}\n- ${chip}` : `- ${chip}`;
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.day0RerenderPrompt && ctx.ui.drawer?.type === 'day0-retry') {
+      const tid = el.dataset.day0RerenderPrompt;
+      const f = ctx.ui.drawer.form;
+      const prev = await api.previewDay0Prompt(tid, f.user_feedback || '');
+      f.user_prompt = prev.user_prompt || f.user_prompt;
+      if (!f.system_prompt?.trim()) f.system_prompt = prev.system_prompt || '';
+      renderOverlays(ctx);
+      showToast('已将最新改进反馈注入提示词', 'success');
+      return;
+    }
+    if (el.dataset.submitDay0Retry && ctx.ui.drawer?.type === 'day0-retry') {
+      const tid = el.dataset.submitDay0Retry;
+      const f = ctx.ui.drawer.form || {};
+      const created = await api.triggerDay0Run(tid, {
+        model_pk: f.model_pk || '',
+        system_prompt: f.system_prompt || '',
+        user_prompt: f.user_prompt || '',
+        user_feedback: f.user_feedback || '',
+        auto_apply: f.auto_apply !== false,
+        save_as_default_prompt: Boolean(f.save_as_default_prompt),
+      });
+      ctx.ui.drawer = { type: 'task-detail', id: tid, day0RunId: created.id };
+      await reloadBootstrap(true);
+      renderOverlays(ctx);
+      showToast(
+        created.status === 'needs_model'
+          ? '尚未配置可用 AI 模型，请前往「AI 模型配置」绑定后重试'
+          : `已触发第 ${created.attempt_no} 次 Day-0 AI 编写（${created.ai_model_label || '默认模型'}）`,
+        created.status === 'needs_model' ? 'warning' : 'success',
+      );
+      return;
+    }
+    if (el.dataset.openDay0Prompt) {
+      const tpl = await api.getDay0PromptTemplate();
+      ctx.data.day0PromptTemplate = tpl;
+      ctx.ui.drawer = {
+        type: 'day0-prompt',
+        form: {
+          system_prompt: tpl.system_prompt || '',
+          user_prompt_template: tpl.user_prompt_template || '',
+        },
+      };
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.submitDay0Prompt && ctx.ui.drawer?.type === 'day0-prompt') {
+      const action = el.dataset.submitDay0Prompt;
+      const f = ctx.ui.drawer.form || {};
+      const saved = await api.updateDay0PromptTemplate(
+        action === 'reset'
+          ? { reset: true }
+          : { system_prompt: f.system_prompt || '', user_prompt_template: f.user_prompt_template || '', reset: false },
+      );
+      ctx.data.day0PromptTemplate = saved;
+      if (action === 'reset') {
+        ctx.ui.drawer.form = {
+          system_prompt: saved.system_prompt,
+          user_prompt_template: saved.user_prompt_template,
+        };
+        renderOverlays(ctx);
+        showToast('已恢复内置默认 Day-0 提示词模板', 'info');
+      } else {
+        ctx.ui.drawer = null;
+        renderOverlays(ctx);
+        showToast('全局默认 Day-0 提示词模板已保存', 'success');
+      }
+      return;
+    }
     if (el.dataset.jumpDay0Round) {
       const t = (ctx.data.tasks || []).find((x) => x.id === el.dataset.jumpDay0Round);
       if (t && t.campaign_id) {
@@ -2512,10 +2618,11 @@ window.addEventListener('hashchange', () => {
 renderAll();
 reloadBootstrap();
 
-// Live 2s polling while any pipeline task or release build is active (pauses when tab hidden, §1 frontend-architecture)
+// Live 2s polling while any pipeline task, Day-0 AI run, or release build is active (pauses when tab hidden, §1 frontend-architecture)
 setInterval(async () => {
   if (document.hidden) return;
   const hasRunning = (ctx.data.tasks || []).some((t) => ['queued', 'running'].includes(t.status))
+    || (ctx.data.day0Runs || []).some((r) => ['queued', 'running'].includes(r.status))
     || (ctx.data.releases || []).some((r) => ['queued', 'building'].includes(r.status));
   if (!hasRunning) return;
   try {

@@ -952,7 +952,7 @@ document.addEventListener('click', async (e) => {
             if (target.editId === 'new') target.name = `${mw[0].name} 性能优化`;
           }
           const m = (ctx.data.machines || []).find((x) => x.id === val);
-          const freeGpu = (m?.lastProbe?.gpus || []).find((g) => (g.memUsedMiB || 0) < 4096);
+          const freeGpu = (m?.last_probe?.gpus || m?.lastProbe?.gpus || []).find((g) => (g.memUsedMiB || 0) < 4096);
           if (freeGpu) target.gpu_indices = String(freeGpu.index);
         }
         if (formKey === 'campaign' && field === 'weight_id' && target.editId === 'new') {
@@ -962,7 +962,7 @@ document.addEventListener('click', async (e) => {
         if (formKey === 'campaign' && field === 'target_gpu_count') {
           const cnt = Math.max(1, Number(val) || 1);
           const m = (ctx.data.machines || []).find((x) => x.id === target.machine_id);
-          const freeGpus = (m?.lastProbe?.gpus || []).filter((g) => (g.memUsedMiB || 0) < 4096).slice(0, cnt);
+          const freeGpus = (m?.last_probe?.gpus || m?.lastProbe?.gpus || []).filter((g) => (g.memUsedMiB || 0) < 4096).slice(0, cnt);
           if (freeGpus.length === cnt) target.gpu_indices = freeGpus.map((g) => g.index).join(',');
         }
         renderPage();
@@ -980,7 +980,7 @@ document.addEventListener('click', async (e) => {
         const mw = (ctx.data.weights || []).filter((w) => w.machine_id === val);
         if (mw.length && !mw.some((w) => w.id === f.weight_id)) f.weight_id = mw[0].id;
         const m = (ctx.data.machines || []).find((x) => x.id === val);
-        const freeGpu = (m?.lastProbe?.gpus || []).find((g) => (g.memUsedMiB || 0) < 4096);
+        const freeGpu = (m?.last_probe?.gpus || m?.lastProbe?.gpus || []).find((g) => (g.memUsedMiB || 0) < 4096);
         if (freeGpu) f.gpu_indices = String(freeGpu.index);
       }
       if (field === 'weight_id' && !f.nameTouched) {

@@ -133,6 +133,84 @@ function deriveTaskSteps(t) {
   });
 }
 
+function getMachineProbe(m) {
+  return m?.last_probe || m?.lastProbe || null;
+}
+
+function renderMachineHardwarePanel(ctx, machine, targetGpuCount = null) {
+  if (!machine) return '';
+  const probe = getMachineProbe(machine);
+  const gpus = probe?.gpus || [];
+  const isProbing = ctx.ui.busyKey === `probe:${machine.id}`;
+  const freeGpus = gpus.filter((g) => (g.memUsedMiB || 0) < 4096);
+  const firstGpu = gpus[0];
+  const vramGb = firstGpu?.memTotalMiB ? (firstGpu.memTotalMiB / 1024).toFixed(1) : null;
+  const overTotal = targetGpuCount != null && gpus.length > 0 && Number(targetGpuCount) > gpus.length;
+  const overFree = targetGpuCount != null && gpus.length > 0 && !overTotal && Number(targetGpuCount) > freeGpus.length;
+
+  return `
+    <div style="border:1px solid var(--c-border);border-radius:var(--r-md);background:var(--c-surface);padding:12px 14px;">
+      <div class="flex-between" style="flex-wrap:wrap;gap:8px;margin-bottom:${probe ? '10px' : '0'};">
+        <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
+          <span class="text-xs" style="font-weight:700;color:var(--c-ink);">当前选中机器硬件配置：${escapeHtml(machine.name)}</span>
+          ${probe
+            ? statusTag(`已检测 · ${gpus.length}卡 (${freeGpus.length}空闲)`, 'success', false)
+            : statusTag('尚未实时检测', 'warning', false)}
+          ${machine.last_probe_at ? `<span class="text-xs text-subtle font-mono">上次检测 ${fmtDate(machine.last_probe_at)}</span>` : ''}
+        </div>
+        <button type="button" class="btn btn-sm ${probe ? '' : 'btn-primary'}" data-probe-machine="${escapeHtml(machine.id)}" ${isProbing ? 'disabled' : ''}>
+          ${icon('refresh', 13)} ${isProbing ? '正在 SSH 检测硬件…' : '实时检测硬件配置'}
+        </button>
+      </div>
+
+      ${probe ? `
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px;margin-bottom:${gpus.length ? '10px' : '0'};">
+          <div style="padding:8px 10px;border-radius:8px;background:var(--c-surface-tray);border:1px solid var(--c-border);">
+            <div class="text-xs text-subtle">GPU 型号与数量</div>
+            <div class="text-xs font-mono" style="font-weight:700;margin-top:2px;color:var(--c-ink);">${gpus.length}× ${escapeHtml(firstGpu?.name || machine.backend || '未知')}</div>
+          </div>
+          <div style="padding:8px 10px;border-radius:8px;background:var(--c-surface-tray);border:1px solid var(--c-border);">
+            <div class="text-xs text-subtle">单卡 / 总显存</div>
+            <div class="text-xs font-mono" style="font-weight:700;margin-top:2px;color:var(--c-ink);">${vramGb ? `${vramGb} GB / ${(Number(vramGb) * gpus.length).toFixed(0)} GB` : '—'}</div>
+          </div>
+          <div style="padding:8px 10px;border-radius:8px;background:var(--c-surface-tray);border:1px solid var(--c-border);">
+            <div class="text-xs text-subtle">宿主机 CPU / 内存</div>
+            <div class="text-xs font-mono" style="font-weight:700;margin-top:2px;color:var(--c-ink);">${probe.cpuCount || '—'} 核 · ${probe.memTotalGiB ? `${probe.memTotalGiB} GiB` : '—'}</div>
+          </div>
+          <div style="padding:8px 10px;border-radius:8px;background:var(--c-surface-tray);border:1px solid var(--c-border);">
+            <div class="text-xs text-subtle">驱动 / 架构</div>
+            <div class="text-xs font-mono" style="font-weight:700;margin-top:2px;color:var(--c-ink);">${escapeHtml(probe.driverVersion || '—')} · ${escapeHtml(probe.arch || '')}</div>
+          </div>
+        </div>
+
+        ${gpus.length ? `
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(126px,1fr));gap:6px;">
+            ${gpus.map((g) => {
+              const usedGb = ((g.memUsedMiB || 0) / 1024).toFixed(1);
+              const totGb = ((g.memTotalMiB || 0) / 1024).toFixed(0);
+              const isFree = (g.memUsedMiB || 0) < 4096;
+              return `
+                <div style="padding:6px 8px;border-radius:8px;border:1px solid ${isFree ? 'var(--c-success-border, rgba(16,185,129,0.35))' : 'var(--c-warning-border, rgba(245,158,11,0.4))'};background:${isFree ? 'rgba(16,185,129,0.05)' : 'rgba(245,158,11,0.06)'};font-family:var(--f-mono);font-size:11px;">
+                  <div class="flex-between">
+                    <strong>GPU ${g.index}</strong>
+                    <span style="color:${isFree ? 'var(--c-success)' : 'var(--c-warning)'};font-weight:600;">${isFree ? '空闲' : '已占'}</span>
+                  </div>
+                  <div class="text-subtle" style="margin-top:2px;">${usedGb}/${totGb}GB${g.tempC != null ? ` · ${g.tempC}°C` : ''}</div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        ` : ''}
+
+        ${overTotal ? `<div class="text-xs" style="color:var(--c-error);margin-top:8px;font-weight:600;">⚠ 所选部署卡数 (${targetGpuCount}) 超出该机器物理总卡数 (${gpus.length} 卡)，请调整为 ≤ ${gpus.length} 卡。</div>` : ''}
+        ${overFree ? `<div class="text-xs" style="color:var(--c-warning);margin-top:8px;">提示：当前空闲 GPU 为 ${freeGpus.length} 张（所选 ${targetGpuCount} 卡），实际执行前请释放占用卡或调整卡数。</div>` : ''}
+      ` : `
+        <div class="text-xs text-muted" style="margin-top:6px;">尚未拉取该节点的实时 GPU 型号、显存、CPU 与内存信息，建议点击右上角「实时检测硬件配置」以便准确设计卡数与物理极限。</div>
+      `}
+    </div>
+  `;
+}
+
 function pctBar(pct, tone = 'var(--c-accent)') {
   const v = Math.max(0, Math.min(100, Number(pct || 0)));
   return `
@@ -168,8 +246,9 @@ export function initTaskForm(ctx, opts = {}) {
 
   const reqCount = Math.max(1, Number(boundCamp?.target_gpu_count || 1));
   let defaultGpu = '0';
-  if (defaultMachine?.lastProbe?.gpus?.length) {
-    const freeGpus = defaultMachine.lastProbe.gpus.filter((g) => (g.memUsedMiB || 0) < 4096);
+  const defProbe = getMachineProbe(defaultMachine);
+  if (defProbe?.gpus?.length) {
+    const freeGpus = defProbe.gpus.filter((g) => (g.memUsedMiB || 0) < 4096);
     if (freeGpus.length >= reqCount) {
       defaultGpu = freeGpus.slice(0, reqCount).map((g) => g.index).join(',');
     } else if (freeGpus.length > 0) {
@@ -761,7 +840,7 @@ function renderTaskCreateSubpage(ctx) {
   }
   const f = ctx.ui.taskForm;
   const selMachine = allowedMachines.find((m) => m.id === f.machine_id);
-  const probedGpus = selMachine?.lastProbe?.gpus || [];
+  const probedGpus = getMachineProbe(selMachine)?.gpus || [];
   const selectedGpuList = (f.gpu_indices || '').split(',').map((s) => s.trim()).filter(Boolean);
   const machineWeights = weights.filter((w) => !f.machine_id || w.machine_id === f.machine_id);
   const weightOpts = machineWeights.length ? machineWeights : weights;
@@ -839,7 +918,7 @@ function renderTaskCreateSubpage(ctx) {
                 <div class="choice-grid-3">
                   ${allowedMachines.map((m) => {
                     const sel = f.machine_id === m.id;
-                    const gpus = m.lastProbe?.gpus || [];
+                    const gpus = getMachineProbe(m)?.gpus || [];
                     const freeCnt = gpus.filter((g) => (g.memUsedMiB || 0) < 4096).length;
                     return `
                       <button type="button" class="choice-card ${sel ? 'is-selected' : ''}" data-pick-task="machine_id:${escapeHtml(m.id)}">
@@ -850,6 +929,8 @@ function renderTaskCreateSubpage(ctx) {
                   }).join('')}
                 </div>
               </div>
+
+              ${renderMachineHardwarePanel(ctx, selMachine, selectedGpuList.length)}
 
               <div class="field-group">
                 <label class="field-label">本地模型权重</label>
@@ -1368,7 +1449,7 @@ function renderCampaignFormSubpage(ctx) {
               <div class="choice-grid-3">
                 ${machines.map((m) => {
                   const sel = f.machine_id === m.id;
-                  const gpus = m.lastProbe?.gpus || [];
+                  const gpus = getMachineProbe(m)?.gpus || [];
                   const freeCnt = gpus.filter((g) => (g.memUsedMiB || 0) < 4096).length;
                   return `
                     <button type="button" class="choice-card ${sel ? 'is-selected' : ''}" ${isEdit ? 'disabled' : ''} data-pick-subform="campaign:machine_id:${escapeHtml(m.id)}">
@@ -1379,6 +1460,8 @@ function renderCampaignFormSubpage(ctx) {
                 }).join('')}
               </div>
             </div>
+
+            ${renderMachineHardwarePanel(ctx, selMachine, f.target_gpu_count)}
 
             <div class="field-group">
               <label class="field-label">目标模型权重 *</label>
@@ -1408,14 +1491,19 @@ function renderCampaignFormSubpage(ctx) {
 
             <div class="form-grid-2">
               <div class="field-group">
-                <label class="field-label">部署卡数</label>
+                <label class="field-label">部署卡数${getMachineProbe(selMachine)?.gpus?.length ? `（本机共 ${getMachineProbe(selMachine).gpus.length} 卡）` : ''}</label>
                 <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
                   <div class="choice-pills">
-                    ${[1, 2, 4, 8].map((n) => `
+                    ${(() => {
+                      const totalG = getMachineProbe(selMachine)?.gpus?.length || 8;
+                      const opts = [1, 2, 4, 8].filter((n) => n <= totalG);
+                      if (!opts.includes(totalG) && totalG > 0 && totalG <= 16) opts.push(totalG);
+                      return opts;
+                    })().map((n) => `
                       <button type="button" class="choice-pill ${Number(f.target_gpu_count) === n ? 'is-selected' : ''}" data-pick-subform="campaign:target_gpu_count:${n}">${n} 卡</button>
                     `).join('')}
                   </div>
-                  <input class="input-field font-mono" style="width:82px;height:34px;" type="number" min="1" max="64" value="${escapeHtml(String(f.target_gpu_count || 1))}" data-subform="campaign" data-sub-field="target_gpu_count" />
+                  <input class="input-field font-mono" style="width:82px;height:34px;" type="number" min="1" max="${getMachineProbe(selMachine)?.gpus?.length || 64}" value="${escapeHtml(String(f.target_gpu_count || 1))}" data-subform="campaign" data-sub-field="target_gpu_count" />
                 </div>
               </div>
               <div class="field-group">

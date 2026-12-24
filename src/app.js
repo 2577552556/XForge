@@ -352,7 +352,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-pick-sizing-tier],[data-pick-sizing],[data-toggle-sizing],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-open-suite-form],[data-suite-template],[data-suite-pick],[data-suite-toggle-gate],[data-suite-add-scenario],[data-suite-remove-scenario],[data-suite-sc-pick],[data-suite-toggle-agent-trace],[data-submit-suite],[data-delete-suite],[data-use-suite-for-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-jump-day0-round],[data-jump-task-issue],[data-retry-task],[data-jump-campaign],[data-jump-components],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-pick-sizing-tier],[data-pick-sizing],[data-toggle-sizing],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-open-suite-form],[data-suite-template],[data-suite-pick],[data-suite-toggle-gate],[data-suite-add-gate],[data-suite-remove-gate],[data-suite-cgate-pick],[data-suite-add-scenario],[data-suite-remove-scenario],[data-suite-sc-pick],[data-suite-toggle-agent-trace],[data-submit-suite],[data-delete-suite],[data-use-suite-for-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-jump-day0-round],[data-jump-task-issue],[data-retry-task],[data-jump-campaign],[data-jump-components],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -1424,6 +1424,91 @@ document.addEventListener('click', async (e) => {
       renderPage();
       return;
     }
+    if (el.dataset.suiteAddGate && ctx.ui.suiteForm) {
+      const kind = el.dataset.suiteAddGate;
+      const gates = ctx.ui.suiteForm.gates || [];
+      const seq = gates.length + 1;
+      const presets = {
+        greedy_exact: {
+          case_id: `custom_prompt_${seq}`,
+          kind: 'greedy_exact',
+          prompt: 'What is 128 + 256? Reply with only the final integer.',
+          expected_substring: '384',
+          target_tokens: 0,
+          min_cached_tokens: 0,
+          max_tokens: 128,
+        },
+        needle_long_cold: {
+          case_id: `custom_needle_64k_cold_${seq}`,
+          kind: 'needle_long_cold',
+          prompt: '',
+          expected_substring: '918273',
+          target_tokens: 65536,
+          min_cached_tokens: 0,
+          max_tokens: 512,
+        },
+        needle_long_warm_apc: {
+          case_id: `custom_needle_64k_warm_${seq}`,
+          kind: 'needle_long_warm_apc',
+          prompt: '',
+          expected_substring: '918273',
+          target_tokens: 65536,
+          min_cached_tokens: 32768,
+          max_tokens: 512,
+        },
+        misaligned_concurrent_apc: {
+          case_id: `custom_misaligned_apc_${seq}`,
+          kind: 'misaligned_concurrent_apc',
+          prompt: '',
+          expected_substring: '647382',
+          target_tokens: 8192,
+          min_cached_tokens: 4096,
+          max_tokens: 512,
+        },
+      };
+      gates.push(presets[kind] || presets.greedy_exact);
+      ctx.ui.suiteForm.gates = gates;
+      renderPage();
+      return;
+    }
+    if (el.dataset.suiteRemoveGate !== undefined && ctx.ui.suiteForm) {
+      const idx = Number(el.dataset.suiteRemoveGate);
+      if (!Number.isNaN(idx)) {
+        (ctx.ui.suiteForm.gates || []).splice(idx, 1);
+        renderPage();
+      }
+      return;
+    }
+    if (el.dataset.suiteCgatePick && ctx.ui.suiteForm) {
+      const parts = el.dataset.suiteCgatePick.split(':');
+      const idx = Number(parts[0]);
+      const field = parts[1];
+      const rawVal = parts.slice(2).join(':');
+      const g = (ctx.ui.suiteForm.gates || [])[idx];
+      if (g) {
+        if (field === 'kind') {
+          g.kind = rawVal;
+          if (rawVal === 'greedy_exact') {
+            g.target_tokens = 0;
+            g.min_cached_tokens = 0;
+          } else {
+            if (!g.target_tokens) g.target_tokens = rawVal.includes('long') ? 32768 : 4500;
+            if (rawVal.includes('warm') || rawVal === 'misaligned_concurrent_apc') {
+              if (!g.min_cached_tokens) g.min_cached_tokens = Math.floor(g.target_tokens / 2);
+            } else {
+              g.min_cached_tokens = 0;
+            }
+          }
+        } else {
+          g[field] = Number(rawVal);
+          if (field === 'target_tokens' && (g.kind.includes('warm') || g.kind === 'misaligned_concurrent_apc')) {
+            g.min_cached_tokens = Math.floor(Number(rawVal) / 2);
+          }
+        }
+        renderPage();
+      }
+      return;
+    }
     if (el.dataset.suiteAddScenario && ctx.ui.suiteForm) {
       const preset = SCENARIO_QUICK_PRESETS.find((p) => p.id === el.dataset.suiteAddScenario) || SCENARIO_QUICK_PRESETS[0];
       const scList = ctx.ui.suiteForm.scenarios || [];
@@ -2188,6 +2273,14 @@ document.addEventListener('input', (e) => {
     const g = (ctx.ui.suiteForm.gates || []).find((x) => x.case_id === cid);
     if (g) g[field] = Number(t.value) || 0;
   }
+  if (t.dataset.suiteCgateField && ctx.ui.suiteForm) {
+    const [idxStr, field] = t.dataset.suiteCgateField.split(':');
+    const g = (ctx.ui.suiteForm.gates || [])[Number(idxStr)];
+    if (g) {
+      if (field === 'case_id' || field === 'prompt' || field === 'expected_substring') g[field] = t.value;
+      else g[field] = Number(t.value) || 0;
+    }
+  }
   if (t.dataset.suiteScField && ctx.ui.suiteForm) {
     const [idxStr, field] = t.dataset.suiteScField.split(':');
     const sc = (ctx.ui.suiteForm.scenarios || [])[Number(idxStr)];
@@ -2325,6 +2418,16 @@ document.addEventListener('change', async (e) => {
       const [cid, field] = t.dataset.suiteGateField.split(':');
       const g = (ctx.ui.suiteForm.gates || []).find((x) => x.case_id === cid);
       if (g) { g[field] = Number(t.value) || 0; renderPage(); }
+      return;
+    }
+    if (t.dataset.suiteCgateField && ctx.ui.suiteForm) {
+      const [idxStr, field] = t.dataset.suiteCgateField.split(':');
+      const g = (ctx.ui.suiteForm.gates || [])[Number(idxStr)];
+      if (g) {
+        if (field === 'case_id' || field === 'prompt' || field === 'expected_substring') g[field] = t.value;
+        else g[field] = Number(t.value) || 0;
+        renderPage();
+      }
       return;
     }
     if (t.dataset.suiteScField && ctx.ui.suiteForm) {

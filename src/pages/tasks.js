@@ -2982,6 +2982,10 @@ function renderSuiteFormSubpage(ctx) {
   const builtinSuites = (ctx.data.evalithSuites || []).filter((s) => !s.isCustom);
   const campaigns = ctx.data.campaigns || [];
   const activeGateMap = new Map((f.gates || []).map((g) => [g.case_id, g]));
+  const builtinGateIds = new Set(EVALITH_GATE_TEMPLATES.map((t) => t.case_id));
+  const customGates = (f.gates || [])
+    .map((g, idx) => ({ g, idx }))
+    .filter(({ g }) => !builtinGateIds.has(g.case_id));
 
   const payload = buildSuiteSpecPayload(f);
   const evalithJsonObj = {
@@ -3091,6 +3095,88 @@ function renderSuiteFormSubpage(ctx) {
                     </div>
                   `;
                 }).join('')}
+              </div>
+
+              <!-- 自定义新增正确性门控 -->
+              <div style="border-top:1px solid var(--c-border-light, var(--c-border));padding-top:12px;margin-top:4px;display:flex;flex-direction:column;gap:10px;">
+                <div class="flex-between" style="gap:8px;flex-wrap:wrap;">
+                  <div class="text-xs" style="font-weight:600;color:var(--c-ink-2);">自定义新增门控（已新增 ${customGates.length} 项）</div>
+                  <div class="choice-pills">
+                    <button type="button" class="choice-pill" data-suite-add-gate="greedy_exact">+ Prompt 确定性校验</button>
+                    <button type="button" class="choice-pill" data-suite-add-gate="needle_long_cold">+ 长文本冷捞针</button>
+                    <button type="button" class="choice-pill" data-suite-add-gate="needle_long_warm_apc">+ 长文本热 APC 捞针</button>
+                    <button type="button" class="choice-pill" data-suite-add-gate="misaligned_concurrent_apc">+ 错位并发 APC</button>
+                  </div>
+                </div>
+                ${customGates.length === 0 ? `
+                  <div class="text-xs text-subtle">可点击上方胶囊按需新增自定义回归门控（例如特定业务 Prompt 精确输出校验、64K/128K 长文本大海捞针或并发 APC 隔离校验）。</div>
+                ` : `
+                  <div class="flex-col" style="gap:10px;">
+                    ${customGates.map(({ g, idx }) => {
+                      const isPromptKind = g.kind === 'greedy_exact';
+                      const isWarmKind = g.kind === 'needle_repeated_warm_apc' || g.kind === 'needle_long_warm_apc' || g.kind === 'misaligned_concurrent_apc';
+                      return `
+                        <div class="eng-soft-block flex-col" style="gap:8px;">
+                          <div class="flex-between" style="gap:8px;">
+                            <div class="flex-row" style="gap:8px;flex:1;flex-wrap:wrap;">
+                              <span class="badge badge-info">自定义门控</span>
+                              <input class="input-field font-mono" style="max-width:200px;padding:4px 8px;font-size:12px;" type="text" value="${escapeHtml(g.case_id || '')}" placeholder="case_id（英文标识）" data-suite-cgate-field="${idx}:case_id" />
+                            </div>
+                            <button type="button" class="btn btn-sm" style="color:var(--c-error-ink);" data-suite-remove-gate="${idx}">移除</button>
+                          </div>
+
+                          <div class="choice-pills">
+                            ${[
+                              ['greedy_exact', 'Prompt 确定性'],
+                              ['needle_repeated_cold', '重复文本冷捞针'],
+                              ['needle_repeated_warm_apc', '重复文本热 APC'],
+                              ['needle_long_cold', '长文本冷捞针'],
+                              ['needle_long_warm_apc', '长文本热 APC'],
+                              ['misaligned_concurrent_apc', '错位并发 APC'],
+                            ].map(([k, lbl]) => `
+                              <button type="button" class="choice-pill ${g.kind === k ? 'is-selected' : ''}" style="padding:2px 8px;font-size:11px;" data-suite-cgate-pick="${idx}:kind:${k}">${lbl}</button>
+                            `).join('')}
+                          </div>
+
+                          ${isPromptKind ? `
+                            <div class="field-group">
+                              <label class="field-label" style="font-size:11.5px;">测试 Prompt（temperature=0 确定性发送）</label>
+                              <textarea class="textarea-field" rows="2" placeholder="输入希望固定校验的业务/逻辑/代码 Prompt…" data-suite-cgate-field="${idx}:prompt">${escapeHtml(g.prompt || '')}</textarea>
+                            </div>
+                          ` : `
+                            <div class="field-group">
+                              <label class="field-label" style="font-size:11.5px;">目标上下文长度 (target_tokens)</label>
+                              <div class="choice-pills" style="margin-bottom:4px;">
+                                ${[4500, 16384, 32768, 65536, 131072].map((tv) => `
+                                  <button type="button" class="choice-pill ${Number(g.target_tokens) === tv ? 'is-selected' : ''}" style="padding:2px 7px;font-size:11px;" data-suite-cgate-pick="${idx}:target_tokens:${tv}">${formatTokShort(tv)}</button>
+                                `).join('')}
+                              </div>
+                            </div>
+                          `}
+
+                          <div class="flex-row" style="gap:10px;flex-wrap:wrap;align-items:flex-end;">
+                            <label class="text-xs text-muted" style="flex:1;min-width:160px;">期望输出包含片段 (expected_substring) *
+                              <input class="input-field font-mono" style="padding:4px 8px;font-size:12px;margin-top:3px;display:block;width:100%;" type="text" value="${escapeHtml(g.expected_substring || '')}" placeholder="${isPromptKind ? '输出必须包含的关键字或数字' : '6位检索码，如 918273'}" data-suite-cgate-field="${idx}:expected_substring" />
+                            </label>
+                            ${!isPromptKind ? `
+                              <label class="text-xs text-muted">目标 Tokens
+                                <input class="input-field font-mono" style="width:90px;padding:4px 6px;font-size:12px;margin-top:3px;display:block;" type="number" min="512" step="512" value="${Number(g.target_tokens || 32768)}" data-suite-cgate-field="${idx}:target_tokens" />
+                              </label>
+                            ` : ''}
+                            ${isWarmKind ? `
+                              <label class="text-xs text-muted">最小缓存命中 Tokens
+                                <input class="input-field font-mono" style="width:100px;padding:4px 6px;font-size:12px;margin-top:3px;display:block;" type="number" min="0" step="512" value="${Number(g.min_cached_tokens || 2048)}" data-suite-cgate-field="${idx}:min_cached_tokens" />
+                              </label>
+                            ` : ''}
+                            <label class="text-xs text-muted">max_tokens
+                              <input class="input-field font-mono" style="width:76px;padding:4px 6px;font-size:12px;margin-top:3px;display:block;" type="number" min="16" step="32" value="${Number(g.max_tokens || 256)}" data-suite-cgate-field="${idx}:max_tokens" />
+                            </label>
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                `}
               </div>
             </div>
           </div>

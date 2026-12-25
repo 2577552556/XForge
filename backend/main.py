@@ -60,6 +60,11 @@ from .evolution import (
     push_evolution_branch_online,
     scan_diff_for_privacy,
 )
+from .git_lineage import (
+    get_version_lineage_diff,
+    reconcile_all_component_lineages,
+    sync_single_version_lineage,
+)
 from .offline import (
     check_machine_offline_readiness,
     deploy_offline_env_to_machine,
@@ -571,6 +576,7 @@ def _on_startup() -> None:
     if not _REAPER_STARTED:
         _REAPER_STARTED = True
         threading.Thread(target=_sandbox_reaper_loop, daemon=True).start()
+        threading.Thread(target=reconcile_all_component_lineages, daemon=True).start()
 
 
 def _new_id(prefix: str) -> str:
@@ -992,11 +998,13 @@ class ReleaseCreate(BaseModel):
 class ComponentVersionCreate(BaseModel):
     component: str = Field(..., pattern="^(xengine|evolith|evalith)$")
     name: str = Field(..., min_length=1, max_length=120)
-    source_type: str = Field("local_path", pattern="^(offline_archive|local_path|git)$")
+    source_type: str = Field("local_path", pattern="^(offline_archive|local_path|remote_path|git)$")
     repo_url: str = ""
     git_ref: str = "main"
     artifact_path: str = ""
     artifact_machine_id: str = ""
+    parent_version_id: str = ""
+    git_branch: str = ""
     is_default: bool = False
     notes: str = ""
     auto_resolve: bool = True
@@ -1004,11 +1012,14 @@ class ComponentVersionCreate(BaseModel):
 
 class ComponentVersionUpdate(BaseModel):
     name: str | None = None
-    source_type: str | None = Field(None, pattern="^(offline_archive|local_path|git)$")
+    source_type: str | None = Field(None, pattern="^(offline_archive|local_path|remote_path|git)$")
     repo_url: str | None = None
     git_ref: str | None = None
     artifact_path: str | None = None
     artifact_machine_id: str | None = None
+    parent_version_id: str | None = None
+    git_branch: str | None = None
+    lineage_status: str | None = Field(None, pattern="^(active|promoted|reverted)$")
     is_default: bool | None = None
     notes: str | None = None
 
@@ -1096,6 +1107,8 @@ class InitEvolutionWorkspaceRequest(BaseModel):
     component_version_id: str = Field(..., min_length=1)
     branch_name: str = Field(..., min_length=1, max_length=80)
     machine_id: str = ""
+    register_component_version: bool = True
+    version_name: str = ""
 
 
 class EvolutionExportCreate(BaseModel):
@@ -3626,7 +3639,7 @@ def _verify_component_row(conn: sqlite3.Connection, row: dict[str, Any]) -> dict
 
     art_path = (row.get("artifact_path") or "").strip()
     art_mid = (row.get("artifact_machine_id") or "").strip()
-    if source_type == "local_path" and art_mid:
+    if source_type in ("local_path", "remote_path") and art_mid:
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (art_mid,)).fetchone()
         if not m:
             res = {"ok": False, "size_bytes": 0, "sha256": "", "detected_version": "", "detail": "所属算力机不存在"}
@@ -3661,6 +3674,11 @@ def _verify_component_row(conn: sqlite3.Connection, row: dict[str, Any]) -> dict
         ),
     )
     conn.commit()
+    if res.get("ok"):
+        try:
+            sync_single_version_lineage(conn, row["id"], force=True)
+        except Exception:
+            pass
     return {"ok": bool(res.get("ok")), "detail": res.get("detail") or "", "sha256": res.get("sha256") or "", "error": "" if res.get("ok") else (res.get("detail") or "校验失败")}
 
 
@@ -3670,7 +3688,7 @@ def create_component_version(body: ComponentVersionCreate) -> dict[str, Any]:
     cid = _new_id("ver")
     if body.source_type == "git" and not body.repo_url.strip():
         raise HTTPException(status_code=400, detail="内网 Git 模式必须填写仓库地址")
-    if body.source_type in ("offline_archive", "local_path") and not body.artifact_path.strip():
+    if body.source_type in ("offline_archive", "local_path", "remote_path") and not body.artifact_path.strip():
         raise HTTPException(status_code=400, detail="离线导入模式必须填写本地目录或归档路径")
 
     conn = get_conn()
@@ -3681,13 +3699,15 @@ def create_component_version(body: ComponentVersionCreate) -> dict[str, Any]:
             """
             INSERT INTO component_versions
             (id, component, name, source_type, repo_url, git_ref, artifact_path, artifact_machine_id,
+             parent_version_id, git_branch,
              resolved_sha, resolved_at, is_default, notes, verify_status, verify_detail, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?, 'pending', '', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', NULL, ?, ?, 'pending', '', ?, ?)
             """,
             (
                 cid, body.component, body.name.strip(), body.source_type,
                 body.repo_url.strip(), body.git_ref.strip() or "offline",
                 body.artifact_path.strip(), body.artifact_machine_id.strip(),
+                body.parent_version_id.strip(), body.git_branch.strip(),
                 1 if body.is_default else 0, body.notes.strip(), now, now,
             ),
         )
@@ -3696,6 +3716,12 @@ def create_component_version(body: ComponentVersionCreate) -> dict[str, Any]:
         if body.auto_resolve:
             _verify_component_row(conn, dict(row))
             row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (cid,)).fetchone()
+        else:
+            try:
+                sync_single_version_lineage(conn, cid, force=False)
+                row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (cid,)).fetchone()
+            except Exception:
+                pass
         refresh_local_catalog(body.component, conn=conn)
         conn.commit()
         return _row_to_component_version(row)
@@ -3787,15 +3813,36 @@ def update_component_version(ver_id: str, body: ComponentVersionUpdate) -> dict[
         if not existing:
             raise HTTPException(status_code=404, detail="未找到组件版本")
         updates = body.model_dump(exclude_none=True)
+        if "parent_version_id" in updates:
+            new_pid = (updates["parent_version_id"] or "").strip()
+            if new_pid == ver_id:
+                raise HTTPException(status_code=400, detail="派生父版本不能指向自身")
+            # Walk ancestors to prevent DAG cycles
+            cur_anc = new_pid
+            visited: set[str] = {ver_id}
+            while cur_anc:
+                if cur_anc in visited:
+                    raise HTTPException(status_code=400, detail="非法的父版本关联：所选节点是当前版本的下游子分叉，会造成循环依赖")
+                visited.add(cur_anc)
+                ar = conn.execute("SELECT parent_version_id FROM component_versions WHERE id = ?", (cur_anc,)).fetchone()
+                cur_anc = (ar["parent_version_id"] if ar else "") or ""
+            updates["parent_version_id"] = new_pid
         if updates.get("is_default"):
             conn.execute("UPDATE component_versions SET is_default = 0 WHERE component = ?", (existing["component"],))
         if "is_default" in updates:
             updates["is_default"] = 1 if updates["is_default"] else 0
         if not updates:
             return _row_to_component_version(existing)
+        parent_changed = "parent_version_id" in updates and updates["parent_version_id"] != (existing["parent_version_id"] or "")
         updates["updated_at"] = utc_now()
         cols = ", ".join(f"{k} = ?" for k in updates.keys())
         conn.execute(f"UPDATE component_versions SET {cols} WHERE id = ?", (*updates.values(), ver_id))
+        conn.commit()
+        if parent_changed:
+            try:
+                sync_single_version_lineage(conn, ver_id, force=True)
+            except Exception:
+                pass
         refresh_local_catalog(existing["component"], conn=conn)
         conn.commit()
         return _row_to_component_version(conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone())
@@ -3814,6 +3861,11 @@ def delete_component_version(ver_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="未找到组件版本")
 
         ref_checks = [
+            (
+                "下游派生子分叉版本",
+                "SELECT COUNT(*) FROM component_versions WHERE parent_version_id = ?",
+                (ver_id,),
+            ),
             (
                 "优化项目",
                 "SELECT COUNT(*) FROM optimization_campaigns WHERE xengine_version_id = ? OR evalith_version_id = ? OR evolith_version_id = ?",
@@ -3915,12 +3967,16 @@ def api_sync_component_local(ver_id: str) -> dict[str, Any]:
         conn.execute(
             """
             UPDATE component_versions
-            SET resolved_sha = ?, resolved_at = ?, has_git_history = 1, base_commit = ?,
+            SET resolved_sha = ?, git_head_sha = ?, resolved_at = ?, has_git_history = 1, base_commit = ?,
                 verify_status = 'ok', verify_detail = ?, verified_at = ?, updated_at = ?
             WHERE id = ?
             """,
-            (synced_sha, now, synced_sha, f"已同步至控制面本地缓存 ({synced_sha[:12]} · {cache_dir})", now, now, ver_id),
+            (synced_sha, synced_sha, now, synced_sha, f"已同步至控制面本地缓存 ({synced_sha[:12]} · {cache_dir})", now, now, ver_id),
         )
+        try:
+            sync_single_version_lineage(conn, ver_id, force=True)
+        except Exception:
+            pass
         catalog = refresh_local_catalog(comp, conn=conn)
         conn.commit()
         updated = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
@@ -3941,7 +3997,34 @@ def api_load_builtin_components() -> dict[str, Any]:
     """Scan <data>/builtin for bundled offline XEngine/Evolith/Evalith packages and register them."""
     conn = get_conn()
     try:
-        return scan_and_register_builtin_versions(conn)
+        res = scan_and_register_builtin_versions(conn)
+        try:
+            reconcile_all_component_lineages(conn)
+        except Exception:
+            pass
+        return res
+    finally:
+        conn.close()
+
+
+@app.post("/api/components/sync-lineage")
+def api_sync_components_lineage(body: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Reconcile Git commit hashes, parent-child ancestry, and diff line counts across component versions."""
+    comp = str((body or {}).get("component") or "").strip().lower()
+    if comp and comp not in ("xengine", "evolith", "evalith"):
+        raise HTTPException(status_code=400, detail=f"无效组件类型：{comp}")
+    force = bool((body or {}).get("force", False))
+    return reconcile_all_component_lineages(component=comp, force=force)
+
+
+@app.get("/api/components/{ver_id}/lineage-diff")
+def api_get_component_lineage_diff(ver_id: str, base_id: str = "") -> dict[str, Any]:
+    """Return real `git log`, changed files, and unified `git diff` vs parent (or vs arbitrary sibling fork `base_id`)."""
+    conn = get_conn()
+    try:
+        return get_version_lineage_diff(conn, ver_id, base_ver_id=base_id.strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     finally:
         conn.close()
 
@@ -4530,7 +4613,69 @@ def api_init_evolution_workspace(body: InitEvolutionWorkspaceRequest) -> dict[st
     ok, info, err = init_evolution_workspace(cv_d, body.branch_name, target_machine=m_dict)
     if not ok:
         raise HTTPException(status_code=400, detail=err)
-    return {"ok": True, **info}
+
+    registered_ver: dict[str, Any] | None = None
+    if body.register_component_version:
+        now = utc_now()
+        fork_id = f"ver-fork-{uuid.uuid4().hex[:6]}"
+        comp_kind = cv_d["component"]
+        base_alias = (body.version_name or "").strip() or f"{cv_d['name']} · 分叉 {body.branch_name.strip()}"
+        conn = get_conn()
+        try:
+            existing_names = {
+                r["name"]
+                for r in conn.execute("SELECT name FROM component_versions WHERE component = ?", (comp_kind,)).fetchall()
+            }
+            final_alias = base_alias
+            idx = 2
+            while final_alias in existing_names:
+                final_alias = f"{base_alias} ({idx})"
+                idx += 1
+            src_type = "remote_path" if m_dict else "local_path"
+            b_sha = (info.get("baseCommit") or cv_d.get("git_head_sha") or cv_d.get("resolved_sha") or "")
+            conn.execute(
+                """
+                INSERT INTO component_versions
+                (id, component, name, repo_url, git_ref, resolved_sha, resolved_at, is_default, notes,
+                 source_type, artifact_path, artifact_machine_id, detected_version,
+                 has_git_history, base_commit, parent_version_id, git_head_sha, git_branch, lineage_status,
+                 verify_status, verify_detail, verified_at, created_at, updated_at)
+                VALUES (?, ?, ?, '', ?, ?, ?, 0, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 'active', 'ok', ?, ?, ?, ?)
+                """,
+                (
+                    fork_id,
+                    comp_kind,
+                    final_alias,
+                    info["branchName"],
+                    b_sha,
+                    now,
+                    f"基于父版本「{cv_d['name']}」({cv_d['id']}) 拉出的本地 Git 演化分叉工作区",
+                    src_type,
+                    info["repoPath"],
+                    m_dict["id"] if m_dict else "",
+                    info["branchName"].split("/")[-1],
+                    b_sha,
+                    cv_d["id"],
+                    b_sha,
+                    info["branchName"],
+                    f"Git 演化分支工作区已就绪 ({info['branchName']} @ {b_sha[:12]})",
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            try:
+                sync_single_version_lineage(conn, fork_id, force=True)
+            except Exception:
+                pass
+            registered_ver = _row_to_component_version(
+                conn.execute("SELECT * FROM component_versions WHERE id = ?", (fork_id,)).fetchone()
+            )
+        finally:
+            conn.close()
+
+    return {"ok": True, **info, "registeredVersion": registered_ver}
 
 
 @app.post("/api/evolution/exports")

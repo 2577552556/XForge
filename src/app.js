@@ -174,7 +174,11 @@ const ctx = {
     aiProviderFilter: 'all',
     aiSubpage: null,
     compTab: 'packages',
-    compKindFilter: 'all',
+    compKindFilter: 'xengine',
+    compLineageFilter: 'all',
+    compCompareIds: [],
+    compDiffCache: {},
+    compDiffLoading: {},
     compSubpage: null,
     imgCheckMachineId: '',
     imgCheckResults: {},
@@ -1653,12 +1657,105 @@ async function dispatchClickAction(el) {
   }
 
   // 6. Components & Offline Environments (#components)
+  const ensureCompDiffLoaded = async (verId, baseId = undefined) => {
+    const cv = (ctx.data.componentVersions || []).find((x) => x.id === verId);
+    if (!cv) return;
+    const effBase = baseId !== undefined ? baseId : (cv.parent_version_id || '');
+    const key = `${verId}::${effBase}`;
+    ctx.ui.compDiffCache = ctx.ui.compDiffCache || {};
+    ctx.ui.compDiffLoading = ctx.ui.compDiffLoading || {};
+    if (ctx.ui.compDiffCache[key] || ctx.ui.compDiffLoading[key]) return;
+    ctx.ui.compDiffLoading[key] = true;
+    renderWithPreservation(() => renderOverlays(ctx));
+    try {
+      const data = await api.getComponentLineageDiff(verId, effBase);
+      ctx.ui.compDiffCache[key] = data;
+    } catch (err) {
+      ctx.ui.compDiffCache[key] = {
+        ok: false,
+        files: [],
+        commits: [],
+        statSummary: { filesChanged: 0, additions: 0, deletions: 0 },
+        diffText: `读取 Git 谱系差异失败：${err.message || err}`,
+      };
+    } finally {
+      ctx.ui.compDiffLoading[key] = false;
+      if (ctx.ui.drawer?.type === 'comp-detail') {
+        renderWithPreservation(() => renderOverlays(ctx));
+      }
+    }
+  };
+
   if (ds.compTab) { closeTransientMenus(); ctx.ui.compTab = ds.compTab; renderWithPreservation(() => renderPage()); return true; }
-  if (ds.compKindFilter) { ctx.ui.compKindFilter = ds.compKindFilter; renderWithPreservation(() => renderPage()); return true; }
+  if (ds.compKindFilter) {
+    ctx.ui.compKindFilter = ds.compKindFilter;
+    ctx.ui.compCompareIds = [];
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.compLineageFilter) {
+    ctx.ui.compLineageFilter = ds.compLineageFilter;
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.clearCompCompare) {
+    ctx.ui.compCompareIds = [];
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.compareCompForks) {
+    closeTransientMenus();
+    const [baseId, headId] = ds.compareCompForks.split(':');
+    if (baseId && headId) {
+      ctx.ui.drawer = { type: 'comp-detail', id: headId, baseId, tab: 'diff', diffFile: '' };
+      renderWithPreservation(() => renderOverlays(ctx));
+      ensureCompDiffLoaded(headId, baseId);
+    }
+    return true;
+  }
+  if (ds.compDiffBase !== undefined && ctx.ui.drawer?.type === 'comp-detail') {
+    ctx.ui.drawer.baseId = ds.compDiffBase;
+    ctx.ui.drawer.diffFile = '';
+    renderWithPreservation(() => renderOverlays(ctx));
+    ensureCompDiffLoaded(ctx.ui.drawer.id, ds.compDiffBase);
+    return true;
+  }
+  if (ds.compDiffFile !== undefined && ctx.ui.drawer?.type === 'comp-detail') {
+    ctx.ui.drawer.diffFile = ds.compDiffFile;
+    renderWithPreservation(() => renderOverlays(ctx));
+    return true;
+  }
+  if (ds.syncCompLineage) {
+    closeTransientMenus();
+    await withBusy('sync-lineage', async () => {
+      const res = await api.syncComponentLineage(ds.syncCompLineage, true);
+      ctx.ui.compDiffCache = {};
+      await reloadBootstrap(true);
+      showToast(`已同步 ${res.syncedCount || 0} 个版本的 Git Commit 谱系与父子 Diff 指标`, 'success');
+    });
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.setCompLineageStatus) {
+    closeTransientMenus();
+    const [vid, lst] = ds.setCompLineageStatus.split(':');
+    await api.updateComponent(vid, { lineage_status: lst });
+    await reloadBootstrap(true);
+    renderWithPreservation(() => renderPage());
+    showToast(lst === 'reverted' ? '已标记为「无效方案 · 已回滚」旁支' : '已恢复为活跃分支', 'success');
+    return true;
+  }
   if (ds.imgCheckMachinePill) { closeTransientMenus(); ctx.ui.imgCheckMachineId = ds.imgCheckMachinePill; ctx.ui.imgCheckResults = {}; renderWithPreservation(() => renderPage()); return true; }
   if (ds.envDeployMachinePill) { closeTransientMenus(); ctx.ui.envDeployMachineId = ds.envDeployMachinePill; renderWithPreservation(() => renderPage()); return true; }
   if (ds.readinessMachinePill) { closeTransientMenus(); ctx.ui.readinessMachineId = ds.readinessMachinePill; renderWithPreservation(() => renderPage()); return true; }
-  if (ds.openCompDetail) { closeTransientMenus(); ctx.ui.drawer = { type: 'comp-detail', id: ds.openCompDetail }; renderWithPreservation(() => renderOverlays(ctx)); return true; }
+  if (ds.openCompDetail) {
+    closeTransientMenus();
+    const verId = ds.openCompDetail;
+    ctx.ui.drawer = { type: 'comp-detail', id: verId, baseId: undefined, tab: ds.compDetailTab || 'diff', diffFile: '' };
+    renderWithPreservation(() => renderOverlays(ctx));
+    ensureCompDiffLoaded(verId);
+    return true;
+  }
   if (ds.openOenvDetail) { closeTransientMenus(); ctx.ui.drawer = { type: 'oenv-detail', id: ds.openOenvDetail }; renderWithPreservation(() => renderOverlays(ctx)); return true; }
   if (ds.closeCompSubpage) {
     guardDirtyNavigation(() => { ctx.ui.formDirty = false; ctx.ui.compSubpage = null; renderAll(); });
@@ -1670,7 +1767,7 @@ async function dispatchClickAction(el) {
     ctx.ui.formDirty = false;
     ctx.ui.compSubpage = initCompSubpage(ctx, 'comp-form', {
       id: ds.openCompForm,
-      kind: ds.compKind || 'xengine',
+      kind: ds.compKind || (ctx.ui.compKindFilter !== 'all' ? ctx.ui.compKindFilter : 'xengine'),
       sourceType: ds.compSource || 'offline_archive',
     });
     ctx.ui.route = 'components';
@@ -1694,19 +1791,26 @@ async function dispatchClickAction(el) {
         is_default: f.is_default ? 'true' : 'false',
         notes: (f.notes || '').trim(),
       }, file);
+      if (res.version?.id && (f.parent_version_id || f.git_branch)) {
+        await api.updateComponent(res.version.id, {
+          parent_version_id: f.parent_version_id || '',
+          git_branch: (f.git_branch || '').trim(),
+        });
+      }
       ctx.ui.busyKey = null;
       ctx.ui.formDirty = false;
       ctx.ui.compSubpage = null;
+      ctx.ui.compDiffCache = {};
       await reloadBootstrap(true);
       renderAll();
-      showToast(res.ok ? `离线包已导入并校验通过：${res.detail}` : `离线包已入库但校验提示：${res.detail}`, res.ok ? 'success' : 'warning');
+      showToast(res.ok ? `离线包已导入并建立 Git 谱系节点：${res.detail}` : `离线包已入库但校验提示：${res.detail}`, res.ok ? 'success' : 'warning');
       return true;
     }
     if (f.source_type === 'git' && (!f.repo_url?.trim() || !f.git_ref?.trim())) {
       showToast('内网 Git 模式请完整填写仓库地址与 Ref', 'warning');
       return true;
     }
-    if (f.source_type === 'local_path' && !f.artifact_path?.trim()) {
+    if ((f.source_type === 'local_path' || f.source_type === 'remote_path') && !f.artifact_path?.trim()) {
       showToast('请填写本地目录或归档包绝对路径', 'warning');
       return true;
     }
@@ -1718,6 +1822,9 @@ async function dispatchClickAction(el) {
       git_ref: (f.git_ref || 'offline').trim(),
       artifact_path: (f.artifact_path || '').trim(),
       artifact_machine_id: (f.artifact_machine_id || '').trim(),
+      parent_version_id: (f.parent_version_id || '').trim(),
+      git_branch: (f.git_branch || '').trim(),
+      lineage_status: f.lineage_status || 'active',
       is_default: Boolean(f.is_default),
       notes: (f.notes || '').trim(),
     };
@@ -1729,9 +1836,10 @@ async function dispatchClickAction(el) {
     }
     ctx.ui.formDirty = false;
     ctx.ui.compSubpage = null;
+    ctx.ui.compDiffCache = {};
     await reloadBootstrap(true);
     renderAll();
-    showToast('组件版本配置已保存', 'success');
+    showToast('组件版本与谱系关系已保存', 'success');
     return true;
   }
   if (ds.verifyComp) {
@@ -1741,9 +1849,10 @@ async function dispatchClickAction(el) {
     renderWithPreservation(() => { renderPage(); if (ctx.ui.drawer) renderOverlays(ctx); });
     const res = await api.verifyComponent(id);
     ctx.ui.busyKey = null;
+    ctx.ui.compDiffCache = {};
     await reloadBootstrap(true);
     renderWithPreservation(() => { renderPage(); if (ctx.ui.drawer) renderOverlays(ctx); });
-    showToast(res.ok ? (res.detail || '校验通过') : `校验失败：${res.error || res.detail}`, res.ok ? 'success' : 'error');
+    showToast(res.ok ? (res.detail || '校验通过并已同步 Git 谱系') : `校验失败：${res.error || res.detail}`, res.ok ? 'success' : 'error');
     return true;
   }
   if (ds.syncCompLocal) {
@@ -1751,6 +1860,7 @@ async function dispatchClickAction(el) {
     const id = ds.syncCompLocal;
     await withBusy(`sync-local:${id}`, async () => {
       const res = await api.syncComponentLocal(id);
+      ctx.ui.compDiffCache = {};
       await reloadBootstrap(true);
       showToast(res.ok ? (res.detail || '已同步至本地缓存并更新目录') : (res.error || '同步失败'), res.ok ? 'success' : 'error', 4500);
     });
@@ -1760,6 +1870,7 @@ async function dispatchClickAction(el) {
   if (ds.loadBuiltinComps) {
     await withBusy('load-builtin', async () => {
       const res = await api.loadBuiltinComponents();
+      ctx.ui.compDiffCache = {};
       await reloadBootstrap(true);
       const found = (res.found || []).length;
       const missing = (res.missing || []).join(', ');
@@ -1798,14 +1909,18 @@ async function dispatchClickAction(el) {
       component_version_id: f.component_version_id,
       branch_name: f.branch_name.trim(),
       machine_id: f.machine_id || '',
+      register_component_version: f.register_component_version !== false,
+      version_name: (f.version_name || '').trim(),
     });
     ctx.ui.busyKey = null;
     ctx.ui.formDirty = false;
+    ctx.ui.compDiffCache = {};
+    await reloadBootstrap(true);
     if (ctx.ui.compSubpage?.mode === 'init-evo-ws') {
       ctx.ui.compSubpage.createdResult = res;
     }
     renderWithPreservation(() => renderPage());
-    showToast(`本地 Git 演化分支 ${res.branchName} 已创建`, 'success');
+    showToast(`Git 演化分叉 ${res.branchName} 已创建并挂载入谱系树`, 'success');
     return true;
   }
   if (ds.openImageForm) {
@@ -2917,7 +3032,7 @@ async function dispatchClickAction(el) {
   if (ds.jumpComponents) {
     stopDay0EventStream();
     ctx.ui.compTab = 'packages';
-    ctx.ui.compKindFilter = ds.jumpComponents || 'all';
+    ctx.ui.compKindFilter = ['xengine', 'evalith', 'evolith'].includes(ds.jumpComponents) ? ds.jumpComponents : 'xengine';
     ctx.ui.route = 'components';
     renderAll();
     return true;
@@ -4239,6 +4354,13 @@ document.addEventListener('change', (e) => {
   if (!(t instanceof Element)) return;
   const ds = t.dataset;
 
+  if (ds.toggleCompCompare) {
+    const vid = ds.toggleCompCompare;
+    const prev = (ctx.ui.compCompareIds || []).filter((x) => x !== vid);
+    ctx.ui.compCompareIds = t.checked ? [...prev.slice(-1), vid] : prev;
+    renderWithPreservation(() => renderPage());
+    return;
+  }
   if (ds.spCheck) {
     const [spKey, field] = ds.spCheck.split(':');
     if (ctx.ui[spKey]) {

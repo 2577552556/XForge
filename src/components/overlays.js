@@ -232,27 +232,149 @@ function buildWeightDetail(ctx, d) {
   };
 }
 
-// ── 3. Read-Only Component & Offline Env Verification Detail Drawers ──
+// ── 3. Read-Only Component Git Lineage, Cross-Fork Diff & Offline Env Detail Drawers ──
 function buildCompDetail(ctx, d) {
   const v = (ctx.data.componentVersions || []).find((x) => x.id === d.id);
-  if (!v) return { titleHtml: '组件校验详情', size: 'lg', tabs: [], bodyHtml: '', footerHtml: '<button type="button" class="btn" data-close-overlay="drawer">关闭</button>' };
-  return {
-    size: 'lg',
-    titleHtml: `<span>${escapeHtml(v.name)}</span> ${neutralTag(v.component)} ${v.verify_status === 'ok' ? statusTag('校验通过', 'success') : neutralTag(v.verify_status || '待校验')}`,
-    tabs: [],
-    bodyHtml: `
+  if (!v) return { titleHtml: '组件谱系与 Diff 详情', size: 'xl', tabs: [], bodyHtml: '', footerHtml: '<button type="button" class="btn" data-close-overlay="drawer">关闭</button>' };
+
+  const tab = d.tab || 'diff';
+  d.tab = tab;
+  const peers = (ctx.data.componentVersions || []).filter((x) => x.component === v.component && x.id !== v.id);
+  const effBaseId = d.baseId !== undefined ? d.baseId : (v.parent_version_id || '');
+  const cacheKey = `${v.id}::${effBaseId}`;
+  const diffData = (ctx.ui.compDiffCache || {})[cacheKey] || null;
+  const isLoading = Boolean((ctx.ui.compDiffLoading || {})[cacheKey]);
+
+  const headShaShort = (v.git_head_sha || v.resolved_sha || '').slice(0, 8) || '—';
+  const baseVer = effBaseId ? peers.find((x) => x.id === effBaseId) : null;
+  const baseShaShort = baseVer ? ((baseVer.git_head_sha || baseVer.resolved_sha || '').slice(0, 8) || '—') : '无父基线';
+
+  let bodyHtml = '';
+  if (tab === 'diff') {
+    const files = diffData?.files || [];
+    const stat = diffData?.statSummary || { filesChanged: 0, additions: 0, deletions: 0 };
+    const selectedFile = d.diffFile || '';
+    let shownDiff = diffData?.diffText || '';
+    if (selectedFile && shownDiff.includes('diff --git ')) {
+      const chunks = shownDiff.split(/(?=^diff --git )/m);
+      const hit = chunks.find((ch) => ch.includes(` b/${selectedFile}`) || ch.includes(` a/${selectedFile}`));
+      if (hit) shownDiff = hit;
+    }
+
+    bodyHtml = `
+      <div class="flex-col" style="gap:12px;">
+        <div class="card-l3 flex-between flex-wrap" style="gap:8px;padding:10px 12px;">
+          <div class="flex-row flex-wrap" style="gap:6px;align-items:center;">
+            <span class="text-xs text-muted">对比基准节点：</span>
+            ${renderChoicePills({
+              size: 'sm',
+              value: effBaseId,
+              actionAttr: 'comp-diff-base',
+              options: [
+                ...(v.parent_version_id ? [] : [{ value: '', label: '无（根基线）' }]),
+                ...peers.map((p) => ({
+                  value: p.id,
+                  label: `${p.id === v.parent_version_id ? '父版 · ' : ''}${p.name} (${(p.git_head_sha || p.resolved_sha || '').slice(0, 7)})`,
+                })),
+              ],
+            })}
+          </div>
+          <div class="font-mono text-xs">
+            <span class="text-muted">${escapeHtml(baseShaShort)}</span>
+            <span> → </span>
+            <strong style="color:var(--c-primary-ink);">${escapeHtml(headShaShort)}</strong>
+            ${diffData ? ` · <span>${stat.filesChanged} 文件</span> <span class="comp-stat-add">+${stat.additions}</span> <span class="comp-stat-del">-${stat.deletions}</span>` : ''}
+          </div>
+        </div>
+
+        ${isLoading && !diffData ? `
+          <div class="card-l3 text-xs text-muted" style="padding:16px;">正在读取本地 Git 谱系仓库计算源码差异…</div>
+        ` : files.length > 0 ? `
+          <div class="choice-pills choice-pills-sm" style="gap:5px;flex-wrap:wrap;">
+            <button type="button" class="choice-pill font-mono ${!selectedFile ? 'is-selected' : ''}" data-comp-diff-file="">全部变更文件 (${files.length})</button>
+            ${files.slice(0, 18).map((f) => `
+              <button type="button" class="choice-pill font-mono ${selectedFile === f.path ? 'is-selected' : ''}" data-comp-diff-file="${escapeHtml(f.path)}">
+                ${escapeHtml(f.status)} · ${escapeHtml(f.path.split('/').slice(-2).join('/'))} (+${f.additions}/-${f.deletions})
+              </button>
+            `).join('')}
+          </div>
+          <div class="code-block">
+            <div class="code-block-header">
+              <span class="font-mono">git diff ${escapeHtml(baseShaShort)}..${escapeHtml(headShaShort)}${selectedFile ? ` -- ${escapeHtml(selectedFile)}` : ''}</span>
+            </div>
+            <pre class="font-mono" style="max-height:460px;overflow:auto;line-height:1.55;">${formatDiffHtml(shownDiff || '（无文本差异）')}</pre>
+          </div>
+        ` : `
+          ${codeBlock({
+            title: `源码变更摘要 (${baseShaShort} → ${headShaShort})`,
+            lang: 'diff',
+            content: shownDiff || '当前两节点工作树内容一致（0 文件差异）。',
+          })}
+        `}
+      </div>
+    `;
+  } else if (tab === 'commits') {
+    const commits = diffData?.commits || [];
+    bodyHtml = commits.length === 0
+      ? `<div class="card-l3 text-xs text-muted" style="padding:14px;">${isLoading ? '正在读取 Git 提交历史…' : '暂无本地 Git 提交历史（远端引用可先同步到本地缓存）。'}</div>`
+      : `
+        <div class="card-l2">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th style="width:110px;">Commit SHA</th>
+                <th>提交说明 (git log)</th>
+                <th style="width:130px;">作者</th>
+                <th style="width:155px;">时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${commits.map((c, idx) => `
+                <tr>
+                  <td class="font-mono text-xs">
+                    <strong style="color:${idx === 0 ? 'var(--c-primary-ink)' : 'var(--c-ink-2)'};">${escapeHtml(c.shortSha || c.sha.slice(0, 8))}</strong>
+                  </td>
+                  <td class="text-xs fw-500">${escapeHtml(c.subject)}</td>
+                  <td class="text-xs text-muted">${escapeHtml(c.author || '—')}</td>
+                  <td class="font-mono text-xs text-subtle">${escapeHtml(fmtDate(c.date))}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
+  } else {
+    bodyHtml = `
       ${kvGrid([
-        { key: '组件标识', val: v.id, mono: true, copy: v.id },
+        { key: '版本标识', val: v.id, mono: true, copy: v.id },
         { key: '所属组件', val: v.component, mono: true },
-        { key: '来源类型', val: v.source_type || 'git', mono: true },
-        { key: 'SHA-256 / Git SHA', val: v.sha256 || v.resolved_sha || '—', mono: true, copy: v.sha256 || v.resolved_sha || '' },
-        { key: '制品路径 / 仓库', val: v.artifact_path || v.repo_url || '—', mono: true, copy: v.artifact_path || v.repo_url || '' },
-        { key: '检验时间', val: fmtDate(v.resolved_at || v.updated_at), mono: true },
+        { key: 'Git 分支', val: v.git_branch || v.git_ref || '—', mono: true },
+        { key: '真实 Git Commit SHA', val: v.git_head_sha || v.resolved_sha || '—', mono: true, copy: v.git_head_sha || v.resolved_sha || '' },
+        { key: '派生父版本 ID', val: v.parent_version_id || '无（根节点）', mono: true },
+        { key: '归档包 SHA-256 指纹', val: v.sha256 || '目录/Git 模式', mono: true, copy: v.sha256 || '' },
+        { key: '制品路径 / 仓库地址', val: v.artifact_path || v.repo_url || '—', mono: true, copy: v.artifact_path || v.repo_url || '' },
+        { key: '校验时间', val: fmtDate(v.verified_at || v.resolved_at || v.updated_at), mono: true },
       ], 2)}
       ${v.verify_detail ? codeBlock({ title: '完整性与目录结构校验输出', lang: 'log', content: v.verify_detail }) : ''}
       ${v.notes ? `<div class="card-l3 text-xs text-muted">${escapeHtml(v.notes)}</div>` : ''}
+    `;
+  }
+
+  return {
+    size: 'xl',
+    titleHtml: `
+      <span>${escapeHtml(v.name)}</span>
+      ${neutralTag(`⎇ ${v.git_branch || v.git_ref || v.component}`)}
+      ${v.lineage_status === 'reverted' ? statusTag('无效方案 · 已回滚', 'error') : (v.verify_status === 'ok' ? statusTag('校验通过', 'success') : neutralTag(v.verify_status || '待校验'))}
     `,
+    tabs: [
+      { id: 'diff', label: '源码变更 Diff' },
+      { id: 'commits', label: 'Git 提交链 (git log)' },
+      { id: 'meta', label: '制品与校验指纹' },
+    ],
+    bodyHtml,
     footerHtml: `
+      <button type="button" class="btn" data-open-init-evo-ws="${escapeHtml(v.id)}">基于此版新建分叉</button>
       <button type="button" class="btn" data-verify-comp="${escapeHtml(v.id)}">${icon('refresh', 14)} 重新校验</button>
       <button type="button" class="btn" data-open-comp-form="${escapeHtml(v.id)}" data-comp-kind="${escapeHtml(v.component)}">${icon('edit', 14)} 编辑</button>
       <button type="button" class="btn" data-close-overlay="drawer">关闭</button>

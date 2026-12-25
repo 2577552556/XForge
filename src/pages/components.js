@@ -26,7 +26,8 @@ const COMP_LABELS = {
 const SOURCE_LABELS = {
   offline_archive: { label: '离线归档包', tone: 'navy' },
   local_path: { label: '本地路径', tone: 'success' },
-  git: { label: '内网/Git', tone: 'neutral' },
+  remote_path: { label: '节点固化快照', tone: 'success' },
+  git: { label: '远端 Git', tone: 'neutral' },
 };
 
 const ROLE_LABELS = {
@@ -74,6 +75,9 @@ export function initCompSubpage(ctx, mode, opts = {}) {
         artifact_machine_id: existing.artifact_machine_id || '',
         repo_url: existing.repo_url || '',
         git_ref: existing.git_ref || 'main',
+        parent_version_id: existing.parent_version_id || '',
+        git_branch: existing.git_branch || '',
+        lineage_status: existing.lineage_status || 'active',
         is_default: Boolean(existing.is_default),
         notes: existing.notes || '',
         auto_resolve: false,
@@ -89,6 +93,9 @@ export function initCompSubpage(ctx, mode, opts = {}) {
       artifact_machine_id: '',
       repo_url: '',
       git_ref: 'main',
+      parent_version_id: opts.parentId || '',
+      git_branch: '',
+      lineage_status: 'active',
       is_default: false,
       notes: '',
       auto_resolve: true,
@@ -97,12 +104,17 @@ export function initCompSubpage(ctx, mode, opts = {}) {
 
   if (mode === 'init-evo-ws') {
     const cv = (ctx.data.componentVersions || []).find((x) => x.id === opts.compId);
+    const shortTag = new Date().toISOString().slice(5, 10).replace('-', '');
+    const defBranch = `${cv?.component || 'xengine'}-opt-${shortTag}`;
     return {
       mode: 'init-evo-ws',
       component_version_id: cv?.id || '',
       compName: cv?.name || '组件版本',
-      branch_name: `${cv?.component || 'xengine'}-opt-${new Date().toISOString().slice(5, 10).replace('-', '')}`,
-      machine_id: '',
+      parentSha: (cv?.git_head_sha || cv?.resolved_sha || '').slice(0, 8),
+      branch_name: defBranch,
+      version_name: `${cv?.name || 'XEngine'} · 分叉 ${defBranch}`,
+      register_component_version: true,
+      machine_id: cv?.artifact_machine_id || '',
       createdResult: null,
     };
   }
@@ -290,6 +302,48 @@ function renderCompSubpage(ctx, f) {
                 </div>
               `}
 
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label class="field-label">谱系派生父版本（可选，留空作为独立根节点）</label>
+                  ${renderAdaptivePills({
+                    pickerId: 'comp-form-parent',
+                    options: (ctx.data.componentVersions || [])
+                      .filter((cv) => cv.component === f.component && cv.id !== f.editId)
+                      .map((cv) => ({
+                        value: cv.id,
+                        label: cv.name,
+                        sub: (cv.git_head_sha || cv.resolved_sha || '').slice(0, 8),
+                      })),
+                    value: f.parent_version_id || '',
+                    actionAttr: 'sp-pick',
+                    actionPrefix: 'compSubpage:parent_version_id:',
+                    mode: 'inline',
+                    pickerState: ctx.ui.pickers,
+                    allOption: { value: '', label: '无父节点（作为根基线）' },
+                  })}
+                </div>
+                <div class="field-group">
+                  <label class="field-label">Git 分支标识（可选）</label>
+                  <input class="input-field font-mono" type="text" value="${escapeHtml(f.git_branch || '')}" placeholder="如 builtin 或 xforge/evolve/r2-opt" data-focus-key="comp:git_branch" data-sp-form="compSubpage" data-sp-field="git_branch" />
+                </div>
+              </div>
+
+              ${isEdit ? `
+                <div class="field-group">
+                  <label class="field-label">分支演进状态</label>
+                  ${renderChoicePills({
+                    value: f.lineage_status || 'active',
+                    actionAttr: 'sp-pick',
+                    actionPrefix: 'compSubpage:lineage_status:',
+                    options: [
+                      { value: 'active', label: '活跃分支 / 主干' },
+                      { value: 'promoted', label: '已晋级主线' },
+                      { value: 'reverted', label: '无效方案 · 已回滚旁支' },
+                    ],
+                  })}
+                </div>
+              ` : ''}
+
               <div class="field-group">
                 <label class="field-label">备注</label>
                 <textarea class="textarea-field" rows="2" placeholder="适用客户节点、补丁说明等" data-focus-key="comp:notes" data-sp-form="compSubpage" data-sp-field="notes">${escapeHtml(f.notes)}</textarea>
@@ -331,16 +385,23 @@ function renderCompSubpage(ctx, f) {
     return `
       <div class="page-body">
         ${renderSubpageHeader({
-          backLabel: '返回引擎与工具包',
+          backLabel: '返回组件谱系树',
           backAttr: 'close-comp-subpage',
-          title: `初始化本地 Git 演化分支 · ${f.compName}`,
+          title: `基于父版本创建 Git 演化分叉 · ${f.compName}`,
+          badgeHtml: f.parentSha ? statusTag(`父节点 ${f.parentSha}`, 'navy', false) : '',
         })}
         <div class="eng-section" style="margin:0;">
           <div class="eng-section-body flex-col" style="gap:14px;">
-            <div class="card-l3 text-xs text-muted">将在目标节点创建独立本地 Git 演化工作区，自动标记 <code>xforge-base</code> 基线并切出分支 <code>xforge/evolve/&lt;name&gt;</code>，供多轮迭代与交付中心导出 <code>evolution.bundle</code>。</div>
-            <div class="field-group">
-              <label class="field-label">演化分支简称 *</label>
-              <input class="input-field font-mono" type="text" value="${escapeHtml(f.branch_name)}" placeholder="mimo9b-sm120-kv-opt" data-focus-key="evows:branch_name" data-sp-form="compSubpage" data-sp-field="branch_name" />
+            <div class="card-l3 text-xs text-muted">将以父版本 <strong>${escapeHtml(f.compName)}</strong> 为基准创建独立 Git 演化工作区，自动打上 <code>xforge-base</code> 锚点并切出新分支 <code>xforge/evolve/&lt;简称&gt;</code>，挂入当前组件 Git 谱系树供下一轮调优与跨分叉 Diff 对比。</div>
+            <div class="form-grid-2">
+              <div class="field-group">
+                <label class="field-label">新演化分支简称 *</label>
+                <input class="input-field font-mono" type="text" value="${escapeHtml(f.branch_name)}" placeholder="r2-cudagraph-opt" data-focus-key="evows:branch_name" data-sp-form="compSubpage" data-sp-field="branch_name" />
+              </div>
+              <div class="field-group">
+                <label class="field-label">谱系树节点展示名称</label>
+                <input class="input-field" type="text" value="${escapeHtml(f.version_name || '')}" placeholder="例如：XEngine R2 · CUDA Graph 分叉" data-focus-key="evows:version_name" data-sp-form="compSubpage" data-sp-field="version_name" />
+              </div>
             </div>
             <div class="field-group">
               <label class="field-label">工作区所在节点</label>
@@ -355,17 +416,21 @@ function renderCompSubpage(ctx, f) {
                 allOption: { value: '', label: 'XForge 控制面本机' },
               })}
             </div>
+            <label class="flex-row" style="gap:8px;cursor:pointer;">
+              <input type="checkbox" class="checkbox-ctrl" ${f.register_component_version !== false ? 'checked' : ''} data-sp-check="compSubpage:register_component_version" />
+              <span class="text-sm">同步将该演化分叉挂载入组件 Git 谱系树（立即可在优化项目与任务中选用）</span>
+            </label>
             ${f.createdResult ? alertBanner({
               tone: 'success',
-              title: '本地 Git 演化工作区已创建就绪',
-              fact: `路径：${f.createdResult.repoPath} · 分支：${f.createdResult.branchName} · 基线 SHA：${(f.createdResult.baseCommit || '').slice(0, 12)}`,
+              title: 'Git 演化分叉工作区已就绪并挂入谱系树',
+              fact: `路径：${f.createdResult.repoPath} · 分支：${f.createdResult.branchName} · 父 Commit：${(f.createdResult.baseCommit || '').slice(0, 12)}`,
               actionHtml: `<button type="button" class="btn btn-sm" data-copy="${escapeHtml(f.createdResult.repoPath)}">${icon('copy', 13)} 复制工作区路径</button>`,
             }) : ''}
           </div>
         </div>
         ${renderSubpageFooter({
-          primaryHtml: `<button type="button" class="btn btn-primary" ${busy ? 'disabled' : ''} data-submit-init-evo-ws="1">${icon('check', 14)} ${busy ? '初始化中…' : '创建演化工作区'}</button>`,
-          cancelLabel: f.createdResult ? '完成并返回' : '取消',
+          primaryHtml: `<button type="button" class="btn btn-primary" ${busy ? 'disabled' : ''} data-submit-init-evo-ws="1">${icon('check', 14)} ${busy ? '创建分叉中…' : '创建 Git 演化分叉'}</button>`,
+          cancelLabel: f.createdResult ? '返回谱系树查看' : '取消',
           cancelAttr: 'close-comp-subpage',
         })}
       </div>
@@ -746,123 +811,387 @@ function renderCompSubpage(ctx, f) {
   `;
 }
 
+// ── DFS Topological Lineage Clustering & Zero-Crossing Orthogonal Rounded SVG Rails (D5) ──
+function shortGitSha(v) {
+  const raw = (v?.git_head_sha || v?.base_commit || v?.resolved_sha || '').trim();
+  if (!raw) return '未解析';
+  return raw.slice(0, 8);
+}
+
+function buildComponentLineageNodes(compVersions, ctx) {
+  const campaigns = ctx.data.campaigns || [];
+  const tasks = ctx.data.tasks || [];
+  const receipts = ctx.data.receipts || [];
+  const byId = new Map(compVersions.map((v) => [v.id, v]));
+
+  // Enrich each version with live campaign bindings & best ReceiptV1 benchmark anchor
+  const metaById = new Map();
+  compVersions.forEach((v) => {
+    const colKey = `${v.component}_version_id`;
+    const boundCamps = campaigns.filter((c) => c[colKey] === v.id);
+    const vTasks = tasks.filter((t) => t[colKey] === v.id || t.locked_versions?.[v.component]?.id === v.id);
+    const taskIds = new Set(vTasks.map((t) => t.id));
+    const vSha7 = (v.git_head_sha || v.resolved_sha || '').slice(0, 7);
+    const vReceipts = receipts.filter(
+      (r) => (r.taskId && taskIds.has(r.taskId))
+        || r.lockedVersions?.[v.component]?.id === v.id
+        || (vSha7.length >= 7 && String(r.version || '').includes(vSha7)),
+    );
+    const passRcp = vReceipts.find((r) => r.gatesPassed === true) || vReceipts[0] || null;
+    const pm = passRcp?.primaryMetrics || {};
+    const tpot = pm.tpotP50Ms ?? pm.tpotMeanMs ?? null;
+    const tps = pm.throughputTps ?? pm.c32OutputTps ?? pm.outputTps ?? null;
+    const isReverted = v.lineage_status === 'reverted';
+    const isPromoted = v.lineage_status === 'promoted' || boundCamps.length > 0;
+    metaById.set(v.id, {
+      boundCamps,
+      vTasks,
+      bestReceipt: passRcp,
+      tpot,
+      tps,
+      isReverted,
+      isPromoted,
+    });
+  });
+
+  // Build cycle-safe parent -> children adjacency lists
+  const kidsMap = new Map();
+  const validParentOf = new Map();
+  compVersions.forEach((v) => {
+    let pid = (v.parent_version_id || '').trim();
+    if (!pid || pid === v.id || !byId.has(pid)) {
+      pid = '';
+    } else {
+      // Guard against cycles
+      const seen = new Set([v.id]);
+      let cur = pid;
+      while (cur) {
+        if (seen.has(cur)) {
+          pid = '';
+          break;
+        }
+        seen.add(cur);
+        cur = ((byId.get(cur)?.parent_version_id) || '').trim();
+        if (!byId.has(cur)) break;
+      }
+    }
+    validParentOf.set(v.id, pid);
+    if (pid) {
+      if (!kidsMap.has(pid)) kidsMap.set(pid, []);
+      kidsMap.get(pid).push(v);
+    }
+  });
+
+  const sortPriority = (v) => {
+    const m = metaById.get(v.id);
+    const hasKids = (kidsMap.get(v.id) || []).length > 0;
+    if (m?.isReverted) return 90;
+    if (m?.isPromoted) return 10;
+    if (v.is_default) return 15;
+    if (hasKids) return 18;
+    if ((v.source_type || 'git') !== 'git') return 25;
+    return 45;
+  };
+
+  const cmpNodes = (a, b) => {
+    const pa = sortPriority(a);
+    const pb = sortPriority(b);
+    if (pa !== pb) return pa - pb;
+    return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+  };
+
+  const roots = compVersions.filter((v) => !validParentOf.get(v.id)).sort(cmpNodes);
+  kidsMap.forEach((arr) => arr.sort(cmpNodes));
+
+  const ordered = [];
+  const visit = (v, depth, ancestorContinues, isLastSibling) => {
+    const kids = kidsMap.get(v.id) || [];
+    const m = metaById.get(v.id);
+    const pid = validParentOf.get(v.id);
+    const parentNode = pid ? byId.get(pid) : null;
+    const tone = m.isReverted
+      ? 'reverted'
+      : m.isPromoted
+        ? 'success'
+        : (v.is_default || (v.source_type || 'git') !== 'git')
+          ? 'primary'
+          : 'neutral';
+
+    ordered.push({
+      v,
+      parentNode,
+      depth,
+      childrenCount: kids.length,
+      ancestorContinues: [...ancestorContinues],
+      isLastSibling,
+      hasChildren: kids.length > 0,
+      tone,
+      ...m,
+    });
+
+    kids.forEach((child, idx) => {
+      const nextAnc = depth === 0 ? [] : [...ancestorContinues, !isLastSibling];
+      visit(child, depth + 1, nextAnc, idx === kids.length - 1);
+    });
+  };
+
+  roots.forEach((r, idx) => visit(r, 0, [], idx === roots.length - 1));
+  return ordered;
+}
+
+function renderLineageRowSvg(item) {
+  const step = 18;
+  const h = 54;
+  const cy = 27;
+  const d = item.depth;
+  const w = (d + 1) * step + 6;
+  const nodeX = d * step + 10;
+  const strokeCol = item.tone === 'success'
+    ? 'var(--c-success-ink)'
+    : item.tone === 'primary'
+      ? 'var(--c-primary)'
+      : item.tone === 'reverted'
+        ? 'var(--c-error-ink)'
+        : 'var(--c-ink-4)';
+
+  let svg = '';
+  // Columns 0 .. d-2: vertical continuation rails for outer open branches
+  item.ancestorContinues.forEach((cont, colIdx) => {
+    if (cont) {
+      const cx = colIdx * step + 10;
+      svg += `<line x1="${cx}" y1="0" x2="${cx}" y2="${h}" stroke="var(--c-border)" stroke-width="1.6" />`;
+    }
+  });
+
+  // Column d-1 -> d: orthogonal rounded 90-deg fork elbow (rx = 6px, zero crossing)
+  if (d > 0) {
+    const parentX = (d - 1) * step + 10;
+    const dash = item.isReverted ? 'stroke-dasharray="3 2"' : '';
+    if (!item.isLastSibling) {
+      svg += `<line x1="${parentX}" y1="0" x2="${parentX}" y2="${h}" stroke="var(--c-border)" stroke-width="1.6" />`;
+    }
+    svg += `<path d="M ${parentX} 0 V ${cy - 6} Q ${parentX} ${cy}, ${parentX + 6} ${cy} H ${nodeX}" fill="none" stroke="${strokeCol}" stroke-width="1.6" ${dash} />`;
+  }
+
+  // Downward trunk segment from current node if it has child forks below
+  if (item.hasChildren) {
+    svg += `<line x1="${nodeX}" y1="${cy}" x2="${nodeX}" y2="${h}" stroke="var(--c-border)" stroke-width="1.6" />`;
+  }
+
+  // D2 8px Commit Node Ring / Core
+  if (item.tone === 'reverted') {
+    svg += `<circle cx="${nodeX}" cy="${cy}" r="4.2" fill="var(--c-surface)" stroke="var(--c-error-ink)" stroke-width="1.8" />`;
+  } else if (item.tone === 'neutral') {
+    svg += `<circle cx="${nodeX}" cy="${cy}" r="4.2" fill="var(--c-surface)" stroke="var(--c-ink-3)" stroke-width="1.8" />`;
+  } else {
+    svg += `<circle cx="${nodeX}" cy="${cy}" r="4.6" fill="${strokeCol}" stroke="var(--c-surface)" stroke-width="1.8" />`;
+  }
+
+  return `<svg class="comp-tree-svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true">${svg}</svg>`;
+}
+
 function renderPackagesTab(ctx) {
   const versions = ctx.data.componentVersions || [];
   const machines = ctx.data.machines || [];
-  const filter = ctx.ui.compKindFilter || 'all';
-  const list = filter === 'all' ? versions : versions.filter((v) => v.component === filter);
-  const offlineCount = versions.filter((v) => (v.source_type || 'git') !== 'git').length;
+  const activeComp = ['xengine', 'evalith', 'evolith'].includes(ctx.ui.compKindFilter)
+    ? ctx.ui.compKindFilter
+    : 'xengine';
+  const lineageFilter = ctx.ui.compLineageFilter || 'all';
+  const compAll = versions.filter((v) => v.component === activeComp);
+  const compActive = compAll.filter((v) => v.lineage_status !== 'reverted');
+  const compReverted = compAll.filter((v) => v.lineage_status === 'reverted');
+
+  const filteredRaw = lineageFilter === 'active'
+    ? compActive
+    : lineageFilter === 'reverted'
+      ? compReverted
+      : compAll;
+
+  const treeRows = buildComponentLineageNodes(filteredRaw, ctx);
+  const forkCount = compAll.filter((v) => Boolean((v.parent_version_id || '').trim())).length;
+  const checkedIds = (ctx.ui.compCompareIds || []).filter((id) => compAll.some((v) => v.id === id));
+  const syncBusy = ctx.ui.busyKey === 'sync-lineage';
+
+  let cmpBtnHtml = '';
+  if (checkedIds.length === 2) {
+    const va = compAll.find((v) => v.id === checkedIds[0]);
+    const vb = compAll.find((v) => v.id === checkedIds[1]);
+    cmpBtnHtml = `
+      <button type="button" class="btn btn-sm" data-compare-comp-forks="${escapeHtml(`${va.id}:${vb.id}`)}">
+        对比所选两分叉 (<span class="font-mono">${escapeHtml(shortGitSha(va))} ↔ ${escapeHtml(shortGitSha(vb))}</span>)
+      </button>
+      <button type="button" class="btn btn-sm" data-clear-comp-compare="1">清除勾选</button>
+    `;
+  }
 
   return `
     <div class="card-l2">
       <div class="panel-layer1">
         <div class="underline-tabs" role="tablist">
           ${[
-            ['all', '全部组件', versions.length],
             ['xengine', 'XEngine 引擎', versions.filter((v) => v.component === 'xengine').length],
             ['evalith', 'Evalith 裁判', versions.filter((v) => v.component === 'evalith').length],
             ['evolith', 'Evolith 优化器', versions.filter((v) => v.component === 'evolith').length],
           ].map(([k, lbl, cnt]) => `
-            <button type="button" class="underline-tab ${filter === k ? 'active' : ''}" data-comp-kind-filter="${k}">
+            <button type="button" class="underline-tab ${activeComp === k ? 'active' : ''}" data-comp-kind-filter="${k}">
               ${lbl} <span class="tab-count font-mono">${cnt}</span>
             </button>
           `).join('')}
         </div>
         <div class="layer1-summary font-mono">
-          <span><strong>${offlineCount}</strong> 离线制品</span>
-          <span><strong>${versions.filter((v) => v.verify_status === 'ok').length}</strong> 校验通过</span>
+          <span><strong>${compActive.length}</strong> 活跃节点</span>
+          <span><strong>${forkCount}</strong> 派生分叉</span>
+          ${compReverted.length ? `<span><strong>${compReverted.length}</strong> 已回滚</span>` : ''}
         </div>
       </div>
 
       <div class="panel-layer2">
-        <div class="filter-left">
-          <span class="text-xs text-subtle">断网优先「载入内置版本 / 上传离线包 / 登记本地路径」；导入后自动自省更新支持矩阵、Dockerfile 与内置套件。</span>
+        <div class="filter-left flex-wrap" style="gap:8px;">
+          ${renderChoicePills({
+            size: 'sm',
+            value: lineageFilter,
+            actionAttr: 'comp-lineage-filter',
+            options: [
+              { value: 'all', label: '全部谱系节点', count: compAll.length },
+              { value: 'active', label: '仅主线与活跃分叉', count: compActive.length },
+              { value: 'reverted', label: '已回滚旁支', count: compReverted.length },
+            ],
+          })}
+          <span class="text-xs text-subtle">${checkedIds.length === 1 ? '再勾选 1 个分叉即可横向对比源码 Diff' : '勾选任意 2 个节点可跨分叉横向对比 Diff'}</span>
         </div>
-        <div class="filter-right flex-wrap">
-          <button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'load-builtin' ? 'disabled' : ''} data-load-builtin-comps="1">${icon('refresh', 13)} ${ctx.ui.busyKey === 'load-builtin' ? '载入中…' : '载入内置版本'}</button>
-          <button type="button" class="btn btn-sm" data-open-comp-form="new" data-comp-kind="${filter === 'all' ? 'xengine' : filter}" data-comp-source="local_path">${icon('plus', 13)} 登记本地路径 / 内网 Git</button>
+        <div class="filter-right flex-wrap" style="gap:6px;">
+          ${cmpBtnHtml}
+          <button type="button" class="btn btn-sm" ${syncBusy ? 'disabled' : ''} data-sync-comp-lineage="${escapeHtml(activeComp)}">${icon('refresh', 13)} ${syncBusy ? '同步谱系中…' : '同步 Git 谱系'}</button>
+          <button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'load-builtin' ? 'disabled' : ''} data-load-builtin-comps="1">${ctx.ui.busyKey === 'load-builtin' ? '载入中…' : '载入内置版本'}</button>
+          <button type="button" class="btn btn-sm" data-open-comp-form="new" data-comp-kind="${escapeHtml(activeComp)}" data-comp-source="local_path">${icon('plus', 13)} 登记本地路径 / Git</button>
         </div>
       </div>
 
-      ${list.length === 0 ? emptyState({
-        title: '尚未导入任何组件版本（0）',
-        description: '支持上传 .tar.gz / .zip / .bundle 离线源码包，或一键载入内置基准目录。',
-        actionHtml: `
-          <div class="flex-row" style="gap:8px;">
-            <button type="button" class="btn" data-load-builtin-comps="1">${icon('refresh', 14)} 载入内置版本</button>
-            <button type="button" class="btn" data-open-comp-form="new" data-comp-kind="${filter === 'all' ? 'xengine' : filter}" data-comp-source="local_path">登记本地路径</button>
-          </div>
-        `,
+      ${treeRows.length === 0 ? emptyState({
+        title: lineageFilter !== 'all' ? '当前筛选条件下暂无版本节点（0）' : `尚未导入 ${COMP_LABELS[activeComp]} 版本（0）`,
+        description: lineageFilter !== 'all'
+          ? '可切换回「全部谱系节点」查看完整组件 Git 演化树。'
+          : '支持上传 .tar.gz / .zip / .bundle 离线源码包，或一键载入内置基准目录。',
+        actionHtml: lineageFilter !== 'all'
+          ? `<button type="button" class="btn" data-comp-lineage-filter="all">清除筛选查看全部 (${compAll.length})</button>`
+          : `
+            <div class="flex-row" style="gap:8px;">
+              <button type="button" class="btn" data-load-builtin-comps="1">${icon('refresh', 14)} 载入内置版本</button>
+              <button type="button" class="btn" data-open-comp-form="new" data-comp-kind="${escapeHtml(activeComp)}" data-comp-source="local_path">登记本地路径</button>
+            </div>
+          `,
       }) : `
         <div class="table-scroll" data-scroll-key="comp-packages">
-          <table class="data-table">
+          <table class="data-table comp-lineage-table">
             <thead>
               <tr>
-                <th>组件 / 版本别名</th>
-                <th>导入方式与位置</th>
-                <th>制品指纹 / 体积</th>
-                <th>完整性校验</th>
-                <th>默认</th>
-                <th class="col-actions">操作</th>
+                <th style="width:36%;">谱系拓扑轨线 / 版本与分支</th>
+                <th style="width:23%;">Git 坐标与相对父版增量</th>
+                <th style="width:22%;">绑定项目与实测标尺</th>
+                <th style="width:6%;">默认</th>
+                <th class="col-actions" style="width:13%;">操作</th>
               </tr>
             </thead>
             <tbody>
-              ${list.map((v) => {
+              ${treeRows.map((item) => {
+                const v = item.v;
                 const st = v.source_type || 'git';
-                const sm = SOURCE_LABELS[st] || SOURCE_LABELS.git;
                 const busy = ctx.ui.busyKey === `verify:${v.id}`;
+                const isChecked = checkedIds.includes(v.id);
                 const hostMachine = v.artifact_machine_id ? machines.find((m) => m.id === v.artifact_machine_id) : null;
-                const locText = st === 'git'
-                  ? `${v.repo_url} (${v.git_ref})`
-                  : `${hostMachine ? `[${hostMachine.name}] ` : '[控制面] '}${v.artifact_path || '—'}`;
-                const fp = v.sha256 ? `sha256:${v.sha256.slice(0, 12)}` : (v.resolved_sha ? `git:${v.resolved_sha.slice(0, 12)}` : '未生成');
-                const vBadge = v.verify_status === 'ok'
-                  ? statusTag('校验通过', 'success')
-                  : v.verify_status === 'error'
-                    ? statusTag('校验异常', 'error')
-                    : neutralTag('待校验');
+                const branchText = v.git_branch || (st === 'git' ? `origin/${v.git_ref || 'main'}` : (v.git_ref || 'builtin'));
+                const hostTag = st === 'git' ? '远端仓库' : (hostMachine ? hostMachine.name : '控制面');
+                const headSha = shortGitSha(v);
+                const parentNode = item.parentNode || (v.parent_version_id ? versions.find((x) => x.id === v.parent_version_id) : null);
+                const parentSha = parentNode ? shortGitSha(parentNode) : '';
+
+                // Single concise status tag per row (U4.2: <= 3 tags)
+                const primaryBadge = item.isReverted
+                  ? statusTag('无效方案 · 已回滚', 'error')
+                  : item.boundCamps.length > 0
+                    ? statusTag('当前项目绑定', 'success')
+                    : v.is_default
+                      ? statusTag('默认基线', 'navy', false)
+                      : st === 'git'
+                        ? neutralTag('远端 Git')
+                        : item.childrenCount > 1
+                          ? statusTag(`1→${item.childrenCount} 分叉锚点`, 'info', false)
+                          : (v.verify_status === 'error' ? statusTag('校验异常', 'error') : '');
+
+                const addCnt = Number(v.diff_add_lines || 0);
+                const delCnt = Number(v.diff_del_lines || 0);
+                const fileCnt = Number(v.changed_files_count || 0);
+
+                let bindingTitle = '未绑定活跃项目';
+                let bindingHtml = `<span class="text-muted">未绑定活跃项目</span>`;
+                if (item.boundCamps.length > 0) {
+                  const c0 = item.boundCamps[0];
+                  bindingTitle = c0.name;
+                  bindingHtml = `<button type="button" class="cell-primary-link text-xs fw-600 truncate" style="max-width:210px;" data-jump-campaign="${escapeHtml(c0.id)}" title="${escapeHtml(c0.name)}">${escapeHtml(c0.name)}${item.boundCamps.length > 1 ? ` +${item.boundCamps.length - 1}` : ''}</button>`;
+                } else if (v.is_default) {
+                  bindingHtml = `<span class="text-xs fw-500">全局默认基线${item.childrenCount ? ` (${item.childrenCount} 下游分叉)` : ''}</span>`;
+                }
+
+                const metricSub = item.bestReceipt
+                  ? `${item.tpot != null ? `TPOT ${item.tpot} ms` : ''}${item.tps != null ? `${item.tpot != null ? ' · ' : ''}${item.tps} tok/s` : ''}${item.bestReceipt.verdictStatus ? ` · ${item.bestReceipt.verdictStatus}` : ''}`
+                  : (v.detected_version ? `版本 ${v.detected_version}` : (st !== 'git' && v.size_bytes ? fmtBytes(v.size_bytes) : '—'));
 
                 return `
-                  <tr>
+                  <tr class="${isChecked ? 'row-selected' : ''} ${item.isReverted ? 'comp-row-reverted' : ''}">
                     <td>
-                      <div class="fw-500 flex-row flex-wrap" style="gap:6px;">
-                        ${neutralTag(COMP_LABELS[v.component] || v.component)}
-                        <button type="button" class="cell-primary-link fw-500" data-open-comp-detail="${escapeHtml(v.id)}">${escapeHtml(v.name)}</button>
-                        ${v.is_default ? statusTag('默认', 'navy', false) : ''}
+                      <div class="comp-tree-cell">
+                        <input type="checkbox" class="checkbox-ctrl" ${isChecked ? 'checked' : ''} data-toggle-comp-compare="${escapeHtml(v.id)}" title="勾选与其他分叉横向对比源码 Diff" />
+                        ${renderLineageRowSvg(item)}
+                        <div style="min-width:0;flex:1;">
+                          <div class="flex-row" style="gap:6px;min-width:0;">
+                            <button type="button" class="cell-primary-link fw-600 truncate" data-open-comp-detail="${escapeHtml(v.id)}" title="${escapeHtml(v.name)}">${escapeHtml(v.name)}</button>
+                            ${primaryBadge}
+                          </div>
+                          <div class="cell-sub font-mono truncate" title="${escapeHtml(`${branchText} · ${hostTag}`)}">
+                            ⎇ ${escapeHtml(branchText)} · ${escapeHtml(hostTag)}
+                          </div>
+                        </div>
                       </div>
-                      ${v.notes ? `<div class="cell-sub truncate" style="max-width:260px;">${escapeHtml(v.notes)}</div>` : ''}
-                    </td>
-                    <td>
-                      <div class="flex-row flex-wrap" style="gap:6px;">
-                        ${statusTag(sm.label, sm.tone, false)}
-                        ${v.has_git_history ? statusTag('含 Git 历史', 'success', false) : ''}
-                      </div>
-                      <div class="cell-sub font-mono truncate" style="max-width:280px;" title="${escapeHtml(locText)}">${escapeHtml(locText)}</div>
                     </td>
                     <td class="font-mono text-xs">
-                      <div title="${escapeHtml(v.sha256 || v.resolved_sha || '')}">${escapeHtml(fp)}</div>
-                      <div class="cell-sub">${st === 'git' ? (v.resolved_at ? fmtDate(v.resolved_at) : '—') : fmtBytes(v.size_bytes)}</div>
+                      <div class="flex-row flex-wrap" style="gap:5px;">
+                        ${parentSha ? `<span class="text-subtle">${escapeHtml(parentSha)}</span><span>→</span>` : ''}
+                        <strong style="color:var(--c-primary-ink);" title="${escapeHtml(v.git_head_sha || v.resolved_sha || '')}">${escapeHtml(headSha)}</strong>
+                        ${(parentNode && (addCnt > 0 || delCnt > 0 || fileCnt > 0))
+                          ? `<span class="comp-stat-add">+${addCnt}</span><span class="comp-stat-del">-${delCnt}</span>`
+                          : (!parentNode && v.size_bytes ? `<span class="text-subtle">${escapeHtml(fmtBytes(v.size_bytes))}</span>` : '')}
+                      </div>
+                      <div class="cell-sub truncate" style="max-width:220px;" title="${escapeHtml(parentNode ? `派生自：${parentNode.name}${fileCnt ? ` (${fileCnt} 文件变更)` : ''}` : (v.notes || '根基线节点'))}">
+                        ${parentNode
+                          ? `父版：${escapeHtml(parentNode.name)}${fileCnt ? ` (${fileCnt} 文件)` : ''}`
+                          : (st === 'git' ? '上游 Git 跟踪源' : '根基线节点 (含 .git)')}
+                      </div>
                     </td>
                     <td>
-                      <div>${vBadge}</div>
-                      ${v.verify_detail ? `<div class="cell-sub truncate" style="max-width:200px;" title="${escapeHtml(v.verify_detail)}">${escapeHtml(v.verify_detail)}</div>` : ''}
+                      <div class="truncate" title="${escapeHtml(bindingTitle)}">${bindingHtml}</div>
+                      <div class="cell-sub font-mono truncate">${escapeHtml(metricSub || '—')}</div>
                     </td>
                     <td>
-                      <button type="button" class="switch-track" role="switch" aria-checked="${v.is_default}" data-set-default-comp="${escapeHtml(v.id)}" title="设为默认版本">
+                      <button type="button" class="switch-track" role="switch" aria-checked="${v.is_default}" data-set-default-comp="${escapeHtml(v.id)}" title="设为该组件默认版本">
                         <span class="switch-thumb"></span>
                       </button>
                     </td>
                     <td class="col-actions">
                       <div class="row-actions">
-                        <button type="button" class="btn btn-sm" ${busy ? 'disabled' : ''} data-verify-comp="${escapeHtml(v.id)}">${busy ? '校验中…' : '校验'}</button>
-                        <button type="button" class="btn btn-sm" data-open-comp-form="${escapeHtml(v.id)}" data-comp-kind="${escapeHtml(v.component)}">编辑</button>
+                        <button type="button" class="btn btn-sm" data-open-comp-detail="${escapeHtml(v.id)}">查看 Diff</button>
+                        <button type="button" class="btn btn-sm" data-open-init-evo-ws="${escapeHtml(v.id)}">分叉</button>
                         ${renderRowMoreMenu({
                           menuId: `comp:${v.id}`,
                           openMenuId: ctx.ui.openRowMenuId,
                           items: [
-                            { label: '拉出本地 Git 演化分支', attrs: `data-open-init-evo-ws="${escapeHtml(v.id)}"` },
-                            st === 'git' ? { label: '同步到本地代码缓存', attrs: `data-sync-comp-local="${escapeHtml(v.id)}"` } : null,
-                            { label: '查看校验详情', attrs: `data-open-comp-detail="${escapeHtml(v.id)}"` },
+                            { label: '查看 Git 提交历史与指纹', attrs: `data-open-comp-detail="${escapeHtml(v.id)}" data-comp-detail-tab="commits"` },
+                            st === 'git'
+                              ? { label: '同步远端源码到本地缓存', attrs: `data-sync-comp-local="${escapeHtml(v.id)}"` }
+                              : { label: busy ? '校验中…' : '重新校验与同步谱系', disabled: busy, attrs: `data-verify-comp="${escapeHtml(v.id)}"` },
+                            { label: '编辑版本与父节点关联', attrs: `data-open-comp-form="${escapeHtml(v.id)}" data-comp-kind="${escapeHtml(v.component)}"` },
+                            item.isReverted
+                              ? { label: '恢复为活跃分支', attrs: `data-set-comp-lineage-status="${escapeHtml(v.id)}:active"` }
+                              : (!v.is_default ? { label: '标记为无效方案 · 已回滚', attrs: `data-set-comp-lineage-status="${escapeHtml(v.id)}:reverted"` } : null),
                             { label: '删除组件版本', danger: true, attrs: `data-confirm-delete="component" data-target-id="${escapeHtml(v.id)}" data-target-name="${escapeHtml(v.name)}"` },
                           ],
                         })}

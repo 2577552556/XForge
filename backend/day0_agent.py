@@ -1375,18 +1375,52 @@ def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
             if is_opt_ver
             else f"由 Day-0 Agent ({run_id}) 自动适配生成并通过真机门控：{val_sum}"
         )
+
+        # Determine true parent component version before binding ver_id to task/campaign
+        existing_ver = conn.execute("SELECT parent_version_id FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
+        parent_ver_id = (existing_ver["parent_version_id"] if existing_ver else "") or ""
+        if not parent_ver_id:
+            cand_parents: list[str] = []
+            if task_d.get("xengine_version_id"):
+                cand_parents.append(str(task_d["xengine_version_id"]).strip())
+            try:
+                lv_pre = json.loads(task_d.get("locked_versions_json") or "{}")
+                if isinstance(lv_pre.get("xengine"), dict) and lv_pre["xengine"].get("id"):
+                    cand_parents.append(str(lv_pre["xengine"]["id"]).strip())
+            except Exception:
+                pass
+            camp_id_pre = (r.get("campaign_id") or task_d.get("campaign_id") or "").strip()
+            if camp_id_pre:
+                c_row = conn.execute("SELECT xengine_version_id FROM optimization_campaigns WHERE id = ?", (camp_id_pre,)).fetchone()
+                if c_row and c_row["xengine_version_id"]:
+                    cand_parents.append(str(c_row["xengine_version_id"]).strip())
+            def_row = conn.execute(
+                "SELECT id FROM component_versions WHERE component = 'xengine' AND id != ? ORDER BY is_default DESC, created_at ASC LIMIT 1",
+                (ver_id,),
+            ).fetchone()
+            if def_row:
+                cand_parents.append(str(def_row["id"]).strip())
+            for cp in cand_parents:
+                if cp and cp != ver_id:
+                    parent_ver_id = cp
+                    break
+
+        git_branch_val = f"xforge/{git_ref_val}"
         conn.execute(
             """
             INSERT INTO component_versions
             (id, component, name, repo_url, git_ref, resolved_sha, resolved_at, is_default, notes,
              source_type, artifact_path, artifact_machine_id, detected_version,
+             parent_version_id, git_branch, lineage_status,
              verify_status, verify_detail, verified_at, created_at, updated_at)
-            VALUES (?, 'xengine', ?, '', ?, ?, ?, 0, ?, 'remote_path', ?, ?, ?, 'ok', ?, ?, ?, ?)
+            VALUES (?, 'xengine', ?, '', ?, ?, ?, 0, ?, 'remote_path', ?, ?, ?, ?, ?, 'active', 'ok', ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 artifact_path = excluded.artifact_path,
                 artifact_machine_id = excluded.artifact_machine_id,
                 detected_version = excluded.detected_version,
+                parent_version_id = CASE WHEN component_versions.parent_version_id != '' THEN component_versions.parent_version_id ELSE excluded.parent_version_id END,
+                git_branch = excluded.git_branch,
                 verify_status = 'ok',
                 verify_detail = excluded.verify_detail,
                 verified_at = excluded.verified_at,
@@ -1402,12 +1436,24 @@ def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
                 snapshot_dir,
                 machine_id,
                 det_ver,
+                parent_ver_id,
+                git_branch_val,
                 val_sum,
                 now,
                 now,
                 now,
             ),
         )
+        conn.commit()
+
+        # Seal real Git commit on target machine & sync controller lineage mirror + diff stats
+        try:
+            from .git_lineage import sync_single_version_lineage
+            lin_res = sync_single_version_lineage(conn, ver_id, force=True)
+            if lin_res.get("git_head_sha"):
+                resolved_sha = str(lin_res["git_head_sha"])
+        except Exception:
+            pass
 
         camp_id = (r.get("campaign_id") or task_d.get("campaign_id") or "").strip()
         if camp_id:
@@ -1426,7 +1472,7 @@ def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
                 "name": ver_name,
                 "source_type": "remote_path",
                 "artifact_path": snapshot_dir,
-                "ref": f"day0/{m_type}",
+                "ref": git_branch_val,
                 "sha": resolved_sha,
             }
             conn.execute(

@@ -102,6 +102,10 @@ export const api = {
   verifyComponent: (id) => request('POST', `/api/components/${encodeURIComponent(id)}/verify`),
   syncComponentLocal: (id) => request('POST', `/api/components/${encodeURIComponent(id)}/sync-local`),
   loadBuiltinComponents: () => request('POST', '/api/components/load-builtin'),
+  syncComponentLineage: (component = '', force = false) =>
+    request('POST', '/api/components/sync-lineage', { component, force }),
+  getComponentLineageDiff: (id, baseId = '') =>
+    request('GET', `/api/components/${encodeURIComponent(id)}/lineage-diff${baseId ? `?base_id=${encodeURIComponent(baseId)}` : ''}`),
 
   createImage: (payload) => request('POST', '/api/images', payload),
   updateImage: (id, payload) => request('PUT', `/api/images/${encodeURIComponent(id)}`, payload),

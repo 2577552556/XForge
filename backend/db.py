@@ -543,6 +543,14 @@ def init_db() -> None:
             ("verified_at", "TEXT"),
             ("has_git_history", "INTEGER NOT NULL DEFAULT 0"),
             ("base_commit", "TEXT NOT NULL DEFAULT ''"),
+            ("parent_version_id", "TEXT NOT NULL DEFAULT ''"),
+            ("git_head_sha", "TEXT NOT NULL DEFAULT ''"),
+            ("git_branch", "TEXT NOT NULL DEFAULT ''"),
+            ("ahead_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("diff_add_lines", "INTEGER NOT NULL DEFAULT 0"),
+            ("diff_del_lines", "INTEGER NOT NULL DEFAULT 0"),
+            ("changed_files_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("lineage_status", "TEXT NOT NULL DEFAULT 'active'"),
         ):
             if col_name not in cv_cols:
                 conn.execute(f"ALTER TABLE component_versions ADD COLUMN {col_name} {col_def}")

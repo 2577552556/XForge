@@ -2869,3 +2869,38 @@ a.eng-flow-step,
   line-height: 18px;
   overflow-x: auto;
 }
+
+/* ── Component Git Lineage Orthogonal Rounded Tree Table (D5, U1-U4) ── */
+.data-table.comp-lineage-table td {
+  padding-top: 0;
+  padding-bottom: 0;
+  height: 54px;
+}
+
+.comp-tree-cell {
+  display: flex;
+  align-items: center;
+  height: 54px;
+  gap: 6px;
+  min-width: 0;
+}
+
+.comp-tree-svg {
+  flex-shrink: 0;
+  height: 54px;
+  display: block;
+}
+
+.comp-row-reverted {
+  opacity: 0.78;
+}
+
+.comp-stat-add {
+  color: var(--c-success-ink);
+  font-weight: 600;
+}
+
+.comp-stat-del {
+  color: var(--c-error-ink);
+  font-weight: 600;
+}

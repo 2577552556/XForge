@@ -640,6 +640,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         image_uri = base_image["image_uri"] if base_image else ""
         preflight_ok = False
         day0_required = False
+        runner_cls = ""
         preflight_errors: list[str] = []
         preflight_diag: dict[str, Any] = {}
 
@@ -676,7 +677,8 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                             "capabilities_error": "\n".join(diag.get("errors") or []),
                         }
                         preflight_ok = bool(diag.get("ok"))
-                        runner_cls = diag.get("runner_class")
+                        runner_cls = str(diag.get("runner_class") or "")
+                        preflight_diag["runner_class"] = runner_cls
                         preflight_errors = diag.get("errors") or []
                         warnings = diag.get("warnings") or []
                         _append_log(
@@ -752,6 +754,47 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
 
         if _check_cancelled(task_id, cancel_ev):
             return
+
+        # ── Step 3b: Optional Multi-Round Tool-Use Coding Agent Performance Optimization ──
+        if preflight_ok and mode in ("iteration_smoke", "candidate_verify") and bool(launch_cfg.get("enable_coding_agent")):
+            conn_opt = get_conn()
+            try:
+                passed_opt_run = conn_opt.execute(
+                    "SELECT id FROM day0_runs WHERE task_id = ? AND validation_ok = 1 LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+            finally:
+                conn_opt.close()
+            if not passed_opt_run:
+                opt_diag = dict(preflight_diag or {})
+                opt_diag["is_opt_round"] = True
+                if runner_cls:
+                    opt_diag["runner_class"] = runner_cls
+                opt_active = False
+                try:
+                    d0 = trigger_day0_run(
+                        task_id=task_id,
+                        trigger_source="auto_opt_round",
+                        diag=opt_diag,
+                        user_feedback=str(launch_cfg.get("agent_instruction") or ""),
+                        auto_apply=True,
+                    )
+                    if d0.get("status") == "needs_model":
+                        _append_log(task_id, f"[AI 编码调优] 已创建记录 {d0['id']}（未配置可用 AI 模型，请前往「AI 模型配置」绑定后重试）。")
+                    else:
+                        opt_active = True
+                        _append_log(
+                            task_id,
+                            f"[AI 编码调优] 已启动第 {d0['attempt_no']} 次 OpenCode 性能优化 Agent（run_id={d0['id']}，模型={d0.get('ai_model_label') or '默认'}），"
+                            f"通过 L0–L2 真机门控后将自动固化新 XEngine 版本并接续执行沙箱部署与 Evalith 对比评测…",
+                            step=f"3/5 AI 性能优化编码与 L0–L2 真机门控中 ({d0['id']})",
+                            status="running",
+                        )
+                except Exception as exc_opt:
+                    _append_log(task_id, f"[AI 编码调优 ERROR] 启动失败：{exc_opt}")
+                if not opt_active:
+                    _finish_task(task_id, "failed", "AI 调优待配置模型", "启用了 AI 自动编码调优，但尚未配置已启用的 AI 模型")
+                return
 
         # ── Step 4: Prepare Managed Sandbox or Connect Existing Endpoint ──
         _append_log(task_id, "准备推理沙箱端点…", step="4/5 拉起受管沙箱 / 连接端点")

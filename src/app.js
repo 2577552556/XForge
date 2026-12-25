@@ -2659,6 +2659,7 @@ async function dispatchClickAction(el) {
   if (ds.submitRound) {
     const f = ctx.ui.roundForm;
     if (!f?.title?.trim()) { showToast('请填写本轮工程主题', 'warning'); return true; }
+    const thenLaunch = ds.roundThenLaunch === '1';
     const lvl = (f.ladder_level || '').trim();
     const typeMap = { Baseline: 'onboarding_baseline', L1: 'l1_config', L2: 'l2_cache_storage', L3: 'l3_kernel_runtime', L4: 'l4_algorithm', Day0: 'day0_bringup' };
     const payload = {
@@ -2669,15 +2670,28 @@ async function dispatchClickAction(el) {
       git_branch: (f.git_branch || '').trim(),
       git_commit: (f.git_commit || '').trim(),
     };
-    if (f.roundId) await api.updateCampaignRound(ds.submitRound, f.roundId, payload);
-    else await api.createCampaignRound(ds.submitRound, payload);
+    let savedRound = null;
+    if (f.roundId) savedRound = await api.updateCampaignRound(ds.submitRound, f.roundId, payload);
+    else savedRound = await api.createCampaignRound(ds.submitRound, payload);
     ctx.ui.formDirty = false;
     ctx.ui.roundForm = null;
-    ctx.ui.taskView = 'campaigns';
-    ctx.ui.campaignTab = 'rounds';
     await reloadBootstrap(true);
-    renderAll();
-    showToast(f.roundId ? '已更新迭代轮次' : '已开启新一轮迭代记录', 'success');
+    if (thenLaunch && savedRound?.id) {
+      ctx.ui.taskForm = initTaskForm(ctx, {
+        campaign_id: ds.submitRound,
+        round_id: savedRound.id,
+        task_mode: payload.round_type === 'onboarding_baseline' ? 'onboarding_baseline' : 'iteration_smoke',
+      });
+      ctx.ui.taskView = 'create';
+      ctx.ui.route = 'tasks';
+      renderAll();
+      showToast(`已创建第 ${savedRound.round_no || ''} 轮，请确认本轮执行方式后启动`, 'success');
+    } else {
+      ctx.ui.taskView = 'campaigns';
+      ctx.ui.campaignTab = 'rounds';
+      renderAll();
+      showToast(f.roundId ? '已更新迭代轮次' : '已开启新一轮迭代记录', 'success');
+    }
     return true;
   }
   // Dead-End / Rollback Reason <= 3 field Modal (U3.3: Action Left, Cancel Right)
@@ -2751,6 +2765,8 @@ async function dispatchClickAction(el) {
     f.task_mode = modeId;
     if (mc) {
       f.keep_sandbox_for_review = mc.defaultKeepSandbox;
+      if (modeId === 'onboarding_baseline') f.enable_coding_agent = false;
+      else if (modeId === 'iteration_smoke' && f.round_id) f.enable_coding_agent = true;
       if (!f.nameTouched) {
         const w = (ctx.data.weights || []).find((x) => x.id === f.weight_id);
         f.name = w ? `${w.name} · ${mc.defaultNameSuffix}` : `新建${mc.defaultNameSuffix}任务`;
@@ -2774,7 +2790,8 @@ async function dispatchClickAction(el) {
     const f = ctx.ui.taskForm || initTaskForm(ctx);
     ctx.ui.taskForm = f;
     const numFields = new Set(['max_model_len', 'max_seqs']);
-    const parsed = numFields.has(field) ? Number(val) : val;
+    const boolFields = new Set(['enable_coding_agent']);
+    const parsed = boolFields.has(field) ? (val === 'true') : (numFields.has(field) ? Number(val) : val);
     f[field] = numFields.has(field) && f[field] === parsed ? null : parsed;
     if (field === 'machine_id') {
       const mw = (ctx.data.weights || []).filter((w) => w.machine_id === val);
@@ -2839,6 +2856,8 @@ async function dispatchClickAction(el) {
         external_cache_path: (f.external_cache_path || '').trim(),
         auto_stop_hours: Number(f.auto_stop_hours) || 4,
         extra_args: (f.extra_args || '').trim(),
+        enable_coding_agent: Boolean(f.enable_coding_agent && f.task_mode !== 'onboarding_baseline' && !f.only_preflight),
+        agent_instruction: (f.agent_instruction || '').trim(),
       },
     });
     ctx.ui.formDirty = false;

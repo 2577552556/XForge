@@ -495,6 +495,16 @@ def build_campaign_negative_memory_block(
             conn.close()
 
 
+DEFAULT_OPT_ROUND_SYSTEM_PROMPT = """你是一位精通 XEngine 推理引擎架构（SM120 / Ascend / DCU / Sail）与 GPU/NPU 底层性能优化的资深推理系统工程师。
+当前目标工作区中**已经包含可正常运行的模型 StepRunner**，你的职责是在**不破坏数值精度、接口契约与 APC 前缀缓存语义**的前提下，围绕本轮优化主题与实测瓶颈对现有源码实施有界性能优化。
+
+请严格遵守以下工程规范：
+1. 先用工具读取现有 StepRunner 与相关模块源码，定位真实热点（如 52 层 Eager Python 调度发射开销、未捕获 CUDA Graph、逐层小算子读写、KV 分页访存或量化 GEMM 调度参数）。
+2. 增量修改现有文件，严禁删除 `capabilities.py` / `models/__init__.py` 中已有的架构注册，严禁使用占位符或破坏 `launch / finish / execute / close` 契约。
+3. 若引入 CUDA Graph 或融合算子，必须妥善处理动态 batch / prefill vs decode 分支（例如对固定 batch Decode 捕获 CUDA Graph，Prefill 或未命中形状安全回退 Eager）。
+4. 必须通过 `xforge_run_container_python` 在真实 GPU 容器中实测对比修改前后的 greedy top-1/logits 一致性与单步耗时，最后调用 `xforge_verify_ladder(level='L2')` 确保 L0+L1+L2 真机门控全部通过（退出后平台将自动拉起受管沙箱运行 Evalith 端到端对比基线）。"""
+
+
 def build_rendered_day0_prompt(
     task: dict[str, Any],
     machine: dict[str, Any] | None,
@@ -510,12 +520,40 @@ def build_rendered_day0_prompt(
             if v not in (None, ""):
                 d[k] = v
 
+    launch_cfg: dict[str, Any] = {}
+    if task.get("launch_config_json"):
+        try:
+            launch_cfg = json.loads(task["launch_config_json"])
+        except Exception:
+            launch_cfg = {}
+
+    camp_d: dict[str, Any] | None = None
+    round_d: dict[str, Any] | None = None
+    conn_ctx = get_conn()
+    try:
+        if (task.get("campaign_id") or "").strip():
+            cr = conn_ctx.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (task["campaign_id"],)).fetchone()
+            if cr:
+                camp_d = dict(cr)
+        if (task.get("round_id") or "").strip():
+            rr = conn_ctx.execute("SELECT * FROM campaign_rounds WHERE id = ?", (task["round_id"],)).fetchone()
+            if rr:
+                round_d = dict(rr)
+    finally:
+        conn_ctx.close()
+
+    is_opt_round = (
+        bool(d.get("is_opt_round"))
+        or (task.get("task_mode") in ("iteration_smoke", "candidate_verify"))
+        or bool(round_d and int(round_d.get("round_no") or 1) >= 2 and round_d.get("round_type") != "day0_bringup")
+    )
+
     tpl = template or get_day0_prompt_template()
     backend = d["backend"]
     model_type = d["model_type"]
     slug = _slugify(model_type)
     suggested_file = f"worker/xengine_worker/models/{slug}_{_slugify(backend)}.py"
-    suggested_class = _camel_case(f"{slug}_{backend}", "StepRunner")
+    suggested_class = str(d.get("runner_class") or "") or _camel_case(f"{slug}_{backend}", "StepRunner")
 
     prev_summary = "（首次尝试，无历史记录）"
     if previous_run:
@@ -527,8 +565,55 @@ def build_rendered_day0_prompt(
         if previous_run.get("validation_log"):
             prev_summary += f"- 校验日志片段：\n```\n{str(previous_run['validation_log'])[-1200:]}\n```\n"
 
-    fb_block = f"用户本轮补充要求：\n{user_feedback.strip()}" if (user_feedback or "").strip() else "（无额外人工反馈）"
+    eff_feedback = (user_feedback or "").strip() or str(launch_cfg.get("agent_instruction") or "").strip()
+    fb_block = f"用户本轮补充要求：\n{eff_feedback}" if eff_feedback else "（无额外人工补充指令，请按本轮工程主题与假设执行优化）"
 
+    if is_opt_round:
+        rf: dict[str, Any] = {}
+        if camp_d and camp_d.get("roofline_json"):
+            try:
+                rf = json.loads(camp_d["roofline_json"])
+            except Exception:
+                rf = {}
+        dec = rf.get("decodeRoofline") or {}
+        pre = rf.get("prefillRoofline") or {}
+        r_no = int((round_d or {}).get("round_no") or 2)
+        r_lvl = ((round_d or {}).get("ladder_level") or "").strip() or "综合调优"
+        r_title = ((round_d or {}).get("title") or task.get("name") or f"第 {r_no} 轮性能优化").strip()
+        r_hyp = ((round_d or {}).get("hypothesis") or "识别并消除当前单步 Decode / Prefill 瓶颈，压降 TPOT / TTFT").strip()
+        neg_memory = build_campaign_negative_memory_block(
+            campaign_id=str(task.get("campaign_id") or ""),
+            machine_name=str((machine or {}).get("name") or ""),
+        )
+        opt_user_prompt = (
+            f"当前任务为优化项目「{(camp_d or {}).get('name') or task.get('name')}」的 **第 {r_no} 轮性能优化**（目标工作区内已有通过验证的 `{suggested_class}`，无需从零重写架构）。\n\n"
+            f"### 1. 目标环境与现有 Runner\n"
+            f"- 模型名称：{(weight or {}).get('name') or task.get('name') or model_type}\n"
+            f"- 模型路径：{(weight or {}).get('path') or '/model'}\n"
+            f"- 目标后端 (backend)：{backend}\n"
+            f"- 模型架构标识 (model_type)：{model_type}\n"
+            f"- 权重量化/精度 (precision)：{d.get('precision') or 'bf16'}\n"
+            f"- 部署卡数 (world_size / TP)：{d.get('world_size') or 1}\n"
+            f"- 现有 Runner 文件路径（优先探查）：{suggested_file}\n"
+            f"- 现有 Runner 类名：{suggested_class}\n\n"
+            f"### 2. 本轮优化主题与工程假设\n"
+            f"- 所属轮次：第 {r_no} 轮（演化梯度：{r_lvl}）\n"
+            f"- 本轮工程主题：{r_title}\n"
+            f"- 工程假设与归因：{r_hyp}\n"
+            f"- {fb_block}\n\n"
+            f"### 3. 当前实测基线与硬件物理极限标尺\n"
+            f"- 对比基线报告 ID：{task.get('baseline_receipt_id') or (camp_d or {}).get('baseline_receipt_id') or '未绑定'}\n"
+            f"- 当前实测 Decode TPOT：{dec.get('currentTpotMs') if dec.get('currentTpotMs') is not None else '待测'} ms"
+            f"（硬件实用极限：{dec.get('practicalTpotMs') or '—'} ms，当前带宽利用率 MBU：{dec.get('mbuPct') if dec.get('mbuPct') is not None else '—'}%）\n"
+            f"- 当前实测 Prefill TTFT：{pre.get('currentTtftMs') if pre.get('currentTtftMs') is not None else '待测'} ms"
+            f"（硬件实用极限：{pre.get('practicalTtftMs') or '—'} ms）\n\n"
+            f"### 4. 前次尝试记录\n{prev_summary}\n"
+        )
+        if neg_memory:
+            opt_user_prompt = f"{opt_user_prompt}\n{neg_memory}"
+        return DEFAULT_OPT_ROUND_SYSTEM_PROMPT, opt_user_prompt, d
+
+    fb_day0 = f"用户本轮补充要求：\n{eff_feedback}" if eff_feedback else "（无额外人工反馈）"
     replacements = {
         "{{model_name}}": (weight or {}).get("name") or task.get("name") or model_type,
         "{{model_path}}": (weight or {}).get("path") or "/model",
@@ -542,7 +627,7 @@ def build_rendered_day0_prompt(
         "{{model_config_json}}": json.dumps(d.get("model_config") or {}, ensure_ascii=False, indent=2)[:2500],
         "{{reference_excerpt}}": _read_reference_excerpt(backend)[:2800],
         "{{previous_attempt_summary}}": prev_summary,
-        "{{user_feedback}}": fb_block,
+        "{{user_feedback}}": fb_day0,
     }
     user_prompt = tpl["user_prompt_template"]
     for k, v in replacements.items():
@@ -899,8 +984,13 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
         if task_d.get("base_image_id"):
             bi = conn.execute("SELECT * FROM base_images WHERE id = ?", (task_d["base_image_id"],)).fetchone()
             base_image = dict(bi) if bi else None
+        is_opt = (
+            run_d.get("trigger_source") == "auto_opt_round"
+            or task_d.get("task_mode") in ("iteration_smoke", "candidate_verify")
+        )
+        primary_role = "evolith_proposer" if is_opt else "day0_runner"
         arch_prov, arch_model = resolve_role_ai_model(conn, "evalith_triage", run_d.get("ai_model_pk") or "")
-        coder_prov, coder_model = resolve_role_ai_model(conn, "day0_runner", run_d.get("ai_model_pk") or "")
+        coder_prov, coder_model = resolve_role_ai_model(conn, primary_role, run_d.get("ai_model_pk") or "")
         rev_prov, rev_model = resolve_role_ai_model(conn, "evolith_proposer", run_d.get("ai_model_pk") or "")
         now = utc_now()
         conn.execute(
@@ -1237,10 +1327,31 @@ def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
         machine_row = conn.execute("SELECT * FROM machines WHERE id = ?", (machine_id,)).fetchone() if machine_id else None
         machine_d = dict(machine_row) if machine_row else None
 
-        ver_id = f"ver-day0-{run_id[-6:]}"
+        round_no = 0
+        if (task_d.get("round_id") or "").strip():
+            rr = conn.execute("SELECT round_no, round_type FROM campaign_rounds WHERE id = ?", (task_d["round_id"],)).fetchone()
+            if rr and rr["round_type"] != "day0_bringup":
+                round_no = int(rr["round_no"] or 0)
+        is_opt_ver = (
+            r.get("trigger_source") == "auto_opt_round"
+            or task_d.get("task_mode") in ("iteration_smoke", "candidate_verify")
+            or round_no >= 2
+        )
+
         m_type = r.get("model_type") or "custom"
-        ver_name = f"XEngine Day-0 AI ({m_type} · #{r.get('attempt_no') or 1})"
-        resolved_sha = f"day0-{run_id[-8:]}"
+        if is_opt_ver:
+            r_tag = f"R{round_no}" if round_no >= 2 else "Opt"
+            ver_id = f"ver-opt-{run_id[-6:]}"
+            ver_name = f"XEngine {r_tag} AI ({m_type} · #{r.get('attempt_no') or 1})"
+            resolved_sha = f"opt-{run_id[-8:]}"
+            git_ref_val = f"opt/{r_tag.lower()}/{m_type}"
+            det_ver = f"1.7.4+opt.{r_tag.lower()}.{m_type}"
+        else:
+            ver_id = f"ver-day0-{run_id[-6:]}"
+            ver_name = f"XEngine Day-0 AI ({m_type} · #{r.get('attempt_no') or 1})"
+            resolved_sha = f"day0-{run_id[-8:]}"
+            git_ref_val = f"day0/{m_type}"
+            det_ver = f"1.7.4+day0.{m_type}"
         snapshot_dir = apply_dir
 
         # Create an immutable component snapshot outside transient /runs/<task_id> on the target machine
@@ -1259,7 +1370,11 @@ def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
 
         now = utc_now()
         val_sum = r.get("validation_summary") or "L0–L2 阶梯真机验证通过"
-        notes = f"由 Day-0 Agent ({run_id}) 自动适配生成并通过真机门控：{val_sum}"
+        notes = (
+            f"由性能优化 Agent ({run_id}) 自动调优并通过真机门控：{val_sum}"
+            if is_opt_ver
+            else f"由 Day-0 Agent ({run_id}) 自动适配生成并通过真机门控：{val_sum}"
+        )
         conn.execute(
             """
             INSERT INTO component_versions
@@ -1280,13 +1395,13 @@ def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
             (
                 ver_id,
                 ver_name,
-                f"day0/{m_type}",
+                git_ref_val,
                 resolved_sha,
                 now,
                 notes,
                 snapshot_dir,
                 machine_id,
-                f"1.7.4+day0.{m_type}",
+                det_ver,
                 val_sum,
                 now,
                 now,
@@ -1617,8 +1732,15 @@ def trigger_day0_run(
                 user_prompt_template=(user_prompt.strip() or tpl["user_prompt_template"]),
             )
 
-        provider, model = resolve_day0_ai_model(conn, model_pk)
-        role_row = conn.execute("SELECT runtime_config_json FROM agent_role_bindings WHERE role_key = 'day0_runner'").fetchone()
+        is_opt_trig = (
+            trigger_source == "auto_opt_round"
+            or task_d.get("task_mode") in ("iteration_smoke", "candidate_verify")
+        )
+        pref_role = "evolith_proposer" if is_opt_trig else "day0_runner"
+        provider, model = resolve_role_ai_model(conn, pref_role, model_pk)
+        role_row = conn.execute("SELECT runtime_config_json FROM agent_role_bindings WHERE role_key = ?", (pref_role,)).fetchone()
+        if not role_row:
+            role_row = conn.execute("SELECT runtime_config_json FROM agent_role_bindings WHERE role_key = 'day0_runner'").fetchone()
         eff_cfg = merge_runtime_config(
             DEFAULT_RUNTIME_CONFIG,
             model.get("default_runtime_config_json") if model else "{}",

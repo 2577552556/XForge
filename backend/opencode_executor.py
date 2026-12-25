@@ -180,7 +180,7 @@ def run_opencode_day0_agent(
 
     if is_resume:
         inst = str((resume_state or {}).get("instruction") or "").strip()
-        prompt_text = inst or "请从上次暂停处继续完成 XEngine Day-0 StepRunner 适配，并确保调用 xforge_verify_ladder(level='L2') 全部通过。"
+        prompt_text = inst or "请从上次暂停处继续完成当前 XEngine 源码编写/性能调优，并确保调用 xforge_verify_ladder(level='L2') 全部通过。"
     else:
         prompt_text = (
             f"{system_prompt}\n\n"

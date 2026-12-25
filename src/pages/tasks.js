@@ -651,6 +651,10 @@ export function initTaskForm(ctx, opts = {}) {
     name: opts.name || (defaultWeight ? `${defaultWeight.name} · ${boundRound ? `第 ${boundRound.round_no} 轮 ${boundRound.title}` : modeCard.defaultNameSuffix}` : modeCard.defaultNameSuffix),
     task_mode: mode,
     only_preflight: Boolean(opts.only_preflight),
+    enable_coding_agent: opts.enable_coding_agent !== undefined
+      ? Boolean(opts.enable_coding_agent)
+      : (mode === 'iteration_smoke' && Boolean(boundRound)),
+    agent_instruction: opts.agent_instruction || '',
     machine_id: defaultMachineId,
     gpu_indices: opts.gpu_indices || defaultGpu,
     weight_id: defaultWeight?.id || '',
@@ -1804,9 +1808,16 @@ function renderDay0RetrySubpage(ctx) {
   const f = ctx.ui.day0RetryForm;
   if (!f) return `<div class="page-body"><button type="button" class="btn btn-sm" data-task-view="tasks">← 返回执行任务</button></div>`;
   const t = (ctx.data.tasks || []).find((x) => x.id === f.taskId);
+  const isOptRound = Boolean(t && (t.task_mode === 'iteration_smoke' || t.task_mode === 'candidate_verify'));
   const models = (ctx.data.aiModels || []).filter((m) => m.enabled);
-  const roleBinding = (ctx.data.roleBindings || []).find((r) => r.role_key === 'day0_runner');
-  const quickChips = [
+  const roleBinding = (ctx.data.roleBindings || []).find((r) => r.role_key === (isOptRound ? 'evolith_proposer' : 'day0_runner'))
+    || (ctx.data.roleBindings || []).find((r) => r.role_key === 'day0_runner');
+  const quickChips = isOptRound ? [
+    '为 Decode 单步执行路径启用 CUDA Graph 消除 52 层 Python 发射开销',
+    '融合 RMSNorm / QKV 投影 / 激活算子减少中间显存读写',
+    '优化 KV Cache 分页访存与 FlashInfer 算子调度参数',
+    '确保 L2 greedy/logprob 与首轮基线严格一致不退化',
+  ] : [
     '补齐 NVFP4 / FP8 量化权重加载与反量化逻辑',
     '修复 py_compile 语法或模块导入错误',
     '确保 capabilities.py 注册项与 model_type 完全匹配',
@@ -1826,7 +1837,9 @@ function renderDay0RetrySubpage(ctx) {
       ${renderSubpageHeader({
         backLabel: '返回任务实时工作台',
         backAttr: 'close-day0-retry',
-        title: `启动第 ${f.next_attempt_no || 1} 次 Tool-Use Agent 编写与真机验证`,
+        title: isOptRound
+          ? `启动第 ${f.next_attempt_no || 1} 次 AI 性能优化编码与真机验证`
+          : `启动第 ${f.next_attempt_no || 1} 次 Day-0 架构适配重试与真机验证`,
         badgeHtml: t ? neutralTag(t.name) : '',
         rightHtml: `<button type="button" class="btn btn-sm" data-open-day0-prompt="1">编辑全局默认模板</button>`,
       })}
@@ -2023,7 +2036,37 @@ function renderTaskCreateSubpage(ctx) {
                   <input type="checkbox" class="checkbox-ctrl" data-task-field="only_preflight" ${f.only_preflight ? 'checked' : ''} />
                   <span>仅执行离线能力预检（不拉起容器、不占 GPU，快速验证 Day-0 支持情况）</span>
                 </label>
-              ` : ''}
+              ` : `
+                <div class="field-group">
+                  <label class="field-label"><span>本轮代码执行方式</span><span class="text-xs text-subtle">${f.enable_coding_agent ? '先由 OpenCode Agent 改码过 L0–L2 门控，再自动固化新版本跑 Evalith 对比基线' : '不改源码，直接评测下方选定的 XEngine 版本与运行参数'}</span></label>
+                  ${renderChoiceCards({
+                    cols: 2,
+                    value: f.enable_coding_agent ? 'true' : 'false',
+                    actionAttr: 'pick-task',
+                    actionPrefix: 'enable_coding_agent:',
+                    options: [
+                      {
+                        value: 'true',
+                        badge: 'OpenCode Tool-Use',
+                        title: 'AI 自动编码调优 + 真机评测',
+                        desc: '按本轮工程主题、首轮基线瓶颈与回滚负样本自动优化源码，通过门控后自动接续 Evalith 评测',
+                      },
+                      {
+                        value: 'false',
+                        badge: '仅评测验证',
+                        title: '直接评测锁定代码版本',
+                        desc: '已有改好的本地分支/组件版本或仅调整启动参数，直接拉起沙箱执行 Evalith 对比评测',
+                      },
+                    ],
+                  })}
+                </div>
+                ${f.enable_coding_agent ? `
+                  <div class="field-group">
+                    <label class="field-label">补充给 Coding Agent 的具体调优要求（可选 · 留空自动采用本轮工程主题与假设）</label>
+                    <textarea class="textarea-field" rows="2" placeholder="例如：优先为 Decode 单步启用 CUDA Graph 捕获，保留 Eager fallback，目标将 TPOT 从 98ms 压降…" data-focus-key="task:agent_instruction" data-task-field="agent_instruction">${escapeHtml(f.agent_instruction || '')}</textarea>
+                  </div>
+                ` : ''}
+              `}
 
               <div class="field-group">
                 <label class="field-label">任务名称 *</label>
@@ -3047,7 +3090,12 @@ function renderRoundFormSubpage(ctx) {
       </div>
 
       ${renderSubpageFooter({
-        primaryHtml: `<button type="button" class="btn btn-primary" data-submit-round="${escapeHtml(f.campaignId)}">${icon('check', 14)} ${isEdit ? '保存轮次修改' : `创建第 ${f.nextNo || 1} 轮`}</button>`,
+        primaryHtml: isEdit
+          ? `<button type="button" class="btn btn-primary" data-submit-round="${escapeHtml(f.campaignId)}">${icon('check', 14)} 保存轮次修改</button>`
+          : `<button type="button" class="btn btn-primary" data-submit-round="${escapeHtml(f.campaignId)}" data-round-then-launch="1">${icon('play', 14)} 创建第 ${f.nextNo || 1} 轮并配置执行 →</button>`,
+        secondaryHtml: !isEdit
+          ? `<button type="button" class="btn" data-submit-round="${escapeHtml(f.campaignId)}">${icon('check', 14)} 仅创建轮次记录</button>`
+          : '',
         cancelAttr: 'task-view',
         cancelVal: 'campaigns',
       })}

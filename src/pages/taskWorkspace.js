@@ -127,7 +127,16 @@ export function renderTaskWorkspace(ctx) {
     : (genFiles[0]?.path || '');
   const selectedFile = genFiles.find((f) => f.path === selectedFilePath) || null;
 
-  const canAiRepair = blk.isDay0 || day0Runs.length > 0 || /GATE_FAILED|门控未通过|沙箱启动失败|worker initialization failed|Traceback|ImportError|AttributeError|RuntimeError/i.test(`${t.verdict_status || ''}\n${t.error_message || ''}\n${t.log_text || ''}`);
+  const taskFinished = t.status === 'completed' || Boolean(t.result_receipt_id);
+  const isOptRoundTask = t.task_mode === 'iteration_smoke' || t.task_mode === 'candidate_verify' || activeRun?.trigger_source === 'auto_opt_round';
+  const plannedNextRound = camp ? (camp.rounds || []).find((r) => r.decision === 'planned') : null;
+  const nextRoundNo = camp ? (camp.rounds || []).length + 1 : 2;
+
+  const canAiRepair = !taskFinished && (
+    blk.isDay0
+    || day0Runs.length > 0
+    || /GATE_FAILED|门控未通过|沙箱启动失败|worker initialization failed|Traceback|ImportError|AttributeError|RuntimeError/i.test(`${t.verdict_status || ''}\n${t.error_message || ''}\n${t.log_text || ''}`)
+  );
 
   const activeRunPassed = Boolean(activeRun?.status === 'completed' && activeRun?.validation_ok === true);
   const canPromoteContinue = Boolean(activeRunPassed && activeRun?.apply_dir && !isActive && !t.result_receipt_id);
@@ -144,13 +153,13 @@ export function renderTaskWorkspace(ctx) {
           ? 'error'
           : 'navy';
   const taskLbl = isDay0Adapting
-    ? 'Day-0 AI 适配中'
+    ? (isOptRoundTask ? 'AI 编码调优中' : 'Day-0 AI 适配中')
     : (isActive && activeRunPassed)
-      ? 'Day-0 已通过 · 部署立基线中'
+      ? (isOptRoundTask ? 'AI 调优通过 · 回归评测中' : 'Day-0 已通过 · 部署立基线中')
       : isDay0Passed
-        ? 'Day-0 适配通过 · 待立基线'
+        ? (isOptRoundTask ? 'AI 调优通过 · 待评测' : 'Day-0 适配通过 · 待立基线')
         : isDay0Paused
-          ? '预检挂起 · 待续跑'
+          ? '检查点挂起 · 待续跑'
           : t.status === 'running'
             ? '执行中'
             : t.status === 'queued'
@@ -251,17 +260,17 @@ export function renderTaskWorkspace(ctx) {
               <div class="flex-col" style="gap:3px;min-width:0;">
                 <strong class="text-xs" style="color:var(--c-ink);">
                   ${isActive
-                    ? `✓ Day-0 新架构适配已通过门控并升级至「${escapeHtml(xeDisplayName)}」，正在自动接续执行沙箱部署与基线评测…`
+                    ? `✓ ${isOptRoundTask ? 'AI 性能优化补丁' : 'Day-0 新架构适配'}已通过门控并升级至「${escapeHtml(xeDisplayName)}」，正在自动接续执行沙箱部署与真机评测…`
                     : t.result_receipt_id
-                      ? `✓ Day-0 适配与真机评测已全链路完成（组件版本：${escapeHtml(xeDisplayName)}）`
-                      : `✓ Day-0 StepRunner 已通过 L0–L2 真机门控，可立即升级 XEngine 版本并拉起沙箱完成立基线`}
+                      ? `✓ ${isOptRoundTask ? 'AI 性能优化' : 'Day-0 适配'}与真机评测已全链路完成（组件版本：${escapeHtml(xeDisplayName)}）`
+                      : `✓ ${isOptRoundTask ? '优化后源码' : 'Day-0 StepRunner'} 已通过 L0–L2 真机门控，可立即升级 XEngine 版本并拉起沙箱完成验证`}
                 </strong>
                 <span class="text-xs text-muted">
                   ${isActive
                     ? `当前流水线步骤：${escapeHtml(displayStep)}（点击右侧可切换查看沙箱启动与 Evalith 实时执行日志）`
                     : t.result_receipt_id
-                      ? `已产出实测验证报告 ${escapeHtml(t.result_receipt_id)}，项目基线与组件版本已同步更新。`
-                      : '系统将自动固化当前工作区为独立 XEngine 组件版本、更新项目绑定，并在目标 GPU 上继续执行沙箱部署与 Evalith 基线采集。'}
+                      ? `已产出实测验证报告 ${escapeHtml(t.result_receipt_id)}，项目指标与组件版本已同步更新。`
+                      : '系统将自动固化当前工作区为独立 XEngine 组件版本、更新项目绑定，并在目标 GPU 上继续执行沙箱部署与 Evalith 实测。'}
                 </span>
               </div>
               <div class="flex-row flex-wrap" style="gap:6px;">
@@ -271,7 +280,13 @@ export function renderTaskWorkspace(ctx) {
                     ? `<button type="button" class="btn btn-sm" data-open-receipt="${escapeHtml(t.result_receipt_id)}">查看验证报告</button>`
                     : ''}
                 <button type="button" class="btn btn-sm" data-download-day0-diff="${escapeHtml(activeRun.id)}">${icon('download', 13)} 诊断 .diff</button>
-                ${!isActive ? `<button type="button" class="btn btn-sm" data-open-day0-retry="${escapeHtml(t.id)}">${icon('sparkles', 13)} 开启新一轮调优</button>` : ''}
+                ${!isActive ? (
+                  camp
+                    ? (plannedNextRound
+                      ? `<button type="button" class="btn btn-sm" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-round="${escapeHtml(plannedNextRound.id)}" data-launch-mode="iteration_smoke">${icon('play', 13)} 发起第 ${plannedNextRound.round_no} 轮执行</button>`
+                      : `<button type="button" class="btn btn-sm" data-open-round-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 开启第 ${nextRoundNo} 轮优化</button>`)
+                    : `<button type="button" class="btn btn-sm" data-open-task-form="1">${icon('plus', 13)} 新建调优验证任务</button>`
+                ) : ''}
               </div>
             </div>
           ` : activeRun.can_resume ? `
@@ -312,17 +327,17 @@ export function renderTaskWorkspace(ctx) {
                   </div>
                 </div>
                 <div class="flex-row" style="gap:6px;">
-                  <button type="button" class="btn btn-sm" data-open-day0-retry="${escapeHtml(t.id)}">开启新一轮</button>
+                  <button type="button" class="btn btn-sm" data-open-day0-retry="${escapeHtml(t.id)}">重新配置并重试 (#${(activeRun.attempt_no || 1) + 1})</button>
                   <button type="button" class="btn btn-sm ${primarySlot === 'resume' ? 'btn-primary' : ''}" data-resume-day0-run="${escapeHtml(activeRun.id)}">${icon('play', 13)} 从中断处继续执行</button>
                 </div>
               </div>
             </div>
           ` : `
             <div class="flex-between flex-wrap" style="gap:8px;padding:8px 10px;border-radius:var(--r-md);background:var(--c-surface-tray);">
-              <span class="text-xs text-muted">本轮运行已结束，可下载诊断补丁排障或开启新一轮 Tool-Use Agent 调优。</span>
+              <span class="text-xs text-muted">${taskFinished ? '该次历史执行记录已归档，可下载诊断补丁查看改动差异。' : '本次 Agent 执行未通过门控，可下载诊断补丁排障或补充反馈后重试。'}</span>
               <div class="flex-row" style="gap:6px;">
                 <button type="button" class="btn btn-sm" data-download-day0-diff="${escapeHtml(activeRun.id)}">${icon('download', 13)} 下载诊断 .diff</button>
-                <button type="button" class="btn btn-sm" data-open-day0-retry="${escapeHtml(t.id)}">${icon('sparkles', 13)} 再次触发 Agent</button>
+                ${!taskFinished ? `<button type="button" class="btn btn-sm" data-open-day0-retry="${escapeHtml(t.id)}">${icon('sparkles', 13)} 重新配置并重试 (#${(day0Runs[0]?.attempt_no || 1) + 1})</button>` : ''}
               </div>
             </div>
           `}
@@ -489,7 +504,7 @@ export function renderTaskWorkspace(ctx) {
               <div class="flex-between"><span class="text-muted">当前步骤</span><span data-live-slot="ws-task-step">${escapeHtml(displayStep)}</span></div>
               <div class="flex-between"><span class="text-muted">目标机 / GPU</span><span class="font-mono">${escapeHtml(t.machine_name || t.machine_id)} · GPU ${escapeHtml(t.gpu_indices || '0')}</span></div>
               <div class="flex-between"><span class="text-muted">评测套件</span><span class="font-mono">${escapeHtml(t.suite_id || '—')}</span></div>
-              <div class="flex-between"><span class="text-muted">XEngine 版本</span><span class="font-mono truncate" style="max-width:190px;${t.xengine_version_id?.startsWith('ver-day0-') ? 'color:var(--c-success-ink);font-weight:600;' : ''}" title="${escapeHtml(xeDisplayName)}">${escapeHtml(xeDisplayName)}</span></div>
+              <div class="flex-between"><span class="text-muted">XEngine 版本</span><span class="font-mono truncate" style="max-width:190px;${(t.xengine_version_id?.startsWith('ver-day0-') || t.xengine_version_id?.startsWith('ver-opt-')) ? 'color:var(--c-success-ink);font-weight:600;' : ''}" title="${escapeHtml(xeDisplayName)}">${escapeHtml(xeDisplayName)}</span></div>
               <div class="flex-between"><span class="text-muted">关联沙箱</span><span class="font-mono">${sbx ? `${escapeHtml(sbx.container_name)} (${escapeHtml(sbx.status)})` : '无'}</span></div>
               <div class="flex-row flex-wrap" style="gap:6px;margin-top:6px;">
                 ${sbx?.status === 'running' ? `<button type="button" class="btn btn-sm btn-danger-soft" data-confirm-stop-sandbox="${escapeHtml(sbx.id)}" data-target-name="${escapeHtml(sbx.container_name)}">停止沙箱释卡</button>` : ''}

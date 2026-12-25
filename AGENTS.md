@@ -6,7 +6,7 @@
 - 若同时更新线上运行实例（如 `ws-200:/data/xforge`），须保证本地工作区、`ws-200` 与 GitHub `origin/main` 三处代码版本一致。
 - **严禁将私钥、明文 API Key、SQLite 数据库文件（`data/*.db`）或 `data/keys/` 提交至 Git 仓库**。
 - **严禁拟造任何评测指标、硬件遥测、AI 回复或构建产物数据**，未采集/未接入后端时必须如实展示空态或 `—`。
-- 所有前端界面与交互改动须遵循 [`docs/design.md`](./docs/design.md)（v4.0）与 [`docs/frontend-architecture.md`](./docs/frontend-architecture.md)。
+- 所有功能与前端界面改动必须以 [`docs/xforge-design-standards.md`](./docs/xforge-design-standards.md) 为**最高唯一权威规范**（原 [`docs/design.md`](./docs/design.md) v4.0 与 [`docs/frontend-architecture.md`](./docs/frontend-architecture.md) 仅作底层视觉原子参考，冲突处一律以 `docs/xforge-design-standards.md` 为准）。
 
 ## 界面命名与流程可视化规范
 

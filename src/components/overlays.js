@@ -663,12 +663,27 @@ export function renderAgentEventItem(ev, opts = {}) {
   `;
 }
 
-export function renderAgentGateBar(events) {
+export function renderAgentGateBar(events, activeRun = null, task = null, receipts = []) {
   const gates = {};
   for (const ev of (events || [])) {
     if (ev.event_type === 'gate_check' && ev.payload?.level) {
       gates[ev.payload.level] = ev.payload;
     }
+  }
+  if (activeRun?.validation_ok === true) {
+    const vSum = String(activeRun.validation_summary || '');
+    if (!gates.L0) gates.L0 = { level: 'L0', ok: true };
+    if (!gates.L1) gates.L1 = { level: 'L1', ok: true };
+    if (!gates.L2 && (/L2|阶梯验证全部通过/i.test(vSum) || vSum.includes('Runner='))) {
+      gates.L2 = { level: 'L2', ok: true };
+    }
+  }
+  if (task?.sandbox_id && !gates.L3) {
+    gates.L3 = { level: 'L3', ok: true };
+  }
+  if (task?.result_receipt_id && !gates.L4) {
+    const rcp = (receipts || []).find((r) => r.id === task.result_receipt_id);
+    gates.L4 = { level: 'L4', ok: rcp ? rcp.gatesPassed !== false : task.status !== 'failed' };
   }
   const defs = [
     ['L0', 'L0 语法与能力'],

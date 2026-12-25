@@ -36,6 +36,7 @@ from .day0_agent import (
     DEFAULT_DAY0_USER_PROMPT_TEMPLATE,
     build_rendered_day0_prompt,
     get_day0_prompt_template,
+    promote_day0_run_version,
     resume_day0_run,
     row_to_day0_run,
     save_day0_prompt_template,
@@ -70,7 +71,7 @@ from .offline import (
 )
 from .prober import inspect_weight, probe_machine, probe_machine_storage, scan_weights_on_machine
 from .release import map_publish_backend, start_release_job
-from .runner import cancel_pipeline_task, start_pipeline_task
+from .runner import _canonical_mode, cancel_pipeline_task, continue_pipeline_after_day0, start_pipeline_task
 from .sandbox import (
     BUILTIN_EVALITH_SUITES,
     SANDBOX_PREFIX,
@@ -5861,17 +5862,28 @@ def api_list_day0_events(run_id: str, after_id: int = 0) -> list[dict[str, Any]]
 
 @app.get("/api/day0-runs/{run_id}/stream")
 def api_stream_day0_events(run_id: str, after_id: int = 0):
-    """Real-time SSE stream of structured Agent events (thinking, tool_call, tool_result, file_diff, gate_check, done)."""
+    """Real-time SSE stream of structured Agent events (merges in-memory pub/sub + cross-process MCP SQLite tail)."""
     def _gen():
         q = subscribe_agent_events(run_id)
         last_id = int(after_id or 0)
+        keepalive_ticks = 0
         try:
-            # Flush historical events first
-            for ev in list_events(run_id, after_id=last_id):
-                last_id = max(last_id, int(ev["id"]))
-                yield f"id: {ev['id']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+            def _flush_db_tail() -> bool:
+                nonlocal last_id
+                saw_terminal = False
+                for db_ev in list_events(run_id, after_id=last_id):
+                    last_id = max(last_id, int(db_ev["id"]))
+                    yield_chunks.append(f"id: {db_ev['id']}\ndata: {json.dumps(db_ev, ensure_ascii=False)}\n\n")
+                    if db_ev.get("event_type") in ("done", "paused"):
+                        saw_terminal = True
+                return saw_terminal
 
-            # Check if run already finished or paused
+            yield_chunks: list[str] = []
+            _flush_db_tail()
+            for ch in yield_chunks:
+                yield ch
+            yield_chunks.clear()
+
             conn = get_conn()
             try:
                 row = conn.execute("SELECT status FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
@@ -5884,15 +5896,30 @@ def api_stream_day0_events(run_id: str, after_id: int = 0):
 
             while True:
                 try:
-                    ev = q.get(timeout=12.0)
-                    if int(ev["id"]) <= last_id:
-                        continue
-                    last_id = int(ev["id"])
-                    yield f"id: {ev['id']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                    if ev.get("event_type") in ("done", "paused"):
+                    _ = q.get(timeout=1.2)
+                    # Drain any remaining queued notifications and read authoritative ordered rows from SQLite
+                    while not q.empty():
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            break
+                    done_now = _flush_db_tail()
+                    for ch in yield_chunks:
+                        yield ch
+                    yield_chunks.clear()
+                    if done_now:
                         return
                 except queue.Empty:
-                    yield ": keepalive\n\n"
+                    # Also tail SQLite so child `xforge_mcp_server` events (`gate_check`, `file_diff`) stream live
+                    done_now = _flush_db_tail()
+                    for ch in yield_chunks:
+                        yield ch
+                    yield_chunks.clear()
+                    if done_now:
+                        return
+                    keepalive_ticks += 1
+                    if keepalive_ticks % 8 == 0:
+                        yield ": keepalive\n\n"
                     conn = get_conn()
                     try:
                         row = conn.execute("SELECT status FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
@@ -5900,6 +5927,10 @@ def api_stream_day0_events(run_id: str, after_id: int = 0):
                     finally:
                         conn.close()
                     if st and st not in ("queued", "running"):
+                        _flush_db_tail()
+                        for ch in yield_chunks:
+                            yield ch
+                        yield_chunks.clear()
                         yield f"event: end\ndata: {json.dumps({'status': st}, ensure_ascii=False)}\n\n"
                         return
         finally:
@@ -5941,77 +5972,66 @@ def api_steer_day0_run(run_id: str, body: AgentSteerIn) -> dict[str, Any]:
 
 @app.post("/api/day0-runs/{run_id}/promote")
 def api_promote_day0_run(run_id: str) -> dict[str, Any]:
-    """Register an AI-generated Day-0 XEngine workspace as a verified component_version and bind to campaign."""
-    now = utc_now()
-    conn = get_conn()
+    """Snapshot an AI-generated Day-0 XEngine workspace into a component_version, bind campaign+task, and continue baseline deployment."""
     try:
-        row = conn.execute("SELECT * FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail=f"未找到 Day-0 记录：{run_id}")
-        r = row_to_day0_run(row)
-        apply_dir = (r.get("apply_dir") or "").strip()
-        if not apply_dir:
-            raise HTTPException(status_code=400, detail="该次 Day-0 记录尚未写入目标机工作目录，请先开启自动落盘重试")
-        task = conn.execute("SELECT * FROM pipeline_tasks WHERE id = ?", (r["task_id"],)).fetchone()
-        task_d = dict(task) if task else {}
+        prom = promote_day0_run_version(run_id)
+    except ValueError as exc:
+        msg = str(exc)
+        raise HTTPException(status_code=404 if "未找到" in msg else 400, detail=msg) from exc
 
-        ver_id = f"ver-day0-{run_id[-6:]}"
-        ver_name = f"XEngine Day-0 AI ({r.get('model_type') or 'custom'} · #{r.get('attempt_no') or 1})"
-        notes = f"由 Day-0 多 Agent ({run_id}) 自动生成并通过校验：{r.get('validation_summary') or ''}"
-        conn.execute(
-            """
-            INSERT INTO component_versions
-            (id, component, name, repo_url, git_ref, resolved_sha, resolved_at, is_default, notes,
-             source_type, artifact_path, artifact_machine_id, verify_status, verify_detail, verified_at,
-             created_at, updated_at)
-            VALUES (?, 'xengine', ?, '', ?, ?, ?, 0, ?, 'remote_path', ?, ?, 'verified', ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                artifact_path = excluded.artifact_path,
-                verify_status = 'verified',
-                verify_detail = excluded.verify_detail,
-                verified_at = excluded.verified_at,
-                updated_at = excluded.updated_at
-            """,
-            (
-                ver_id, ver_name, f"day0/{r.get('model_type') or 'custom'}",
-                f"day0-{run_id[-8:]}", now, notes,
-                apply_dir, r.get("machine_id") or "",
-                r.get("validation_summary") or "py_compile + capabilities 通过", now,
-                now, now,
-            ),
-        )
-        if r.get("campaign_id"):
-            conn.execute(
-                "UPDATE optimization_campaigns SET xengine_version_id = ?, updated_at = ? WHERE id = ?",
-                (ver_id, now, r["campaign_id"]),
-            )
-        conn.commit()
-        ver_row = dict(conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone())
-        return {
-            "ok": True,
-            "version": ver_row,
-            "taskPreset": {
-                "campaign_id": r.get("campaign_id") or "",
-                "task_mode": "onboarding_baseline",
-                "machine_id": r.get("machine_id") or task_d.get("machine_id") or "",
-                "gpu_indices": task_d.get("gpu_indices") or "0",
-                "weight_id": r.get("weight_id") or task_d.get("weight_id") or "",
-                "base_image_id": task_d.get("base_image_id") or "",
-                "xengine_version_id": ver_id,
-                "suite_id": task_d.get("suite_id") or "quick_smoke",
-                "only_preflight": False,
-            },
-        }
-    finally:
-        conn.close()
+    ver_row = prom["version"]
+    task_d = prom.get("task") or {}
+    task_id = (task_d.get("id") or "").strip()
+    auto_continued = False
+
+    if task_id and not (task_d.get("result_receipt_id") or "").strip() and task_d.get("status") not in ("queued", "running"):
+        mode = _canonical_mode(task_d.get("task_mode") or "onboarding_baseline", int(task_d.get("only_preflight") or 0))
+        if mode == "deploy_preflight":
+            now = utc_now()
+            conn = get_conn()
+            try:
+                conn.execute(
+                    """
+                    UPDATE pipeline_tasks
+                    SET status = 'completed',
+                        current_step = ?,
+                        error_message = '',
+                        verdict_status = 'PASSED',
+                        finished_at = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (f"Day-0 适配通过（已更新至 {ver_row['name']}）", now, now, task_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        else:
+            auto_continued = continue_pipeline_after_day0(task_id, run_id, ver_row)
+
+    return {
+        "ok": True,
+        "version": ver_row,
+        "taskId": task_id,
+        "autoContinued": auto_continued,
+        "taskPreset": prom["taskPreset"],
+    }
 
 
-# ── Static Frontend Hosting ──
+# ── Static Frontend Hosting (Zero-Build Native ES Modules: enforce ETag revalidation to prevent stale sub-imports) ──
+
+@app.middleware("http")
+async def _no_cache_native_esm_middleware(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.startswith("/src/") or path.endswith((".html", ".js", ".css")):
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return response
+
 
 app.mount("/src", StaticFiles(directory=str(REPO_ROOT / "src")), name="src")
 
 
 @app.get("/")
 def serve_index() -> FileResponse:
-    return FileResponse(str(REPO_ROOT / "index.html"))
+    return FileResponse(str(REPO_ROOT / "index.html"), headers={"Cache-Control": "no-cache, must-revalidate"})

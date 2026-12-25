@@ -171,20 +171,27 @@ def extract_receipt_metrics(receipt_row: dict[str, Any] | None) -> dict[str, Any
     pm = payload.get("primaryMetrics") or {}
     scenarios = payload.get("scenarios") or []
 
-    ttft_ms = pm.get("ttftP50Ms")
-    tpot_ms = pm.get("tpotP50Ms")
-    tps = pm.get("throughputTps")
+    ttft_ms = pm.get("ttftP50Ms") if pm.get("ttftP50Ms") is not None else pm.get("ttftMeanMs")
+    tpot_ms = pm.get("tpotP50Ms") if pm.get("tpotP50Ms") is not None else pm.get("tpotMeanMs")
+    tps = (
+        pm.get("throughputTps")
+        if pm.get("throughputTps") is not None
+        else (pm.get("c32OutputTps") if pm.get("c32OutputTps") is not None else pm.get("outputTps"))
+    )
     apc_hit = pm.get("apcHitRate")
 
     if scenarios:
         # Also locate C1 decode and highest-throughput scenario
-        c1 = next((s for s in scenarios if s.get("concurrency") == 1), scenarios[0])
+        c1 = next((s for s in scenarios if s.get("concurrency") == 1 or "c1" in str(s.get("scenarioId") or "").lower()), scenarios[0])
         if tpot_ms is None:
-            tpot_ms = c1.get("tpotP50Ms")
+            tpot_ms = c1.get("tpotP50Ms") if c1.get("tpotP50Ms") is not None else c1.get("tpotMeanMs")
         if ttft_ms is None:
-            ttft_ms = c1.get("ttftP50Ms")
+            ttft_ms = c1.get("ttftP50Ms") if c1.get("ttftP50Ms") is not None else c1.get("ttftMeanMs")
         if tps is None:
-            tps = max((s.get("throughputTps") or 0 for s in scenarios), default=None) or None
+            tps = max(
+                ((s.get("throughputTps") if s.get("throughputTps") is not None else (s.get("outputTps") or 0)) for s in scenarios),
+                default=None,
+            ) or None
         if apc_hit is None:
             hits = [s.get("apcHitRate") for s in scenarios if s.get("apcHitRate") is not None]
             if hits:

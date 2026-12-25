@@ -1207,6 +1207,259 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
     finally:
         conn.close()
 
+    _handle_day0_post_completion(
+        run_id=run_id,
+        run_d=run_d,
+        final_status=final_status,
+        val_ok=val_ok,
+        val_summary=val_summary,
+        current_step=len(trace),
+    )
+
+
+def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
+    """Snapshot a passing Day-0 XEngine workspace into a permanent component_version and bind campaign + task."""
+    close_after = conn is None
+    if conn is None:
+        conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+        if not row:
+            raise ValueError(f"未找到 Day-0 记录：{run_id}")
+        r = row_to_day0_run(row)
+        apply_dir = (r.get("apply_dir") or "").strip()
+        if not apply_dir:
+            raise ValueError("该次 Day-0 记录尚未写入目标机工作目录，无法固化组件版本")
+
+        task_row = conn.execute("SELECT * FROM pipeline_tasks WHERE id = ?", (r["task_id"],)).fetchone()
+        task_d = dict(task_row) if task_row else {}
+        machine_id = r.get("machine_id") or task_d.get("machine_id") or ""
+        machine_row = conn.execute("SELECT * FROM machines WHERE id = ?", (machine_id,)).fetchone() if machine_id else None
+        machine_d = dict(machine_row) if machine_row else None
+
+        ver_id = f"ver-day0-{run_id[-6:]}"
+        m_type = r.get("model_type") or "custom"
+        ver_name = f"XEngine Day-0 AI ({m_type} · #{r.get('attempt_no') or 1})"
+        resolved_sha = f"day0-{run_id[-8:]}"
+        snapshot_dir = apply_dir
+
+        # Create an immutable component snapshot outside transient /runs/<task_id> on the target machine
+        if machine_d:
+            work_root = (machine_d.get("work_dir") or "/data/xforge-work").rstrip("/")
+            perm_dir = f"{work_root}/components/{ver_id}/XEngine"
+            snap_cmd = (
+                f"set -e && test -d {shlex.quote(apply_dir)} "
+                f"&& rm -rf {shlex.quote(perm_dir)} && mkdir -p {shlex.quote(perm_dir)} "
+                f"&& tar --exclude=__pycache__ -cf - -C {shlex.quote(apply_dir)} . | tar -xf - -C {shlex.quote(perm_dir)} "
+                f"&& echo __SNAP_OK__"
+            )
+            ok_s, out_s, _ = _run_remote_or_local(machine_d, snap_cmd, timeout_s=45)
+            if ok_s and "__SNAP_OK__" in out_s:
+                snapshot_dir = perm_dir
+
+        now = utc_now()
+        val_sum = r.get("validation_summary") or "L0–L2 阶梯真机验证通过"
+        notes = f"由 Day-0 Agent ({run_id}) 自动适配生成并通过真机门控：{val_sum}"
+        conn.execute(
+            """
+            INSERT INTO component_versions
+            (id, component, name, repo_url, git_ref, resolved_sha, resolved_at, is_default, notes,
+             source_type, artifact_path, artifact_machine_id, detected_version,
+             verify_status, verify_detail, verified_at, created_at, updated_at)
+            VALUES (?, 'xengine', ?, '', ?, ?, ?, 0, ?, 'remote_path', ?, ?, ?, 'ok', ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                artifact_path = excluded.artifact_path,
+                artifact_machine_id = excluded.artifact_machine_id,
+                detected_version = excluded.detected_version,
+                verify_status = 'ok',
+                verify_detail = excluded.verify_detail,
+                verified_at = excluded.verified_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                ver_id,
+                ver_name,
+                f"day0/{m_type}",
+                resolved_sha,
+                now,
+                notes,
+                snapshot_dir,
+                machine_id,
+                f"1.7.4+day0.{m_type}",
+                val_sum,
+                now,
+                now,
+                now,
+            ),
+        )
+
+        camp_id = (r.get("campaign_id") or task_d.get("campaign_id") or "").strip()
+        if camp_id:
+            conn.execute(
+                "UPDATE optimization_campaigns SET xengine_version_id = ?, updated_at = ? WHERE id = ?",
+                (ver_id, now, camp_id),
+            )
+
+        if task_d.get("id"):
+            try:
+                locked = json.loads(task_d.get("locked_versions_json") or "{}")
+            except Exception:
+                locked = {}
+            locked["xengine"] = {
+                "id": ver_id,
+                "name": ver_name,
+                "source_type": "remote_path",
+                "artifact_path": snapshot_dir,
+                "ref": f"day0/{m_type}",
+                "sha": resolved_sha,
+            }
+            conn.execute(
+                """
+                UPDATE pipeline_tasks
+                SET xengine_version_id = ?, locked_versions_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (ver_id, json.dumps(locked, ensure_ascii=False), now, task_d["id"]),
+            )
+
+        conn.commit()
+        ver_row = dict(conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone())
+        return {
+            "ok": True,
+            "version": ver_row,
+            "task": task_d,
+            "taskPreset": {
+                "campaign_id": camp_id,
+                "task_mode": task_d.get("task_mode") or "onboarding_baseline",
+                "machine_id": machine_id,
+                "gpu_indices": task_d.get("gpu_indices") or "0",
+                "weight_id": r.get("weight_id") or task_d.get("weight_id") or "",
+                "base_image_id": task_d.get("base_image_id") or "",
+                "xengine_version_id": ver_id,
+                "suite_id": task_d.get("suite_id") or "quick_smoke",
+                "only_preflight": False,
+            },
+        }
+    finally:
+        if close_after:
+            conn.close()
+
+
+def _handle_day0_post_completion(
+    *,
+    run_id: str,
+    run_d: dict[str, Any],
+    final_status: str,
+    val_ok: bool | None,
+    val_summary: str,
+    current_step: int = 0,
+) -> None:
+    """Automatically promote verified XEngine version & seamlessly continue blocked pipeline tasks."""
+    task_id = (run_d.get("task_id") or "").strip()
+    if not task_id:
+        return
+    from .runner import _canonical_mode, _sync_campaign_after_task, continue_pipeline_after_day0
+
+    conn = get_conn()
+    try:
+        t_row = conn.execute("SELECT * FROM pipeline_tasks WHERE id = ?", (task_id,)).fetchone()
+        if not t_row:
+            return
+        task = dict(t_row)
+    finally:
+        conn.close()
+
+    # Do not overwrite tasks that have already generated an Evalith receipt
+    if (task.get("result_receipt_id") or "").strip():
+        if final_status == "completed" and val_ok is True:
+            try:
+                promote_day0_run_version(run_id)
+            except Exception:
+                pass
+        return
+
+    now = utc_now()
+    if final_status == "completed" and val_ok is True:
+        try:
+            prom = promote_day0_run_version(run_id)
+            ver = prom["version"]
+            _append_task_log_note(
+                task_id,
+                f"[Day-0 闭环] 已自动注册新 XEngine 组件版本「{ver['name']}」({ver['id']} -> {ver['artifact_path']})，并同步更新项目与任务版本绑定。",
+            )
+            mode = _canonical_mode(task["task_mode"], int(task.get("only_preflight") or 0))
+            if mode == "deploy_preflight":
+                conn = get_conn()
+                try:
+                    conn.execute(
+                        """
+                        UPDATE pipeline_tasks
+                        SET status = 'completed',
+                            current_step = ?,
+                            error_message = '',
+                            verdict_status = 'PASSED',
+                            finished_at = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (f"Day-0 适配通过（已更新至 {ver['name']}）", now, now, task_id),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                _sync_campaign_after_task(task, gates_passed=True, verdict_status="PASSED", failed=False)
+            else:
+                continue_pipeline_after_day0(task_id, run_id, ver)
+        except Exception as exc:
+            _append_task_log_note(task_id, f"[Day-0 闭环 WARN] 自动升级版本或接续任务异常：{exc}")
+        return
+
+    if final_status == "paused":
+        conn = get_conn()
+        try:
+            conn.execute(
+                """
+                UPDATE pipeline_tasks
+                SET status = 'failed',
+                    current_step = ?,
+                    error_message = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    f"Day-0 AI 已暂停（第 {current_step} 步 · 待续跑）",
+                    val_summary or "Day-0 Agent 已在检查点暂停，可在工作台输入指令原地续跑。",
+                    now,
+                    task_id,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return
+
+    # Failed / cancelled / needs_retry without passing gates
+    end_status = "cancelled" if final_status == "cancelled" else "failed"
+    conn = get_conn()
+    try:
+        conn.execute(
+            """
+            UPDATE pipeline_tasks
+            SET status = ?,
+                current_step = 'Day-0 AI 适配未通过（可续跑或重试）',
+                error_message = ?,
+                finished_at = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (end_status, val_summary or "Day-0 Agent 未通过阶梯验证门控", now, now, task_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    _sync_campaign_after_task(task, gates_passed=False, failed=True)
+
 
 def _finalize_tool_use_run(run_id: str, run_d: dict[str, Any], res: dict[str, Any]) -> None:
     final_status = res.get("status") or ("completed" if res.get("ok") else "needs_retry")
@@ -1255,11 +1508,26 @@ def _finalize_tool_use_run(run_id: str, run_d: dict[str, Any], res: dict[str, An
     finally:
         conn.close()
 
+    _handle_day0_post_completion(
+        run_id=run_id,
+        run_d=run_d,
+        final_status=final_status,
+        val_ok=None if res.get("validation_ok") is None else bool(res.get("validation_ok")),
+        val_summary=val_summary,
+        current_step=int(res.get("current_step") or 0),
+    )
+
 
 def row_to_day0_run(row) -> dict[str, Any]:
     d = dict(row)
     try:
-        d["generated_files"] = json.loads(d.pop("generated_files_json", "[]") or "[]")
+        raw_files = json.loads(d.pop("generated_files_json", "[]") or "[]")
+        seen_paths: dict[str, dict[str, Any]] = {}
+        for item in raw_files:
+            if isinstance(item, dict) and item.get("path"):
+                norm_p = Path(str(item["path"]).lstrip("/")).as_posix()
+                seen_paths[norm_p] = {**item, "path": norm_p}
+        d["generated_files"] = list(seen_paths.values())
     except Exception:
         d["generated_files"] = []
     try:
@@ -1281,8 +1549,12 @@ def row_to_day0_run(row) -> dict[str, Any]:
     d["validation_ok"] = None if d.get("validation_ok") is None else bool(d["validation_ok"])
     d["current_step"] = int(d.get("current_step") or 0)
     d["total_tokens_est"] = int(d.get("total_tokens_est") or 0)
+    d["has_session"] = bool(msgs_len > 0)
+    is_passed_done = d.get("status") == "completed" and d["validation_ok"] is True
     d["can_resume"] = bool(
-        msgs_len > 0 and d.get("status") in ("paused", "cancelled", "needs_retry", "failed", "completed")
+        msgs_len > 0
+        and not is_passed_done
+        and d.get("status") in ("paused", "cancelled", "needs_retry", "failed", "completed")
     )
     return d
 
@@ -1519,6 +1791,19 @@ def resume_day0_run(
             """,
             (ai_model_pk, ai_model_label, json.dumps(eff_cfg, ensure_ascii=False), now, run_id),
         )
+        if run_d.get("task_id"):
+            conn.execute(
+                """
+                UPDATE pipeline_tasks
+                SET status = 'running',
+                    current_step = ?,
+                    error_message = '',
+                    finished_at = NULL,
+                    updated_at = ?
+                WHERE id = ? AND (result_receipt_id IS NULL OR result_receipt_id = '') AND status IN ('failed', 'cancelled')
+                """,
+                (f"3/5 Day-0 AI 从检查点续跑适配中 ({run_id})", now, run_d["task_id"]),
+            )
         conn.commit()
         updated = row_to_day0_run(conn.execute("SELECT * FROM day0_runs WHERE id = ?", (run_id,)).fetchone())
     finally:

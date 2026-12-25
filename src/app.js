@@ -221,6 +221,7 @@ const ctx = {
     steerDrafts: {},
     resumeDraft: null,
     agentEventsByRun: {},
+    agentEventsFinalSynced: {},
     agentVisibleLimitByRun: {},
     agentUnreadByRun: {},
     sseRetryCount: 0,
@@ -776,16 +777,23 @@ async function syncDay0EventStream() {
 
   if (!isRunning) {
     if (_day0StreamRunId === runId) stopDay0EventStream();
-    if (!ctx.ui.agentEventsByRun[runId]) {
+    ctx.ui.agentEventsFinalSynced = ctx.ui.agentEventsFinalSynced || {};
+    if (!ctx.ui.agentEventsByRun[runId] || !ctx.ui.agentEventsFinalSynced[runId]) {
+      ctx.ui.agentEventsFinalSynced[runId] = true;
       try {
         const evs = await api.getDay0Events(runId, 0);
         ctx.ui.agentEventsByRun[runId] = (evs || []).slice(-SSE_RING_MAX);
         if (ctx.ui.route === 'tasks' && ctx.ui.taskView === 'task-detail') {
           renderWithPreservation(() => renderPage());
         }
-      } catch { /* ignore */ }
+      } catch {
+        ctx.ui.agentEventsFinalSynced[runId] = false;
+      }
     }
     return;
+  }
+  if (ctx.ui.agentEventsFinalSynced) {
+    ctx.ui.agentEventsFinalSynced[runId] = false;
   }
 
   if (_day0StreamRunId === runId && (_day0EventSource || _sseReconnectTimer)) return;
@@ -824,7 +832,9 @@ async function syncDay0EventStream() {
 
     es.addEventListener('end', () => {
       stopDay0EventStream();
-      reloadBootstrap(true).catch(() => {});
+      reloadBootstrap(true).then(() => {
+        syncDay0EventStream();
+      }).catch(() => {});
     });
 
     es.onerror = () => {
@@ -3013,6 +3023,7 @@ async function dispatchClickAction(el) {
   }
   if (ds.resumeDay0Run) {
     const rid = ds.resumeDay0Run;
+    if (ctx.ui.agentEventsFinalSynced) ctx.ui.agentEventsFinalSynced[rid] = false;
     const rd = ctx.ui.resumeDraft || {};
     await api.resumeDay0Run(rid, {
       instruction: (rd.instruction || '').trim(),
@@ -3040,11 +3051,22 @@ async function dispatchClickAction(el) {
     const res = await api.promoteDay0Run(ds.promoteDay0Run);
     await reloadBootstrap(true);
     ctx.ui.formDirty = false;
-    ctx.ui.taskForm = initTaskForm(ctx, res.taskPreset || {});
-    ctx.ui.taskView = 'create';
-    ctx.ui.route = 'tasks';
-    renderAll();
-    showToast(`已将验证通过的 Runner 注册为组件版本「${res.version?.name || 'Day-0 AI'}」，可直接启动基线验证`, 'success', 4500);
+    if (res.autoContinued && res.taskId) {
+      ctx.ui.activeTaskId = res.taskId;
+      ctx.ui.taskView = 'task-detail';
+      ctx.ui.taskWsTab = 'logs';
+      ctx.ui.route = 'tasks';
+      _hasActiveWork = true;
+      scheduleNextPoll(1200);
+      renderAll();
+      showToast(`已升级至组件版本「${res.version?.name || 'Day-0 AI'}」，正在自动拉起沙箱并执行基线评测`, 'success', 4800);
+    } else {
+      ctx.ui.taskForm = initTaskForm(ctx, res.taskPreset || {});
+      ctx.ui.taskView = 'create';
+      ctx.ui.route = 'tasks';
+      renderAll();
+      showToast(`已将验证通过的 Runner 注册为组件版本「${res.version?.name || 'Day-0 AI'}」`, 'success', 4500);
+    }
     return true;
   }
 

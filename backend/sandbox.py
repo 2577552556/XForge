@@ -266,10 +266,17 @@ def sync_component_version(
         script = f"""set -e
 SRC={shlex.quote(art_path)}
 DST={shlex.quote(target_dir)}
+if [ "$(realpath -m "$SRC" 2>/dev/null || echo "$SRC")" = "$(realpath -m "$DST" 2>/dev/null || echo "$DST")" ]; then
+  if [ -d "$DST" ]; then
+    echo "__OFFLINE_SYNC_OK__"
+    exit 0
+  fi
+fi
 rm -rf "$DST"
 mkdir -p "$(dirname "$DST")"
 if [ -d "$SRC" ]; then
-  ln -s "$SRC" "$DST"
+  mkdir -p "$DST"
+  tar --exclude=.git --exclude=__pycache__ -cf - -C "$SRC" . | tar -xf - -C "$DST"
 elif [ -f "$SRC" ]; then
   TMP="$DST.__unpack"
   rm -rf "$TMP" && mkdir -p "$TMP" "$DST"

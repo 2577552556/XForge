@@ -632,10 +632,15 @@ export function initTaskForm(ctx, opts = {}) {
     }
   }
 
-  const defBase = boundCamp?.baseline_receipt_id
-    || receipts.find((r) => r.isAgentBaseline && r.hasRawReceipt)?.id
-    || receipts.find((r) => r.isAgentBaseline)?.id
-    || '';
+  const targetCtxLen = Number(boundCamp?.target_context_len || 32768);
+  const autoDefaultSuiteId = (() => {
+    if (mode === 'iteration_smoke') return 'quick_smoke';
+    if (reqCount >= 8 && targetCtxLen >= 131072 && suites.some((s) => s.id === 'dsv41_sm120_tp8')) {
+      return 'dsv41_sm120_tp8';
+    }
+    if (suites.some((s) => s.id === 'quick_smoke')) return 'quick_smoke';
+    return suites[0]?.id || 'quick_smoke';
+  })();
 
   return {
     campaign_id: boundCamp?.id || '',
@@ -653,8 +658,13 @@ export function initTaskForm(ctx, opts = {}) {
     xengine_version_id: opts.xengine_version_id || boundCamp?.xengine_version_id || cvs.find((c) => c.component === 'xengine' && c.is_default)?.id || cvs.find((c) => c.component === 'xengine')?.id || '',
     evolith_version_id: opts.evolith_version_id || boundCamp?.evolith_version_id || cvs.find((c) => c.component === 'evolith' && c.is_default)?.id || cvs.find((c) => c.component === 'evolith')?.id || '',
     evalith_version_id: opts.evalith_version_id || boundCamp?.evalith_version_id || cvs.find((c) => c.component === 'evalith' && c.is_default)?.id || cvs.find((c) => c.component === 'evalith')?.id || '',
-    baseline_receipt_id: opts.baseline_receipt_id !== undefined ? opts.baseline_receipt_id : defBase,
-    suite_id: opts.suite_id || (mode === 'iteration_smoke' ? 'quick_smoke' : (suites[0]?.id || 'quick_smoke')),
+    baseline_receipt_id: opts.baseline_receipt_id !== undefined ? opts.baseline_receipt_id : (
+      boundCamp?.baseline_receipt_id
+      || receipts.find((r) => r.isAgentBaseline && r.hasRawReceipt)?.id
+      || receipts.find((r) => r.isAgentBaseline)?.id
+      || ''
+    ),
+    suite_id: opts.suite_id || autoDefaultSuiteId,
     auto_create_sandbox: true,
     keep_sandbox_for_review: modeCard.defaultKeepSandbox,
     sandbox_id: '',
@@ -1257,11 +1267,29 @@ function renderCampaignOverview(ctx) {
                         <td>
                           ${rdTasks.length === 0 ? `<span class="text-xs text-subtle">尚未发起执行</span>` : `
                             <div class="choice-pills choice-pills-sm" style="gap:4px;">
-                              ${rdTasks.slice(0, 3).map((rt) => `
-                                <button type="button" class="choice-pill font-mono" data-open-task-detail="${escapeHtml(rt.id)}" title="${escapeHtml(rt.name)}">
-                                  ${escapeHtml(rt.id.slice(-6))} · ${escapeHtml(rt.status)}
-                                </button>
-                              `).join('')}
+                              ${rdTasks.slice(0, 3).map((rt) => {
+                                const rtD0 = (ctx.data.day0Runs || []).find((dr) => dr.task_id === rt.id);
+                                const stTxt = (rt.status === 'running' || (rtD0 && ['queued', 'running'].includes(rtD0.status)))
+                                  ? '执行中'
+                                  : rt.status === 'queued'
+                                    ? '排队中'
+                                    : rt.status === 'completed'
+                                      ? '已完成'
+                                      : rt.status === 'awaiting_review'
+                                        ? '待验收'
+                                        : (rt.status === 'failed' && rtD0?.validation_ok)
+                                          ? 'Day-0通过'
+                                          : rt.status === 'failed'
+                                            ? '失败'
+                                            : rt.status === 'cancelled'
+                                              ? '已取消'
+                                              : rt.status;
+                                return `
+                                  <button type="button" class="choice-pill font-mono" data-open-task-detail="${escapeHtml(rt.id)}" title="${escapeHtml(rt.name)}">
+                                    ${escapeHtml(rt.id.slice(-6))} · ${escapeHtml(stTxt)}
+                                  </button>
+                                `;
+                              }).join('')}
                               ${rdTasks.length > 3 ? `<span class="text-xs text-subtle font-mono">+${rdTasks.length - 3}</span>` : ''}
                             </div>
                           `}

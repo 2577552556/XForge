@@ -188,6 +188,51 @@ def start_pipeline_task(task_id: str) -> None:
     t.start()
 
 
+def continue_pipeline_after_day0(task_id: str, run_id: str, ver_row: dict[str, Any]) -> bool:
+    """Seamlessly resume a preflight-paused pipeline task right after Day-0 Agent passes L0–L2 gates."""
+    if not task_id or task_id in _CANCEL_FLAGS:
+        return False
+    now = utc_now()
+    conn = get_conn()
+    try:
+        t_row = conn.execute("SELECT id, round_id, result_receipt_id FROM pipeline_tasks WHERE id = ?", (task_id,)).fetchone()
+        if not t_row or (t_row["result_receipt_id"] or "").strip():
+            return False
+        conn.execute(
+            """
+            UPDATE pipeline_tasks
+            SET status = 'running',
+                current_step = ?,
+                error_message = '',
+                xengine_version_id = ?,
+                finished_at = NULL,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                f"4/5 Day-0 适配通过 · 使用 {ver_row.get('name') or ver_row.get('id')} 拉起沙箱立基线",
+                ver_row["id"],
+                now,
+                task_id,
+            ),
+        )
+        if (t_row["round_id"] or "").strip():
+            conn.execute(
+                "UPDATE campaign_rounds SET decision = 'running', updated_at = ? WHERE id = ?",
+                (now, t_row["round_id"]),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    _append_log(
+        task_id,
+        f"[Day-0 自动接续] Day-0 Agent ({run_id}) 已通过真机门控，自动切换至组件版本「{ver_row.get('name')}」并继续执行沙箱部署与 Evalith 验证…",
+    )
+    start_pipeline_task(task_id)
+    return True
+
+
 def _check_cancelled(task_id: str, ev: threading.Event) -> bool:
     if ev.is_set():
         _finish_task(task_id, "cancelled", "已取消", "任务被用户手动取消")
@@ -477,6 +522,26 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         launch_cfg = json.loads(task.get("launch_config_json") or "{}")
         req_slots = sorted(parse_gpu_slot_set(task.get("gpu_indices") or "0", total_gpus=infer_machine_gpu_count(machine) or 1))
         world_size = max(1, len(req_slots))
+        max_ctx_cfg = int(launch_cfg.get("max_model_len") or 32768)
+
+        if (
+            mode == "baseline_capture"
+            and world_size < 4
+            and max_ctx_cfg <= 32768
+            and suite_id in ("dsv41_sm120_tp8", "qwen4_plan1_plan2")
+        ):
+            old_suite = suite_id
+            suite_id = "quick_smoke"
+            conn_sw = get_conn()
+            try:
+                conn_sw.execute("UPDATE pipeline_tasks SET suite_id = ?, updated_at = ? WHERE id = ?", (suite_id, utc_now(), task_id))
+                conn_sw.commit()
+            finally:
+                conn_sw.close()
+            _append_log(
+                task_id,
+                f"NOTICE: 原选 8卡/128K 套件 {old_suite} 超出当前 {world_size} 卡 / {max_ctx_cfg} 上下文约束，首次立基线自动对齐为内置只读套件 quick_smoke。",
+            )
 
         _append_log(task_id, f"任务启动：{task['name']}（阶段={mode}，Suite={suite_id}）", step="1/5 锁定三组件 Commit SHA")
 
@@ -496,7 +561,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                 locked[cname] = {"name": "未选择", "sha": None}
                 continue
             src_type = cv.get("source_type") or "git"
-            if src_type in ("offline_archive", "local_path"):
+            if src_type in ("offline_archive", "local_path", "remote_path"):
                 fp_sha = cv.get("resolved_sha") or (cv.get("sha256") or "")[:40] or "offline"
                 locked[cname] = {
                     "id": cv["id"],
@@ -657,6 +722,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                     "已自动触发 AI 编写 Day-0 Runner。"
                 )
                 _append_log(task_id, f"RESULT: {msg}")
+                d0_active = False
                 try:
                     d0 = trigger_day0_run(
                         task_id=task_id,
@@ -667,10 +733,17 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                     if d0.get("status") == "needs_model":
                         _append_log(task_id, f"[Day-0 AI] 已创建记录 {d0['id']}（未配置可用 AI 模型，请绑定后在任务详情中手动触发）。")
                     else:
-                        _append_log(task_id, f"[Day-0 AI] 已自动启动第 {d0['attempt_no']} 次 AI 编写（run_id={d0['id']}，模型={d0.get('ai_model_label') or '默认'}）…")
+                        d0_active = True
+                        _append_log(
+                            task_id,
+                            f"[Day-0 AI] 已自动启动第 {d0['attempt_no']} 次 AI 编写（run_id={d0['id']}，模型={d0.get('ai_model_label') or '默认'}）…",
+                            step=f"3/5 Day-0 AI 自动编写与真机门控适配中 ({d0['id']})",
+                            status="running",
+                        )
                 except Exception as exc_d0:
                     _append_log(task_id, f"[Day-0 AI WARN] 自动触发失败：{exc_d0}")
-                _finish_task(task_id, "failed", "需 Day-0 Runner（已自动触发 AI）", msg)
+                if not d0_active:
+                    _finish_task(task_id, "failed", "需 Day-0 Runner（待配置模型）", msg)
             else:
                 msg = "部署参数不满足 Runner 约束：" + "；".join(preflight_errors)
                 _append_log(task_id, f"RESULT: {msg}")
@@ -698,10 +771,11 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             if not preflight_ok:
                 msg = (
                     "离线预检未通过（"
-                    + ("需先编写 Day-0 Runner，已自动触发 AI 编写" if day0_required else "；".join(preflight_errors) or "环境未通过")
-                    + "），已中止自动拉起沙箱。"
+                    + ("需先编写 Day-0 Runner，已自动触发 AI 编写并在通过门控后自动接续立基线" if day0_required else "；".join(preflight_errors) or "环境未通过")
+                    + "），暂缓拉起沙箱。"
                 )
                 _append_log(task_id, f"BLOCKED: {msg}")
+                d0_active = False
                 if day0_required:
                     try:
                         d0 = trigger_day0_run(
@@ -713,10 +787,17 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                         if d0.get("status") == "needs_model":
                             _append_log(task_id, f"[Day-0 AI] 已创建记录 {d0['id']}（未配置可用 AI 模型，请绑定后在任务详情中手动触发）。")
                         else:
-                            _append_log(task_id, f"[Day-0 AI] 已自动启动第 {d0['attempt_no']} 次 AI 编写（run_id={d0['id']}，模型={d0.get('ai_model_label') or '默认'}）…")
+                            d0_active = True
+                            _append_log(
+                                task_id,
+                                f"[Day-0 AI] 已自动启动第 {d0['attempt_no']} 次 AI 编写（run_id={d0['id']}，模型={d0.get('ai_model_label') or '默认'}），门控通过后将自动升级版本并继续部署立基线…",
+                                step=f"3/5 Day-0 AI 自动编写与真机门控适配中 ({d0['id']})",
+                                status="running",
+                            )
                     except Exception as exc_d0:
                         _append_log(task_id, f"[Day-0 AI WARN] 自动触发失败：{exc_d0}")
-                _finish_task(task_id, "failed", "预检阻断（已自动触发 Day-0 AI）" if day0_required else "预检阻断", msg)
+                if not d0_active:
+                    _finish_task(task_id, "failed", "预检阻断（待 Day-0 适配）" if day0_required else "预检阻断", msg)
                 return
             if not base_image:
                 msg = "自动拉起受管沙箱必须选择一个基础运行镜像。"

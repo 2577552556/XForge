@@ -267,9 +267,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 def _sanitize_rel_path(rel_path: str) -> str:
     p = (rel_path or "").strip().lstrip("/")
-    if not p or ".." in Path(p).parts:
+    norm = Path(p).as_posix() if p else ""
+    if not norm or norm == "." or ".." in Path(norm).parts:
         raise ValueError(f"非法相对路径：{rel_path!r}")
-    return p
+    return norm
 
 
 def _truncate(text: str, limit: int = 4000) -> str:
@@ -589,15 +590,21 @@ class TargetWorkspaceToolbox:
             return False, f"注入 capabilities.py 失败：{err_p or out_p}"
 
         init_path = f"{self.xengine_dir}/worker/xengine_worker/models/__init__.py"
+        init_snippet = (
+            f"    if name == {rcls!r}:\n"
+            f"        from xengine_worker.models.{mstem} import {rcls}\n"
+            f"        return {rcls}\n"
+        )
+        b64_init_snip = base64.b64encode(init_snippet.encode("utf-8")).decode("ascii")
         patch_init = (
-            "import pathlib, re; "
+            "import base64, pathlib, re; "
             f"p=pathlib.Path({init_path!r}); "
             "orig=p.with_suffix('.py.orig'); "
             "src=orig.read_text(encoding='utf-8') if orig.is_file() else p.read_text(encoding='utf-8'); "
             "orig.is_file() or orig.write_text(src, encoding='utf-8'); "
-            "m=re.search(r'(def __getattr__\\(name:\\s*str\\):\\n)', src); "
+            "m=re.search(r'(def __getattr__\\(name:\\s*str\\)[^:]*:\\n)', src); "
             "assert m, '__getattr__ anchor not found'; "
-            f"snippet='    if name == {rcls!r}:\\n        from xengine_worker.models.{mstem} import {rcls}\\n        return {rcls}\\n'; "
+            f"snippet=base64.b64decode({b64_init_snip!r}).decode('utf-8'); "
             "p.write_text(src[:m.end()] + snippet + src[m.end():], encoding='utf-8'); "
             "print('PATCHED models/__init__.py')"
         )

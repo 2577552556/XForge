@@ -270,6 +270,19 @@ def _load_campaigns(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         ).fetchall():
             rd = dict(rr)
             rd["metrics_snapshot"] = json.loads(rd.pop("metrics_snapshot_json", "{}") or "{}")
+            # 1:N aggregation of all pipeline_tasks belonging to this round
+            rt_rows = conn.execute(
+                """
+                SELECT id, name, task_mode, status, current_step, verdict_status,
+                       result_receipt_id, sandbox_id, created_at, updated_at
+                FROM pipeline_tasks
+                WHERE round_id = ? OR (id = ? AND ? != '')
+                ORDER BY created_at DESC
+                """,
+                (rd["id"], rd.get("task_id") or "", rd.get("task_id") or ""),
+            ).fetchall()
+            rd["tasks"] = [dict(x) for x in rt_rows]
+            rd["tasks_count"] = len(rd["tasks"])
             rounds.append(rd)
         d["rounds"] = rounds
 
@@ -3356,15 +3369,73 @@ def update_campaign(campaign_id: str, body: CampaignUpdate) -> dict[str, Any]:
         conn.close()
 
 
+def _cascade_delete_tasks(conn: sqlite3.Connection, task_ids: list[str], *, check_active: bool = True) -> dict[str, int]:
+    """Safely cascade-delete pipeline_tasks + day0_runs + agent_events while preserving archived receipts."""
+    uniq = [t for t in dict.fromkeys(task_ids) if t]
+    if not uniq:
+        return {"deleted_tasks": 0, "deleted_agent_runs": 0, "deleted_events": 0}
+    placeholders = ",".join("?" for _ in uniq)
+    rows = conn.execute(
+        f"SELECT id, name, status, sandbox_id FROM pipeline_tasks WHERE id IN ({placeholders})",
+        uniq,
+    ).fetchall()
+    if check_active:
+        running_tasks = [r["name"] for r in rows if r["status"] in ("queued", "running")]
+        if running_tasks:
+            raise HTTPException(
+                status_code=409,
+                detail=f"存在运行中的执行任务（{'、'.join(running_tasks[:3])}），请先中止任务后再删除。",
+            )
+        sbx_ids = [r["sandbox_id"] for r in rows if r["sandbox_id"]]
+        if sbx_ids:
+            sp = ",".join("?" for _ in sbx_ids)
+            active_sbxs = conn.execute(
+                f"SELECT container_name FROM sandboxes WHERE id IN ({sp}) AND status IN ('starting', 'running')",
+                sbx_ids,
+            ).fetchall()
+            if active_sbxs:
+                names = "、".join(x["container_name"] for x in active_sbxs[:3])
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"关联的受管沙箱仍在占卡运行（{names}），请先停止沙箱释卡后再删除。",
+                )
+
+    run_rows = conn.execute(
+        f"SELECT id FROM day0_runs WHERE task_id IN ({placeholders})",
+        uniq,
+    ).fetchall()
+    run_ids = [r["id"] for r in run_rows]
+    del_events = 0
+    if run_ids:
+        rp = ",".join("?" for _ in run_ids)
+        del_events += conn.execute(f"DELETE FROM agent_events WHERE run_id IN ({rp})", run_ids).rowcount
+    del_events += conn.execute(f"DELETE FROM agent_events WHERE task_id IN ({placeholders})", uniq).rowcount
+    del_runs = conn.execute(f"DELETE FROM day0_runs WHERE task_id IN ({placeholders})", uniq).rowcount
+    # Preserve archived receipts as audit evidence, only clear task_id back-pointer
+    conn.execute(f"UPDATE receipts SET task_id = '' WHERE task_id IN ({placeholders})", uniq)
+    del_tasks = conn.execute(f"DELETE FROM pipeline_tasks WHERE id IN ({placeholders})", uniq).rowcount
+    return {"deleted_tasks": del_tasks, "deleted_agent_runs": del_runs, "deleted_events": del_events}
+
+
 @app.delete("/api/campaigns/{campaign_id}")
 def delete_campaign(campaign_id: str) -> dict[str, Any]:
     conn = get_conn()
     try:
-        cur = conn.execute("DELETE FROM optimization_campaigns WHERE id = ?", (campaign_id,))
-        conn.commit()
-        if cur.rowcount == 0:
+        ex = conn.execute("SELECT id FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
+        if not ex:
             raise HTTPException(status_code=404, detail="未找到优化项目")
-        return {"deleted": True, "id": campaign_id}
+        round_ids = [r["id"] for r in conn.execute("SELECT id FROM campaign_rounds WHERE campaign_id = ?", (campaign_id,)).fetchall()]
+        task_rows = conn.execute(
+            "SELECT id FROM pipeline_tasks WHERE campaign_id = ?"
+            + (f" OR round_id IN ({','.join('?' for _ in round_ids)})" if round_ids else ""),
+            (campaign_id, *round_ids),
+        ).fetchall()
+        stats = _cascade_delete_tasks(conn, [r["id"] for r in task_rows], check_active=True)
+        # Preserve archived receipts, detach campaign/round reference
+        conn.execute("UPDATE receipts SET campaign_id = '', round_id = '' WHERE campaign_id = ?", (campaign_id,))
+        conn.execute("DELETE FROM optimization_campaigns WHERE id = ?", (campaign_id,))
+        conn.commit()
+        return {"deleted": True, "id": campaign_id, **stats}
     finally:
         conn.close()
 
@@ -3528,10 +3599,21 @@ def update_campaign_round(campaign_id: str, round_id: str, body: CampaignRoundUp
 def delete_campaign_round(campaign_id: str, round_id: str) -> dict[str, Any]:
     conn = get_conn()
     try:
-        cur = conn.execute("DELETE FROM campaign_rounds WHERE id = ? AND campaign_id = ?", (round_id, campaign_id))
-        conn.commit()
-        if cur.rowcount == 0:
+        rd = conn.execute(
+            "SELECT id, task_id FROM campaign_rounds WHERE id = ? AND campaign_id = ?",
+            (round_id, campaign_id),
+        ).fetchone()
+        if not rd:
             raise HTTPException(status_code=404, detail="未找到优化轮次")
+        task_rows = conn.execute(
+            "SELECT id FROM pipeline_tasks WHERE round_id = ? OR (id = ? AND ? != '')",
+            (round_id, rd["task_id"] or "", rd["task_id"] or ""),
+        ).fetchall()
+        _cascade_delete_tasks(conn, [r["id"] for r in task_rows], check_active=True)
+        # Preserve archived receipts, detach round reference
+        conn.execute("UPDATE receipts SET round_id = '' WHERE round_id = ?", (round_id,))
+        conn.execute("DELETE FROM campaign_rounds WHERE id = ? AND campaign_id = ?", (round_id, campaign_id))
+        conn.commit()
         camps = _load_campaigns(conn)
         return next(c for c in camps if c["id"] == campaign_id)
     finally:
@@ -3673,11 +3755,25 @@ def api_cancel_task(task_id: str) -> dict[str, Any]:
 def delete_pipeline_task(task_id: str) -> dict[str, Any]:
     conn = get_conn()
     try:
-        cur = conn.execute("DELETE FROM pipeline_tasks WHERE id = ?", (task_id,))
+        row = conn.execute("SELECT id, round_id FROM pipeline_tasks WHERE id = ?", (task_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到执行任务")
+        round_id = row["round_id"] or ""
+        stats = _cascade_delete_tasks(conn, [task_id], check_active=True)
+        # Keep campaign_rounds.task_id consistent with remaining latest task in that round
+        if round_id:
+            rem = conn.execute(
+                "SELECT id FROM pipeline_tasks WHERE round_id = ? ORDER BY created_at DESC LIMIT 1",
+                (round_id,),
+            ).fetchone()
+            conn.execute(
+                "UPDATE campaign_rounds SET task_id = ?, updated_at = ? WHERE id = ?",
+                (rem["id"] if rem else "", utc_now(), round_id),
+            )
+        else:
+            conn.execute("UPDATE campaign_rounds SET task_id = '', updated_at = ? WHERE task_id = ?", (utc_now(), task_id))
         conn.commit()
-        if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail="未找到流水线任务")
-        return {"deleted": True, "id": task_id}
+        return {"deleted": True, "id": task_id, **stats}
     finally:
         conn.close()
 

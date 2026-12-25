@@ -1168,7 +1168,7 @@ function renderCampaignOverview(ctx) {
                       <tr>
                         <th>轮次</th>
                         <th>梯度 / 主题与假设</th>
-                        <th>本地 Git 分支</th>
+                        <th>关联执行任务 (1:N)</th>
                         <th>实测指标 (TTFT / TPOT / 吞吐)</th>
                         <th>本轮结论</th>
                         <th class="col-actions">操作</th>
@@ -1178,11 +1178,17 @@ function renderCampaignOverview(ctx) {
                       ${rounds.map((rd) => {
                         const [dLbl, dTone] = ROUND_DECISION_MAP[rd.decision] || [rd.decision, 'neutral'];
                         const snap = rd.metrics_snapshot || {};
-                        const linkedTask = tasks.find((t) => t.id === rd.task_id);
+                        const rdTasks = (rd.tasks && rd.tasks.length)
+                          ? rd.tasks
+                          : tasks.filter((t) => t.round_id === rd.id || (rd.task_id && t.id === rd.task_id));
                         const linkedRcp = receipts.find((r) => r.id === rd.receipt_id);
+                        const delLabel = `第 ${rd.round_no} 轮「${rd.title}」${rdTasks.length ? `（将同步清理下属 ${rdTasks.length} 条执行任务与 Agent 记录）` : ''}`;
                         return `
                           <tr>
-                            <td class="font-mono fw-600">第 ${rd.round_no} 轮</td>
+                            <td class="font-mono fw-600">
+                              <div>第 ${rd.round_no} 轮</div>
+                              ${rd.git_branch ? `<div class="text-xs text-subtle truncate" style="max-width:110px;" title="${escapeHtml(rd.git_branch)}">${escapeHtml(rd.git_branch)}</div>` : ''}
+                            </td>
                             <td>
                               <div class="flex-row" style="gap:6px;">
                                 ${neutralTag(rd.ladder_level || 'L1')}
@@ -1191,21 +1197,32 @@ function renderCampaignOverview(ctx) {
                               ${rd.hypothesis ? `<div class="text-xs text-muted" style="margin-top:2px;">假设：${escapeHtml(rd.hypothesis)}</div>` : ''}
                               ${rd.dead_end_reason ? `<div class="text-xs" style="color:var(--c-error);margin-top:2px;">回滚原因：${escapeHtml(rd.dead_end_reason)}</div>` : ''}
                             </td>
-                            <td class="font-mono text-xs">${rd.git_branch ? escapeHtml(rd.git_branch) : '<span class="text-subtle">未绑定</span>'}</td>
+                            <td>
+                              ${rdTasks.length === 0 ? `<span class="text-xs text-subtle">尚未发起执行</span>` : `
+                                <div class="flex-col" style="gap:4px;">
+                                  ${rdTasks.slice(0, 3).map((rt) => `
+                                    <button type="button" class="choice-pill" style="padding:2px 8px;font-size:11.5px;justify-content:flex-start;text-align:left;" data-open-task-detail="${escapeHtml(rt.id)}" title="${escapeHtml(rt.name)}">
+                                      <span class="font-mono">${escapeHtml(rt.id.slice(-6))}</span> · ${escapeHtml(MODE_LABELS[rt.task_mode] || rt.task_mode)} · ${escapeHtml(rt.status)}
+                                    </button>
+                                  `).join('')}
+                                  ${rdTasks.length > 3 ? `<span class="text-xs text-subtle">+ 还有 ${rdTasks.length - 3} 次历史执行</span>` : ''}
+                                </div>
+                              `}
+                            </td>
                             <td class="font-mono text-xs">
                               ${snap.ttftMs != null || snap.tpotMs != null || snap.throughputTps != null
                                 ? `TTFT ${snap.ttftMs ?? '—'}ms · TPOT ${snap.tpotMs ?? '—'}ms · ${snap.throughputTps ?? '—'} tok/s`
-                                : (linkedTask ? `<span class="text-muted">${escapeHtml(linkedTask.current_step || linkedTask.status)}</span>` : '—')}
+                                : (rdTasks[0] ? `<span class="text-muted">${escapeHtml(rdTasks[0].current_step || rdTasks[0].status)}</span>` : '—')}
                             </td>
                             <td>${statusTag(dLbl, dTone, rd.decision === 'running')}</td>
                             <td class="col-actions">
                               <div class="flex-row" style="justify-content:flex-end;gap:4px;">
-                                ${!rd.task_id ? `<button type="button" class="btn btn-sm btn-primary" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-round="${escapeHtml(rd.id)}" data-launch-mode="${rd.round_type === 'onboarding_baseline' ? 'onboarding_baseline' : 'iteration_smoke'}">执行</button>` : ''}
-                                ${rd.task_id ? `<button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(rd.task_id)}">工作台</button>` : ''}
+                                <button type="button" class="btn btn-sm ${rdTasks.length ? '' : 'btn-primary'}" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-round="${escapeHtml(rd.id)}" data-launch-mode="${rd.round_type === 'onboarding_baseline' ? 'onboarding_baseline' : 'iteration_smoke'}">${rdTasks.length ? '+ 新执行' : '执行'}</button>
+                                ${rdTasks[0] ? `<button type="button" class="btn btn-sm btn-primary" data-open-task-detail="${escapeHtml(rdTasks[0].id)}">工作台</button>` : ''}
                                 ${linkedRcp ? `<button type="button" class="btn btn-sm" data-goto-review="${escapeHtml(linkedRcp.id)}">验收</button>` : ''}
                                 <button type="button" class="btn btn-sm" data-edit-round="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}">编辑</button>
                                 ${rd.decision !== 'reverted_dead_end' ? `<button type="button" class="btn btn-sm" data-mark-dead-end="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}">回滚</button>` : ''}
-                                <button type="button" class="btn btn-sm" style="color:var(--c-error);" data-confirm-delete="round" data-target-id="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}" data-target-name="第 ${rd.round_no} 轮 ${escapeHtml(rd.title)}">${icon('trash', 12)}</button>
+                                <button type="button" class="btn btn-sm" style="color:var(--c-error);" data-confirm-delete="round" data-target-id="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}" data-target-name="${escapeHtml(delLabel)}">${icon('trash', 12)}</button>
                               </div>
                             </td>
                           </tr>

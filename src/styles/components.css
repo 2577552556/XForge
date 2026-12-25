@@ -2873,7 +2873,23 @@ a.eng-flow-step,
 /* ── Component Git Lineage Orthogonal Rounded Tree Table (D5, U1-U4) ── */
 .data-table.comp-lineage-table {
   table-layout: fixed;
-  min-width: 760px;
+  min-width: 920px;
+}
+
+.data-table.comp-lineage-table th,
+.data-table.comp-lineage-table td {
+  padding-left: 12px;
+  padding-right: 12px;
+}
+
+.data-table.comp-lineage-table th:first-child,
+.data-table.comp-lineage-table td:first-child {
+  padding-left: 16px;
+}
+
+.data-table.comp-lineage-table th:last-child,
+.data-table.comp-lineage-table td:last-child {
+  padding-right: 16px;
 }
 
 .data-table.comp-lineage-table td {

@@ -261,7 +261,28 @@ export function renderAiModels(ctx) {
                     </div>
                   </div>
                 </div>
-                <div class="form-grid-3" style="padding-top:10px;border-top:1px solid var(--c-border-subtle);">
+                <div class="form-grid-2" style="padding-top:10px;border-top:1px solid var(--c-border-subtle);">
+                  <div class="field-group" style="margin:0;">
+                    <label class="field-label">执行引擎（Executor）</label>
+                    <div class="choice-pills" style="gap:4px;">
+                      ${[
+                        ['opencode', `OpenCode CLI${ctx.data.opencodeStatus?.available ? ` (${ctx.data.opencodeStatus.version || '就绪'})` : ' (未安装将自动回退)'}`],
+                        ['builtin', '内置 Python Runtime（零依赖）'],
+                      ].map(([val, lbl]) => `
+                        <button type="button" class="choice-pill ${(rcfg.executor || 'opencode') === val ? 'is-selected' : ''}" style="padding:2px 9px;font-size:11.5px;" data-role-pick-cfg="${escapeHtml(r.role_key)}|executor|${val}">${escapeHtml(lbl)}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group" style="margin:0;">
+                    <label class="field-label">迭代步数策略（推荐无限制）</label>
+                    <div class="choice-pills" style="gap:4px;">
+                      ${[[0, '无限制'], [20, '20 步暂停'], [50, '50 步暂停']].map(([val, lbl]) => `
+                        <button type="button" class="choice-pill ${Number(rcfg.max_steps ?? 0) === val ? 'is-selected' : ''}" style="padding:2px 8px;font-size:11.5px;" data-role-pick-cfg="${escapeHtml(r.role_key)}|max_steps|${val}">${lbl}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                </div>
+                <div class="form-grid-2">
                   <div class="field-group" style="margin:0;">
                     <label class="field-label">思考强度（Reasoning Effort）</label>
                     <div class="choice-pills" style="gap:4px;">
@@ -275,14 +296,6 @@ export function renderAiModels(ctx) {
                     <div class="choice-pills" style="gap:4px;">
                       ${[[128000, '128K'], [200000, '200K'], [256000, '256K'], [1000000, '1M']].map(([val, lbl]) => `
                         <button type="button" class="choice-pill ${Number(rcfg.max_context_tokens || 200000) === val ? 'is-selected' : ''}" style="padding:2px 8px;font-size:11.5px;" data-role-pick-cfg="${escapeHtml(r.role_key)}|max_context_tokens|${val}">${lbl}</button>
-                      `).join('')}
-                    </div>
-                  </div>
-                  <div class="field-group" style="margin:0;">
-                    <label class="field-label">迭代步数策略（推荐无限制）</label>
-                    <div class="choice-pills" style="gap:4px;">
-                      ${[[0, '无限制'], [20, '20 步暂停'], [50, '50 步暂停']].map(([val, lbl]) => `
-                        <button type="button" class="choice-pill ${Number(rcfg.max_steps ?? 0) === val ? 'is-selected' : ''}" style="padding:2px 8px;font-size:11.5px;" data-role-pick-cfg="${escapeHtml(r.role_key)}|max_steps|${val}">${lbl}</button>
                       `).join('')}
                     </div>
                   </div>

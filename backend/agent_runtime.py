@@ -40,6 +40,7 @@ PROTECTED_CORE_FILES = {
 }
 
 DEFAULT_RUNTIME_CONFIG: dict[str, Any] = {
+    "executor": "opencode",         # opencode（推荐·成熟Agent） | builtin（零依赖纯Python兜底）
     "max_steps": 0,                 # 0 = 无限制（推荐默认），用户可随时手动暂停并输入新指令续跑
     "reasoning_effort": "medium",   # auto | low | medium | high | max
     "max_context_tokens": 200000,   # 默认 200K Agent 级上下文预算
@@ -82,6 +83,10 @@ def merge_runtime_config(*layers: dict[str, Any] | str | None) -> dict[str, Any]
                     cfg[k] = max(0.0, min(1.5, float(v)))
                 except Exception:
                     pass
+            elif k == "executor":
+                ex = str(v).strip().lower()
+                if ex in ("opencode", "builtin"):
+                    cfg[k] = ex
             elif k == "reasoning_effort":
                 eff = str(v).strip().lower()
                 if eff in ("auto", "low", "medium", "high", "max"):

@@ -305,8 +305,8 @@ export function renderTaskWorkspace(ctx) {
               </div>
               <div class="eng-section-body flex-col" style="gap:8px;">
                 <div class="flex-between text-xs">
-                  <span class="text-muted">当前模型</span>
-                  <span class="font-mono fw-500">${escapeHtml(activeRun.ai_model_label || '未绑定')}</span>
+                  <span class="text-muted">执行引擎 / 模型</span>
+                  <span class="font-mono fw-500">${cfg.executor === 'opencode' ? 'OpenCode CLI' : '内置 Python'} · ${escapeHtml(activeRun.ai_model_label || '未绑定')}</span>
                 </div>
                 <div class="flex-between text-xs">
                   <span class="text-muted">思考强度 / 单步输出</span>

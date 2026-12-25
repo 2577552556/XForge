@@ -32,6 +32,7 @@ import httpx
 from .agent_events import emit_event
 from .agent_runtime import DEFAULT_RUNTIME_CONFIG, merge_runtime_config, run_tool_use_day0_agent
 from .db import get_conn, utc_now
+from .opencode_executor import detect_opencode_binary, run_opencode_day0_agent
 from .local_catalog import get_builtin_root
 from .prober import _run_remote_or_local
 
@@ -848,12 +849,14 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
             role_cfg,
             run_d.get("runtime_config_json") or "{}",
         )
+        use_opencode = (eff_cfg.get("executor") == "opencode") and bool(detect_opencode_binary().get("available"))
         _append_run_log(
             run_id,
-            f"启动第 {run_d['attempt_no']} 次 Tool-Use Agent Runtime（模型={coder_label}，思考={eff_cfg['reasoning_effort']}，"
+            f"启动第 {run_d['attempt_no']} 次 {'OpenCode CLI' if use_opencode else '内置 Python'} Agent（模型={coder_label}，思考={eff_cfg['reasoning_effort']}，"
             f"上下文={eff_cfg['max_context_tokens'] // 1000}K，步数={'无限制' if eff_cfg['max_steps'] == 0 else eff_cfg['max_steps']}）",
         )
-        res = run_tool_use_day0_agent(
+        runner_fn = run_opencode_day0_agent if use_opencode else run_tool_use_day0_agent
+        res = runner_fn(
             run_id=run_id,
             task=task_d,
             machine=machine_d,
@@ -1336,7 +1339,10 @@ def _execute_resume_day0_run(run_id: str, instruction: str, override_cfg: dict[s
         prev_trace = []
 
     eff_cfg = merge_runtime_config(run_d.get("runtime_config_json") or "{}", override_cfg)
-    res = run_tool_use_day0_agent(
+    has_oc_session = bool(prev_tb.get("opencode_session_id"))
+    use_opencode = (has_oc_session or eff_cfg.get("executor") == "opencode") and bool(detect_opencode_binary().get("available"))
+    runner_fn = run_opencode_day0_agent if use_opencode else run_tool_use_day0_agent
+    res = runner_fn(
         run_id=run_id,
         task=task_d,
         machine=machine_d,
@@ -1355,6 +1361,7 @@ def _execute_resume_day0_run(run_id: str, instruction: str, override_cfg: dict[s
             "messages": prev_msgs,
             "toolbox_state": prev_tb,
             "current_step": int(run_d.get("current_step") or 0),
+            "total_tokens_est": int(run_d.get("total_tokens_est") or 0),
             "trace": prev_trace,
             "instruction": instruction,
         },

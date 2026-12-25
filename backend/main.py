@@ -26,6 +26,7 @@ from .agent_events import (
     unsubscribe as unsubscribe_agent_events,
 )
 from .agent_runtime import merge_runtime_config
+from .opencode_executor import detect_opencode_binary
 from .ai_tester import BUILTIN_PROVIDER_PRESETS, discover_provider_models, test_ai_model, test_ai_provider
 from .campaigns import compute_roofline, parse_tester_report_text
 from .day0_agent import (
@@ -918,6 +919,7 @@ def api_bootstrap() -> dict[str, Any]:
         "campaigns": campaigns,
         "tasks": tasks,
         "day0Runs": day0_runs,
+        "opencodeStatus": detect_opencode_binary(),
         "day0PromptTemplate": day0_prompt_tpl,
         "sandboxes": sandboxes,
         "releases": releases,

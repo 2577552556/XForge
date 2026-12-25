@@ -1995,6 +1995,7 @@ document.addEventListener('click', async (e) => {
         auto_apply: f.auto_apply !== false,
         save_as_default_prompt: Boolean(f.save_as_default_prompt),
         runtime_config: {
+          executor: f.executor || 'opencode',
           reasoning_effort: f.reasoning_effort || 'medium',
           max_context_tokens: Number(f.max_context_tokens || 200000),
           max_steps: Number(f.max_steps ?? 0),

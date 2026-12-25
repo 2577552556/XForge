@@ -1763,6 +1763,18 @@ function buildDay0RetryDrawer(ctx, d) {
         </div>
       </div>
 
+      <div class="field-group" style="margin:0;">
+        <label class="field-label">执行引擎（Executor）</label>
+        <div class="choice-pills" style="gap:6px;">
+          ${[
+            ['opencode', `OpenCode CLI（推荐 · 成熟开源 Agent${ctx.data.opencodeStatus?.available ? ` · v${ctx.data.opencodeStatus.version}` : ''}）`],
+            ['builtin', '内置 Python Runtime（零依赖兜底）'],
+          ].map(([v, lbl]) => `
+            <button type="button" class="choice-pill ${(f.executor || 'opencode') === v ? 'is-selected' : ''}" style="padding:3px 10px;font-size:12px;" data-pick-day0-cfg="executor:${v}">${escapeHtml(lbl)}</button>
+          `).join('')}
+        </div>
+      </div>
+
       <div class="form-grid-3">
         <div class="field-group" style="margin:0;">
           <label class="field-label">模型思考强度（Reasoning Effort）</label>

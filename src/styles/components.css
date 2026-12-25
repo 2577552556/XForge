@@ -2871,6 +2871,11 @@ a.eng-flow-step,
 }
 
 /* ── Component Git Lineage Orthogonal Rounded Tree Table (D5, U1-U4) ── */
+.data-table.comp-lineage-table {
+  table-layout: fixed;
+  min-width: 760px;
+}
+
 .data-table.comp-lineage-table td {
   padding-top: 0;
   padding-bottom: 0;
@@ -2883,6 +2888,10 @@ a.eng-flow-step,
   height: 54px;
   gap: 6px;
   min-width: 0;
+}
+
+.comp-tree-cell .tag {
+  flex-shrink: 0;
 }
 
 .comp-tree-svg {

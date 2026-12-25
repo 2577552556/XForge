@@ -3816,13 +3816,19 @@ def update_component_version(ver_id: str, body: ComponentVersionUpdate) -> dict[
         if "parent_version_id" in updates:
             new_pid = (updates["parent_version_id"] or "").strip()
             if new_pid == ver_id:
-                raise HTTPException(status_code=400, detail="派生父版本不能指向自身")
+                raise HTTPException(
+                    status_code=409,
+                    detail="现状：无法保存父版本关联 → 原因：派生父版本不能指向自身 → 下一步：请选择其他同组件版本或留空作为根节点。",
+                )
             # Walk ancestors to prevent DAG cycles
             cur_anc = new_pid
             visited: set[str] = {ver_id}
             while cur_anc:
                 if cur_anc in visited:
-                    raise HTTPException(status_code=400, detail="非法的父版本关联：所选节点是当前版本的下游子分叉，会造成循环依赖")
+                    raise HTTPException(
+                        status_code=409,
+                        detail="现状：无法保存父版本关联 → 原因：所选节点是当前版本的下游子分叉，会造成 Git 谱系 DAG 循环依赖 → 下一步：请选择上游祖先版本或留空作为根基线。",
+                    )
                 visited.add(cur_anc)
                 ar = conn.execute("SELECT parent_version_id FROM component_versions WHERE id = ?", (cur_anc,)).fetchone()
                 cur_anc = (ar["parent_version_id"] if ar else "") or ""

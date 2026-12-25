@@ -4191,11 +4191,17 @@ document.addEventListener('click', async (e) => {
     }
   } catch (err) {
     ctx.ui.busyKey = null;
-    renderWithPreservation(() => {
-      renderPage();
+    try {
+      renderWithPreservation(() => {
+        renderPage();
+        renderOverlays(ctx);
+      });
+    } catch (_renderErr) {
+      ctx.ui.drawer = null;
+      ctx.ui.modal = null;
       renderOverlays(ctx);
-    });
-    showToast(`操作失败：${err.message}`, 'error', 4800);
+    }
+    showToast(`操作失败：${err.message || err}`, 'error', 4800);
   }
 });
 

@@ -1085,11 +1085,11 @@ function renderPackagesTab(ctx) {
           <table class="data-table comp-lineage-table">
             <thead>
               <tr>
-                <th style="width:36%;">谱系拓扑轨线 / 版本与分支</th>
+                <th style="width:auto;">谱系拓扑轨线 / 版本与分支</th>
                 <th style="width:23%;">Git 坐标与相对父版增量</th>
                 <th style="width:22%;">绑定项目与实测标尺</th>
-                <th style="width:6%;">默认</th>
-                <th class="col-actions" style="width:13%;">操作</th>
+                <th style="width:58px;">默认</th>
+                <th class="col-actions" style="width:176px;">操作</th>
               </tr>
             </thead>
             <tbody>

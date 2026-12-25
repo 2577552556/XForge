@@ -11,6 +11,7 @@ import {
   humanSignoffTag,
   kvGrid,
   neutralTag,
+  renderChoicePills,
   statusTag,
 } from './primitives.js';
 

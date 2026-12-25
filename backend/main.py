@@ -1220,8 +1220,8 @@ class CompetitorBaselineAdd(BaseModel):
 
 
 class CampaignRoundCreate(BaseModel):
-    round_type: str = Field("l1_config", pattern="^(onboarding_baseline|l1_config|l2_cache_storage|l3_kernel_runtime|l4_algorithm|day0_bringup)$")
-    ladder_level: str = Field("L1", pattern="^(Baseline|L1|L2|L3|L4|Day0)$")
+    round_type: str = Field("general", pattern="^(general|onboarding_baseline|l1_config|l2_cache_storage|l3_kernel_runtime|l4_algorithm|day0_bringup)$")
+    ladder_level: str = Field("", pattern="^(|Baseline|L1|L2|L3|L4|Day0)$")
     title: str = Field(..., min_length=1, max_length=180)
     hypothesis: str = ""
     git_branch: str = ""
@@ -1230,9 +1230,10 @@ class CampaignRoundCreate(BaseModel):
 
 
 class CampaignRoundUpdate(BaseModel):
+    round_type: str | None = Field(None, pattern="^(general|onboarding_baseline|l1_config|l2_cache_storage|l3_kernel_runtime|l4_algorithm|day0_bringup)$")
     title: str | None = None
     hypothesis: str | None = None
-    ladder_level: str | None = None
+    ladder_level: str | None = Field(None, pattern="^(|Baseline|L1|L2|L3|L4|Day0)$")
     git_branch: str | None = None
     git_commit: str | None = None
     git_diff_stat: str | None = None
@@ -5233,8 +5234,16 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                     round_id = _new_id("rnd")
                     max_no = conn.execute("SELECT COALESCE(MAX(round_no), 0) FROM campaign_rounds WHERE campaign_id = ?", (camp_id,)).fetchone()[0]
                     is_base_mode = body.task_mode in ("onboarding_baseline", "baseline_capture", "deploy_preflight")
-                    r_type = "onboarding_baseline" if is_base_mode else "l1_config"
-                    ladder = body.round_ladder_level.strip() or ("Baseline" if is_base_mode else "L1")
+                    ladder = body.round_ladder_level.strip() or ("Baseline" if is_base_mode else "")
+                    type_by_lvl = {
+                        "Baseline": "onboarding_baseline",
+                        "L1": "l1_config",
+                        "L2": "l2_cache_storage",
+                        "L3": "l3_kernel_runtime",
+                        "L4": "l4_algorithm",
+                        "Day0": "day0_bringup",
+                    }
+                    r_type = type_by_lvl.get(ladder, "onboarding_baseline" if is_base_mode else "general")
                     r_title = body.round_title.strip() or body.name.strip()
                     conn.execute(
                         """

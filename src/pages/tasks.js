@@ -647,7 +647,7 @@ export function initTaskForm(ctx, opts = {}) {
     round_id: boundRound?.id || '',
     round_title: opts.round_title || boundRound?.title || '',
     round_hypothesis: opts.round_hypothesis || boundRound?.hypothesis || '',
-    round_ladder_level: opts.round_ladder_level || boundRound?.ladder_level || (mode === 'onboarding_baseline' ? 'Baseline' : 'L1'),
+    round_ladder_level: opts.round_ladder_level ?? boundRound?.ladder_level ?? (mode === 'onboarding_baseline' ? 'Baseline' : ''),
     name: opts.name || (defaultWeight ? `${defaultWeight.name} · ${boundRound ? `第 ${boundRound.round_no} 轮 ${boundRound.title}` : modeCard.defaultNameSuffix}` : modeCard.defaultNameSuffix),
     task_mode: mode,
     only_preflight: Boolean(opts.only_preflight),
@@ -1258,7 +1258,7 @@ function renderCampaignOverview(ctx) {
                         </td>
                         <td>
                           <div class="flex-row" style="gap:6px;">
-                            ${neutralTag(rd.ladder_level || 'L1')}
+                            ${rd.ladder_level ? neutralTag(rd.ladder_level) : neutralTag('综合调优')}
                             <strong>${escapeHtml(rd.title)}</strong>
                           </div>
                           ${rd.hypothesis ? `<div class="text-xs text-muted" style="margin-top:2px;">假设：${escapeHtml(rd.hypothesis)}</div>` : ''}
@@ -1329,7 +1329,7 @@ function renderCampaignOverview(ctx) {
             <div style="border-top:1px solid var(--c-border-light);background:var(--c-error-bg);padding:8px 16px;">
               <div class="text-xs fw-600" style="color:var(--c-error-ink);margin-bottom:3px;">无效方案与回滚记录（${deadEnds.length} 条 · 开启后续 Agent 轮次时自动作为负样本硬约束注入）</div>
               <div class="text-xs" style="color:var(--c-ink-2);line-height:1.5;">
-                ${deadEnds.map((de) => `<span>• <strong>第 ${de.round_no} 轮 (${escapeHtml(de.ladder_level)})</strong>：${escapeHtml(de.dead_end_reason || de.title)}</span>`).join(' &nbsp;|&nbsp; ')}
+                ${deadEnds.map((de) => `<span>• <strong>第 ${de.round_no} 轮${de.ladder_level ? ` (${escapeHtml(de.ladder_level)})` : ''}</strong>：${escapeHtml(de.dead_end_reason || de.title)}</span>`).join(' &nbsp;|&nbsp; ')}
               </div>
             </div>
           ` : ''}
@@ -2408,7 +2408,7 @@ export function initRoundForm(ctx, campaignId, preset = null) {
   return {
     campaignId,
     nextNo,
-    ladder_level: preset?.ladder_level || 'L1',
+    ladder_level: preset?.ladder_level ?? '',
     title: preset?.title || `第 ${nextNo} 轮优化`,
     hypothesis: preset?.hypothesis || '',
     git_branch: preset?.git_branch || camp?.evo_branch || '',
@@ -2753,8 +2753,8 @@ function renderCampaignFormSubpage(ctx) {
                     <input class="input-field font-mono" type="text" value="${escapeHtml(f.evo_repo_path || '')}" placeholder="/data/xforge-work/evolve/xengine-xxx" data-focus-key="camp:evo_repo" data-subform="campaign" data-sub-field="evo_repo_path" />
                   </div>
                   <div class="field-group">
-                    <label class="field-label">本地演化分支名</label>
-                    <input class="input-field font-mono" type="text" value="${escapeHtml(f.evo_branch || '')}" placeholder="xforge/evolve/sm120-opt" data-focus-key="camp:evo_branch" data-subform="campaign" data-sub-field="evo_branch" />
+                    <label class="field-label">默认优化候选分支名（可选 · 优化后改动所在分支）</label>
+                    <input class="input-field font-mono" type="text" value="${escapeHtml(f.evo_branch || '')}" placeholder="如 xforge/evolve/sm120-opt（优化前基线由组件版本自动锁定）" data-focus-key="camp:evo_branch" data-subform="campaign" data-sub-field="evo_branch" />
                   </div>
                   <div class="field-group" style="grid-column:span 2;">
                     <label class="field-label">工程约束备注</label>
@@ -2991,7 +2991,12 @@ function renderRoundFormSubpage(ctx) {
           </div>
           <div class="eng-section-body flex-col" style="gap:14px;">
             <div class="field-group">
-              <label class="field-label">选择本轮演化梯度</label>
+              <div class="flex-between flex-wrap" style="gap:8px;align-items:center;">
+                <label class="field-label" style="margin:0;">选择本轮演化梯度（可选，可不选；再次点击已选卡片即可取消）</label>
+                ${f.ladder_level
+                  ? `<button type="button" class="cell-primary-link text-xs" data-clear-round-ladder="1">取消选择（已选 ${escapeHtml(f.ladder_level)}）</button>`
+                  : `<span class="text-xs text-subtle">当前：未指定特定梯度（综合 / 自由调优）</span>`}
+              </div>
               ${renderChoiceCards({
                 cols: 3,
                 value: f.ladder_level,
@@ -3004,19 +3009,19 @@ function renderRoundFormSubpage(ctx) {
             <div class="form-grid-2">
               <div class="field-group">
                 <label class="field-label">本轮工程主题 *</label>
-                <input class="input-field" type="text" value="${escapeHtml(f.title || '')}" placeholder="如：启用 DRAM 分级卸载 + FP8 KV 突破 128K 容量墙" data-focus-key="round:title" data-subform="round" data-sub-field="title" />
+                <input class="input-field" type="text" value="${escapeHtml(f.title || '')}" placeholder="如：启用 CUDA Graph + 算子融合降低单步 Decode 开销" data-focus-key="round:title" data-subform="round" data-sub-field="title" />
               </div>
               <div class="field-group">
-                <label class="field-label">本地 Git 演化分支（可选）</label>
-                <input class="input-field font-mono" type="text" value="${escapeHtml(f.git_branch || '')}" placeholder="xforge/evolve/sm120-opt" data-focus-key="round:branch" data-subform="round" data-sub-field="git_branch" />
+                <label class="field-label">本轮候选代码分支记录（可选 · 记录优化后分支名）</label>
+                <input class="input-field font-mono" type="text" value="${escapeHtml(f.git_branch || '')}" placeholder="留空即可；若有独立优化分支可记录，如 xforge/evolve/r2-cudagraph" data-focus-key="round:branch" data-subform="round" data-sub-field="git_branch" />
               </div>
               <div class="field-group" style="grid-column:span 2;">
                 <label class="field-label">工程假设与三道墙瓶颈归因</label>
                 <textarea class="textarea-field" rows="3" placeholder="说明本轮改动预期突破哪道物理墙、目标将 MBU/MFU 或 TTFT/TPOT 改善多少…" data-focus-key="round:hyp" data-subform="round" data-sub-field="hypothesis">${escapeHtml(f.hypothesis || '')}</textarea>
               </div>
               <div class="field-group" style="grid-column:span 2;">
-                <label class="field-label">对应 Commit SHA（可选）</label>
-                <input class="input-field font-mono" type="text" value="${escapeHtml(f.git_commit || '')}" placeholder="留空或填写本地 git rev-parse HEAD" data-focus-key="round:sha" data-subform="round" data-sub-field="git_commit" />
+                <label class="field-label">对应候选 Commit SHA（可选 · 优化前基线已由绑定组件版本自动锁定）</label>
+                <input class="input-field font-mono" type="text" value="${escapeHtml(f.git_commit || '')}" placeholder="留空即可；用于追溯本轮改动提交，便于后续导出补丁或回滚" data-focus-key="round:sha" data-subform="round" data-sub-field="git_commit" />
               </div>
             </div>
           </div>
@@ -3034,7 +3039,7 @@ function renderRoundFormSubpage(ctx) {
             ${deadEnds.length ? `
               <div style="padding:9px 11px;border-radius:var(--r-md);background:var(--c-error-bg);border:1px solid var(--c-error-border);font-size:12px;color:var(--c-error-ink);line-height:1.5;">
                 <div style="font-weight:600;margin-bottom:4px;">前序无效方案与回滚记录（防重复劣化）：</div>
-                ${deadEnds.map((de) => `<div>• 第 ${de.round_no} 轮 (${escapeHtml(de.ladder_level)})：${escapeHtml(de.dead_end_reason || de.title)}</div>`).join('')}
+                ${deadEnds.map((de) => `<div>• 第 ${de.round_no} 轮${de.ladder_level ? ` (${escapeHtml(de.ladder_level)})` : ''}：${escapeHtml(de.dead_end_reason || de.title)}</div>`).join('')}
               </div>
             ` : `<div class="text-xs text-subtle">当前项目暂无无效与回滚记录。</div>`}
           </div>

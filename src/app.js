@@ -2412,6 +2412,8 @@ async function dispatchClickAction(el) {
       const parsed = numericFields.has(field) ? Number(val) : val;
       if (formKey === 'campaign' && optionalToggleFields.has(field) && target[field] === parsed) {
         target[field] = null;
+      } else if (formKey === 'round' && field === 'ladder_level' && target[field] === parsed) {
+        target[field] = '';
       } else {
         target[field] = parsed;
       }
@@ -2626,6 +2628,12 @@ async function dispatchClickAction(el) {
     renderAll();
     return true;
   }
+  if (ds.clearRoundLadder && ctx.ui.roundForm) {
+    ctx.ui.roundForm.ladder_level = '';
+    ctx.ui.formDirty = true;
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
   if (ds.editRound) {
     closeTransientMenus();
     const [cid, rid] = ds.editRound.split(':');
@@ -2637,7 +2645,7 @@ async function dispatchClickAction(el) {
         campaignId: cid,
         roundId: rid,
         nextNo: rd.round_no,
-        ladder_level: rd.ladder_level || 'L1',
+        ladder_level: rd.ladder_level ?? '',
         title: rd.title || '',
         hypothesis: rd.hypothesis || '',
         git_branch: rd.git_branch || '',
@@ -2651,10 +2659,10 @@ async function dispatchClickAction(el) {
   if (ds.submitRound) {
     const f = ctx.ui.roundForm;
     if (!f?.title?.trim()) { showToast('请填写本轮工程主题', 'warning'); return true; }
-    const lvl = f.ladder_level || 'L1';
+    const lvl = (f.ladder_level || '').trim();
     const typeMap = { Baseline: 'onboarding_baseline', L1: 'l1_config', L2: 'l2_cache_storage', L3: 'l3_kernel_runtime', L4: 'l4_algorithm', Day0: 'day0_bringup' };
     const payload = {
-      round_type: typeMap[lvl] || 'l1_config',
+      round_type: lvl ? (typeMap[lvl] || 'general') : 'general',
       ladder_level: lvl,
       title: f.title.trim(),
       hypothesis: (f.hypothesis || '').trim(),

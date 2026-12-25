@@ -173,7 +173,7 @@ function renderEditReceiptSubpage(ctx, f) {
                       { value: '', label: '不绑定特定轮次' },
                       ...campRounds.map((rd) => ({
                         value: rd.id,
-                        label: `第 ${rd.round_no} 轮 · ${rd.ladder_level || 'L1'} · ${rd.title}`,
+                        label: `第 ${rd.round_no} 轮${rd.ladder_level ? ` · ${rd.ladder_level}` : ''} · ${rd.title}`,
                       })),
                     ],
                   })}

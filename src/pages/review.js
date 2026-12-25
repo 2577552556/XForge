@@ -218,7 +218,7 @@ export function renderReview(ctx) {
                     <h2 class="card-title" style="font-size:15px;">${escapeHtml(active.model)} · <span class="font-mono">${escapeHtml(active.version)}</span></h2>
                     ${gateVerdictTag(active.gatesPassed, active.receiptKind)}
                     ${humanSignoffTag(active.signoff)}
-                    ${linkedRound ? neutralTag(`第 ${linkedRound.round_no} 轮 · ${linkedRound.ladder_level}`) : ''}
+                    ${linkedRound ? neutralTag(`第 ${linkedRound.round_no} 轮${linkedRound.ladder_level ? ` · ${linkedRound.ladder_level}` : ''}`) : ''}
                   </div>
                   <div class="text-xs text-muted font-mono" style="margin-top:2px;">
                     ${escapeHtml(active.id)} · ${escapeHtml(active.hardware)} · ${fmtDate(active.createdAt)}

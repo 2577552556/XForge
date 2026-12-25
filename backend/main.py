@@ -20,10 +20,12 @@ from pydantic import BaseModel, Field
 from .agent_events import (
     cancel_agent_run,
     list_events,
+    pause_agent_run,
     steer_agent_run,
     subscribe as subscribe_agent_events,
     unsubscribe as unsubscribe_agent_events,
 )
+from .agent_runtime import merge_runtime_config
 from .ai_tester import BUILTIN_PROVIDER_PRESETS, discover_provider_models, test_ai_model, test_ai_provider
 from .campaigns import compute_roofline, parse_tester_report_text
 from .day0_agent import (
@@ -31,6 +33,7 @@ from .day0_agent import (
     DEFAULT_DAY0_USER_PROMPT_TEMPLATE,
     build_rendered_day0_prompt,
     get_day0_prompt_template,
+    resume_day0_run,
     row_to_day0_run,
     save_day0_prompt_template,
     trigger_day0_run,
@@ -422,6 +425,8 @@ class BatchImportModelsRequest(BaseModel):
 class RoleBindingUpdate(BaseModel):
     primary_model_id: str | None = None
     fallback_model_id: str | None = None
+    runtime_config: dict[str, Any] | None = None
+    auto_trigger_enabled: bool | None = None
 
 
 class SignoffRequest(BaseModel):
@@ -788,7 +793,12 @@ def api_bootstrap() -> dict[str, Any]:
                 """
             ).fetchall()
         ]
-        role_bindings = [dict(r) for r in conn.execute("SELECT * FROM agent_role_bindings ORDER BY role_key").fetchall()]
+        role_bindings = []
+        for r in conn.execute("SELECT * FROM agent_role_bindings ORDER BY role_key").fetchall():
+            rd = dict(r)
+            rd["runtime_config"] = merge_runtime_config(rd.get("runtime_config_json") or "{}")
+            rd["auto_trigger_enabled"] = bool(rd.get("auto_trigger_enabled", 1))
+            role_bindings.append(rd)
         receipts = [_row_to_receipt(r) for r in conn.execute("SELECT * FROM receipts ORDER BY created_at_utc DESC, id DESC").fetchall()]
         issues = [_row_to_issue(r) for r in conn.execute("SELECT * FROM issues ORDER BY date DESC, created_at DESC").fetchall()]
         component_versions = [
@@ -1604,12 +1614,22 @@ def update_role_binding(role_key: str, body: RoleBindingUpdate) -> dict[str, Any
         if not existing:
             raise HTTPException(status_code=404, detail="未找到目标 Agent 角色")
         now = utc_now()
+        cur_cfg = existing["runtime_config_json"] if "runtime_config_json" in existing.keys() else "{}"
+        new_cfg = merge_runtime_config(cur_cfg, body.runtime_config) if body.runtime_config is not None else merge_runtime_config(cur_cfg)
+        auto_trig = (
+            (1 if body.auto_trigger_enabled else 0)
+            if body.auto_trigger_enabled is not None
+            else int(existing["auto_trigger_enabled"] if "auto_trigger_enabled" in existing.keys() else 1)
+        )
         conn.execute(
-            "UPDATE agent_role_bindings SET primary_model_id = ?, fallback_model_id = ?, updated_at = ? WHERE role_key = ?",
-            (body.primary_model_id or None, body.fallback_model_id or None, now, role_key),
+            "UPDATE agent_role_bindings SET primary_model_id = ?, fallback_model_id = ?, runtime_config_json = ?, auto_trigger_enabled = ?, updated_at = ? WHERE role_key = ?",
+            (body.primary_model_id or None, body.fallback_model_id or None, json.dumps(new_cfg, ensure_ascii=False), auto_trig, now, role_key),
         )
         conn.commit()
-        return dict(conn.execute("SELECT * FROM agent_role_bindings WHERE role_key = ?", (role_key,)).fetchone())
+        row = dict(conn.execute("SELECT * FROM agent_role_bindings WHERE role_key = ?", (role_key,)).fetchone())
+        row["runtime_config"] = merge_runtime_config(row.get("runtime_config_json") or "{}")
+        row["auto_trigger_enabled"] = bool(row.get("auto_trigger_enabled", 1))
+        return row
     finally:
         conn.close()
 
@@ -3835,6 +3855,13 @@ class Day0TriggerIn(BaseModel):
     user_feedback: str = ""
     auto_apply: bool = True
     save_as_default_prompt: bool = False
+    runtime_config: dict[str, Any] | None = None
+
+
+class Day0ResumeIn(BaseModel):
+    instruction: str = ""
+    model_pk: str = ""
+    runtime_config: dict[str, Any] | None = None
 
 
 class Day0PreviewIn(BaseModel):
@@ -3921,9 +3948,36 @@ def api_trigger_task_day0_run(task_id: str, body: Day0TriggerIn) -> dict[str, An
             user_feedback=body.user_feedback,
             auto_apply=body.auto_apply,
             save_as_default_prompt=body.save_as_default_prompt,
+            runtime_config=body.runtime_config,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/day0-runs/{run_id}/pause")
+def api_pause_day0_run(run_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT task_id FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+    finally:
+        conn.close()
+    ok = pause_agent_run(run_id, task_id=(row["task_id"] if row else ""))
+    return {"ok": ok, "run_id": run_id}
+
+
+@app.post("/api/day0-runs/{run_id}/resume")
+def api_resume_day0_run(run_id: str, body: Day0ResumeIn) -> dict[str, Any]:
+    try:
+        return resume_day0_run(
+            run_id=run_id,
+            instruction=body.instruction,
+            model_pk=body.model_pk.strip(),
+            runtime_config=body.runtime_config,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 class AgentSteerIn(BaseModel):
@@ -3946,10 +4000,8 @@ def api_stream_day0_events(run_id: str, after_id: int = 0):
             for ev in list_events(run_id, after_id=last_id):
                 last_id = max(last_id, int(ev["id"]))
                 yield f"id: {ev['id']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                if ev.get("event_type") == "done":
-                    return
 
-            # Check if run already finished (e.g. legacy run with no done event)
+            # Check if run already finished or paused
             conn = get_conn()
             try:
                 row = conn.execute("SELECT status FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
@@ -3967,7 +4019,7 @@ def api_stream_day0_events(run_id: str, after_id: int = 0):
                         continue
                     last_id = int(ev["id"])
                     yield f"id: {ev['id']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                    if ev.get("event_type") == "done":
+                    if ev.get("event_type") in ("done", "paused"):
                         return
                 except queue.Empty:
                     yield ": keepalive\n\n"

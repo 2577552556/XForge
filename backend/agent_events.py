@@ -1,4 +1,4 @@
-"""Persistent structured event store + live pub/sub + steer/cancel control for XForge Agent Runtime."""
+"""Persistent structured event store + live pub/sub + pause/cancel/steer control for XForge Agent Runtime."""
 from __future__ import annotations
 
 import json
@@ -11,6 +11,7 @@ from .db import get_conn, utc_now
 
 class _RunControl:
     def __init__(self) -> None:
+        self.pause_event = threading.Event()
         self.cancel_event = threading.Event()
         self.steer_queue: queue.Queue[str] = queue.Queue()
 
@@ -32,12 +33,34 @@ def unregister_run_control(run_id: str) -> None:
         _CONTROLS.pop(run_id, None)
 
 
-def cancel_agent_run(run_id: str) -> bool:
+def is_run_active(run_id: str) -> bool:
+    with _LOCK:
+        return run_id in _CONTROLS
+
+
+def pause_agent_run(run_id: str, task_id: str = "") -> bool:
+    with _LOCK:
+        ctrl = _CONTROLS.get(run_id)
+    if ctrl:
+        ctrl.pause_event.set()
+        emit_event(
+            run_id,
+            task_id,
+            0,
+            "status",
+            "收到人工暂停指令，正在保存完整对话检查点（可随时输入新指令从中断处继续）…",
+            {"pausing": True},
+        )
+        return True
+    return False
+
+
+def cancel_agent_run(run_id: str, task_id: str = "") -> bool:
     with _LOCK:
         ctrl = _CONTROLS.get(run_id)
     if ctrl:
         ctrl.cancel_event.set()
-        emit_event(run_id, "", 0, "status", "收到人工中止指令，正在安全停止 Agent…", {"cancelled": True})
+        emit_event(run_id, task_id, 0, "status", "收到人工中止指令，正在安全停止 Agent…", {"cancelled": True})
         return True
     return False
 
@@ -110,7 +133,7 @@ def emit_event(
     return event
 
 
-def list_events(run_id: str, after_id: int = 0, limit: int = 500) -> list[dict[str, Any]]:
+def list_events(run_id: str, after_id: int = 0, limit: int = 800) -> list[dict[str, Any]]:
     conn = get_conn()
     try:
         rows = conn.execute(
@@ -147,7 +170,7 @@ def list_events(run_id: str, after_id: int = 0, limit: int = 500) -> list[dict[s
 
 
 def subscribe(run_id: str) -> queue.Queue[dict[str, Any]]:
-    q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=500)
+    q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=800)
     with _LOCK:
         _SUBSCRIBERS.setdefault(run_id, []).append(q)
     return q

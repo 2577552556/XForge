@@ -9,6 +9,7 @@ import {
   statusTag,
 } from '../components/primitives.js';
 import { computeLiveSizing, defaultSizingConfig } from '../data/sizingEngine.js';
+import { renderTaskWorkspace } from './taskWorkspace.js';
 
 const MODE_LABELS = {
   onboarding_baseline: '① 校验 + 首次部署立基线',
@@ -703,6 +704,17 @@ function renderTaskSubnav(ctx, activeView) {
   const suites = ctx.data.evalithSuites || [];
   const customSuiteCount = suites.filter((s) => s.isCustom).length;
 
+  const primaryCta = activeView === 'tasks'
+    ? `<button type="button" class="btn btn-primary" data-task-view="create">${icon('play', 14)} 新建执行任务</button>`
+    : activeView === 'sandboxes'
+      ? `<button type="button" class="btn btn-primary" data-open-sandbox-form="new">${icon('plus', 14)} 拉起受管沙箱</button>`
+      : activeView === 'suites'
+        ? `<button type="button" class="btn btn-primary" data-open-suite-form="new">${icon('plus', 14)} 新建评测套件</button>`
+        : `
+          <button type="button" class="btn" data-open-campaign-form="new" data-campaign-trigger="tester_report">${icon('upload', 14)} 导入测试报告</button>
+          <button type="button" class="btn btn-primary" data-open-campaign-form="new" data-campaign-trigger="initial_onboarding">${icon('plus', 14)} 新建优化项目</button>
+        `;
+
   return `
     <div class="page-subnav">
       <div class="pill-tabs" role="tablist">
@@ -715,23 +727,12 @@ function renderTaskSubnav(ctx, activeView) {
         <button type="button" class="pill-tab ${activeView === 'sandboxes' ? 'active' : ''}" data-task-view="sandboxes">
           受管沙箱 <span class="tab-count">${runningSbxs.length}/${sandboxes.length}</span>
         </button>
-        <button type="button" class="pill-tab ${activeView === 'suites' || activeView === 'suite-form' ? 'active' : ''}" data-task-view="suites">
+        <button type="button" class="pill-tab ${activeView === 'suites' ? 'active' : ''}" data-task-view="suites">
           评测套件 <span class="tab-count">${suites.length}${customSuiteCount ? ` · ${customSuiteCount}自定义` : ''}</span>
         </button>
-        <button type="button" class="pill-tab ${activeView === 'create' ? 'active' : ''}" data-task-view="create">
-          ${icon('play', 13)} 新建任务
-        </button>
       </div>
-      <div class="flex-row">
-        <button type="button" class="btn" data-open-suite-form="new">
-          ${icon('plus', 14)} 新建评测套件
-        </button>
-        <button type="button" class="btn" data-open-campaign-form="new" data-campaign-trigger="tester_report">
-          ${icon('upload', 14)} 导入测试报告
-        </button>
-        <button type="button" class="btn btn-primary" data-open-campaign-form="new" data-campaign-trigger="initial_onboarding">
-          ${icon('plus', 14)} 新建优化项目
-        </button>
+      <div class="flex-row" style="gap:8px;">
+        ${primaryCta}
       </div>
     </div>
   `;
@@ -890,6 +891,10 @@ function renderCampaignOverview(ctx) {
     todo: { border: 'var(--c-border)', bg: 'var(--c-surface-2)', badge: '待开始', tone: 'neutral' },
   };
 
+  const campLatestTask = tasks.find((t) => t.campaign_id === camp.id && (t.status === 'running' || t.status === 'queued'))
+    || (latestCampD0 ? tasks.find((t) => t.id === latestCampD0.task_id) : null)
+    || tasks.find((t) => t.campaign_id === camp.id);
+
   return `
     <div class="page-body">
       <!-- 项目切换条 -->
@@ -904,6 +909,28 @@ function renderCampaignOverview(ctx) {
           `;
         }).join('')}
       </div>
+
+      ${campLatestTask && (d0Running || latestCampD0?.status === 'paused' || d0Ready || hasRunningRound) ? `
+        <div class="eng-section" style="margin-bottom:14px;border-color:${d0Ready ? 'rgba(16,185,129,0.45)' : 'var(--c-primary-20)'};background:${d0Ready ? 'rgba(16,185,129,0.05)' : 'rgba(37,99,235,0.04)'};">
+          <div class="eng-section-body flex-between flex-wrap" style="gap:10px;padding:11px 16px;">
+            <div class="flex-row flex-wrap" style="gap:8px;">
+              ${d0Running
+                ? statusTag(`Agent 实时运行中 · 第 ${latestCampD0.current_step || 0} 步`, 'navy', true)
+                : latestCampD0?.status === 'paused'
+                  ? statusTag(`Agent 已暂停 · 第 ${latestCampD0.current_step || 0} 步（可续跑）`, 'warning', false)
+                  : d0Ready
+                    ? statusTag('Day-0 Runner 已通过 L0–L2 验证', 'success', false)
+                    : statusTag('任务执行中', 'navy', true)}
+              <strong class="text-sm">${escapeHtml(campLatestTask.name)}</strong>
+              <span class="text-xs text-muted">${escapeHtml(latestCampD0?.validation_summary || campLatestTask.current_step || '')}</span>
+            </div>
+            <div class="flex-row" style="gap:6px;">
+              ${d0Ready && latestCampD0?.apply_dir ? `<button type="button" class="btn btn-sm btn-primary" data-promote-day0-run="${escapeHtml(latestCampD0.id)}">${icon('play', 12)} 使用此 Runner 继续部署</button>` : ''}
+              <button type="button" class="btn btn-sm ${d0Ready ? '' : 'btn-primary'}" data-open-task-detail="${escapeHtml(campLatestTask.id)}">进入全宽实时工作台 →</button>
+            </div>
+          </div>
+        </div>
+      ` : ''}
 
       <!-- 0. 端到端优化流程可视化图（Linear 极简精密风格） -->
       <div class="eng-section" style="margin-bottom:16px;">
@@ -1532,12 +1559,13 @@ function renderTaskQueue(ctx) {
     if (filter === 'done') return t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled';
     return true;
   });
-  const liveTask = tasks.find((t) => t.status === 'running' || t.status === 'queued') || tasks[0];
+  const liveTask = tasks.find((t) => t.status === 'running' || t.status === 'queued')
+    || tasks.find((t) => (ctx.data.day0Runs || []).some((r) => r.task_id === t.id && ['queued', 'running', 'paused'].includes(r.status)));
 
   return `
     <div class="page-body">
       ${liveTask ? `
-        <div class="eng-section" style="margin-bottom:16px;">
+        <div class="eng-section" style="margin-bottom:16px;border-color:var(--c-primary-20);">
           <div class="eng-section-head">
             <div class="flex-row" style="gap:8px;flex-wrap:wrap;">
               ${taskStatusTag(liveTask.status)}
@@ -1545,9 +1573,9 @@ function renderTaskQueue(ctx) {
               ${neutralTag(MODE_LABELS[liveTask.task_mode] || liveTask.task_mode)}
               ${verdictBadge(liveTask.verdict_status)}
             </div>
-            <div class="flex-row">
-              <button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(liveTask.id)}">查看实时日志</button>
-              ${liveTask.result_receipt_id ? `<button type="button" class="btn btn-sm btn-primary" data-goto-review="${escapeHtml(liveTask.result_receipt_id)}">去人工验收台</button>` : ''}
+            <div class="flex-row" style="gap:6px;">
+              <button type="button" class="btn btn-sm btn-primary" data-open-task-detail="${escapeHtml(liveTask.id)}">进入全宽实时工作台 →</button>
+              ${liveTask.result_receipt_id ? `<button type="button" class="btn btn-sm" data-goto-review="${escapeHtml(liveTask.result_receipt_id)}">去人工验收台</button>` : ''}
             </div>
           </div>
           <div class="eng-section-body">
@@ -1562,32 +1590,6 @@ function renderTaskQueue(ctx) {
                 </div>
               `).join('')}
             </div>
-            ${liveTask.error_message ? (() => {
-              const isDay0 = /Day-0|capabilities ERROR|does not support model_type|runner=NONE/i.test(`${liveTask.error_message || ''}\n${liveTask.log_text || ''}`);
-              const latestD0 = (ctx.data.day0Runs || []).find((r) => r.task_id === liveTask.id);
-              const d0Act = latestD0 && ['queued', 'running'].includes(latestD0.status);
-              const d0Step = d0Act ? ((latestD0.agent_trace || []).slice(-1)[0]?.title || '多 Agent 编写中') : '';
-              return `
-                <div class="flex-between flex-wrap" style="gap:10px;margin-top:12px;padding:10px 12px;border-radius:var(--r-md);background:${latestD0?.validation_ok ? 'rgba(16,185,129,0.08)' : 'var(--c-error-bg)'};border:1px solid ${latestD0?.validation_ok ? 'rgba(16,185,129,0.35)' : 'var(--c-error-border)'};">
-                  <div class="flex-row flex-wrap" style="gap:8px;">
-                    <span class="text-xs" style="color:${latestD0?.validation_ok ? 'var(--c-ink)' : 'var(--c-error-ink)'};font-weight:500;">
-                      ${latestD0?.validation_ok ? `Day-0 AI 已完成：${escapeHtml(latestD0.validation_summary || '校验通过')}` : `当前阻断：${escapeHtml(liveTask.error_message)}`}
-                    </span>
-                    ${latestD0 ? statusTag(
-                      d0Act ? `AI 编写中 #${latestD0.attempt_no} · ${d0Step}` : (latestD0.validation_ok ? `AI 已完成 #${latestD0.attempt_no} · 校验通过` : `AI #${latestD0.attempt_no} 待重试`),
-                      d0Act ? 'navy' : (latestD0.validation_ok ? 'success' : 'warning'),
-                      d0Act,
-                    ) : ''}
-                  </div>
-                  <div class="flex-row flex-wrap" style="gap:6px;">
-                    ${latestD0?.validation_ok && latestD0?.apply_dir ? `<button type="button" class="btn btn-sm btn-primary" data-promote-day0-run="${escapeHtml(latestD0.id)}">${icon('play', 12)} 使用此 Runner 继续部署立基线</button>` : ''}
-                    ${isDay0 ? `<button type="button" class="btn btn-sm ${latestD0?.validation_ok ? '' : 'btn-primary'}" data-open-day0-retry="${escapeHtml(liveTask.id)}">${icon('sparkles', 12)} ${latestD0 ? '再次触发 AI / 改提示词' : '触发 AI 编写 Runner'}</button>` : ''}
-                    ${latestD0 ? `<button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(liveTask.id)}">查看 Day-0 结果</button>` : ''}
-                    ${liveTask.campaign_id ? `<button type="button" class="btn btn-sm" data-jump-campaign="${escapeHtml(liveTask.campaign_id)}">所属项目</button>` : ''}
-                  </div>
-                </div>
-              `;
-            })() : ''}
           </div>
         </div>
       ` : ''}
@@ -1599,7 +1601,7 @@ function renderTaskQueue(ctx) {
               <button type="button" class="pill-tab ${filter === k ? 'active' : ''}" data-tf-tab="${k}">${l}</button>
             `).join('')}
           </div>
-          <button type="button" class="btn btn-primary btn-sm" data-task-view="create">${icon('play', 13)} 新建执行任务</button>
+          <span class="text-xs text-muted">点击任意任务名称即可进入全宽双栏实时工作台</span>
         </div>
         ${list.length === 0 ? emptyState({
           title: '暂无执行任务记录',
@@ -1613,7 +1615,7 @@ function renderTaskQueue(ctx) {
                   <th>任务名称 / 所属项目</th>
                   <th>阶段与套件</th>
                   <th>机器 / 卡槽</th>
-                  <th>状态与当前步骤</th>
+                  <th>状态与 Day-0 Agent</th>
                   <th>更新时间</th>
                   <th class="col-actions">操作</th>
                 </tr>
@@ -1621,11 +1623,26 @@ function renderTaskQueue(ctx) {
               <tbody>
                 ${list.map((t) => {
                   const camp = campaigns.find((c) => c.id === t.campaign_id);
-                  const isDay0 = t.status === 'failed' && /Day-0|capabilities ERROR|does not support model_type|runner=NONE/i.test(`${t.error_message || ''}\n${t.log_text || ''}`);
+                  const latestD0 = (ctx.data.day0Runs || [])
+                    .filter((r) => r.task_id === t.id)
+                    .sort((a, b) => (b.attempt_no || 0) - (a.attempt_no || 0))[0];
+                  const d0Tag = latestD0
+                    ? statusTag(
+                      ['queued', 'running'].includes(latestD0.status)
+                        ? `Agent 第${latestD0.current_step || 0}步`
+                        : latestD0.status === 'paused'
+                          ? '已暂停 · 可续跑'
+                          : latestD0.validation_ok
+                            ? `Day-0 通过 #${latestD0.attempt_no}`
+                            : `Day-0 #${latestD0.attempt_no}`,
+                      ['queued', 'running'].includes(latestD0.status) ? 'navy' : latestD0.validation_ok ? 'success' : 'warning',
+                      ['queued', 'running'].includes(latestD0.status),
+                    )
+                    : '';
                   return `
                     <tr>
                       <td>
-                        <div style="font-weight:600;">${escapeHtml(t.name)}</div>
+                        <button type="button" class="cell-primary-link" style="font-weight:600;text-align:left;" data-open-task-detail="${escapeHtml(t.id)}">${escapeHtml(t.name)}</button>
                         <div class="text-xs text-subtle font-mono">
                           ${escapeHtml(t.id)}${camp ? ` · <button type="button" class="cell-primary-link text-xs" style="font-weight:500;" data-jump-campaign="${escapeHtml(camp.id)}">项目：${escapeHtml(camp.name)}</button>` : ''}
                         </div>
@@ -1636,16 +1653,14 @@ function renderTaskQueue(ctx) {
                       </td>
                       <td class="font-mono text-xs">${escapeHtml(t.machine_name || t.machine_id)} · GPU ${escapeHtml(t.gpu_indices || '0')}</td>
                       <td>
-                        <div class="flex-row" style="gap:6px;">${taskStatusTag(t.status)} ${verdictBadge(t.verdict_status)}</div>
+                        <div class="flex-row flex-wrap" style="gap:5px;">${taskStatusTag(t.status)} ${d0Tag} ${verdictBadge(t.verdict_status)}</div>
                         <div class="text-xs text-muted" style="margin-top:2px;">${escapeHtml(t.current_step || '')}</div>
                       </td>
                       <td class="font-mono text-xs text-subtle">${fmtDate(t.updated_at)}</td>
                       <td class="col-actions">
                         <div class="flex-row" style="justify-content:flex-end;gap:4px;">
-                          <button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(t.id)}">日志</button>
-                          ${isDay0 ? `<button type="button" class="btn btn-sm btn-primary" data-open-day0-retry="${escapeHtml(t.id)}">${icon('sparkles', 12)} AI 编写</button>` : ''}
-                          ${t.status === 'failed' && !isDay0 ? `<button type="button" class="btn btn-sm" data-retry-task="${escapeHtml(t.id)}">重跑</button>` : ''}
-                          ${t.result_receipt_id ? `<button type="button" class="btn btn-sm btn-primary" data-goto-review="${escapeHtml(t.result_receipt_id)}">验收</button>` : ''}
+                          <button type="button" class="btn btn-sm btn-primary" data-open-task-detail="${escapeHtml(t.id)}">工作台</button>
+                          ${t.result_receipt_id ? `<button type="button" class="btn btn-sm" data-goto-review="${escapeHtml(t.result_receipt_id)}">验收</button>` : ''}
                           ${t.status === 'running' || t.status === 'queued' ? `<button type="button" class="btn btn-sm" data-cancel-task="${escapeHtml(t.id)}">取消</button>` : ''}
                           <button type="button" class="btn btn-sm" style="color:var(--c-error);" data-confirm-delete="task:${escapeHtml(t.id)}" data-delete-label="${escapeHtml(t.name)}">${icon('trash', 12)}</button>
                         </div>
@@ -3395,25 +3410,28 @@ function renderSuiteFormSubpage(ctx) {
 
 export function renderTasks(ctx) {
   const activeView = ctx.ui.taskView || 'campaigns';
+  const isFullSubpage = ['task-detail', 'create', 'campaign-form', 'competitor-form', 'round-form', 'suite-form'].includes(activeView);
   return `
-    ${renderTaskSubnav(ctx, activeView)}
-    ${activeView === 'create'
-      ? renderTaskCreateSubpage(ctx)
-      : activeView === 'campaign-form'
-        ? renderCampaignFormSubpage(ctx)
-        : activeView === 'competitor-form'
-          ? renderCompetitorFormSubpage(ctx)
-          : activeView === 'round-form'
-            ? renderRoundFormSubpage(ctx)
-            : activeView === 'suite-form'
-              ? renderSuiteFormSubpage(ctx)
-              : activeView === 'suites'
-                ? renderSuitesTab(ctx)
-                : activeView === 'tasks'
-                  ? renderTaskQueue(ctx)
-                  : activeView === 'sandboxes'
-                    ? renderSandboxesTab(ctx)
-                    : renderCampaignOverview(ctx)}
+    ${isFullSubpage ? '' : renderTaskSubnav(ctx, activeView)}
+    ${activeView === 'task-detail'
+      ? `<div class="page-body">${renderTaskWorkspace(ctx)}</div>`
+      : activeView === 'create'
+        ? renderTaskCreateSubpage(ctx)
+        : activeView === 'campaign-form'
+          ? renderCampaignFormSubpage(ctx)
+          : activeView === 'competitor-form'
+            ? renderCompetitorFormSubpage(ctx)
+            : activeView === 'round-form'
+              ? renderRoundFormSubpage(ctx)
+              : activeView === 'suite-form'
+                ? renderSuiteFormSubpage(ctx)
+                : activeView === 'suites'
+                  ? renderSuitesTab(ctx)
+                  : activeView === 'tasks'
+                    ? renderTaskQueue(ctx)
+                    : activeView === 'sandboxes'
+                      ? renderSandboxesTab(ctx)
+                      : renderCampaignOverview(ctx)}
   `;
 }
 

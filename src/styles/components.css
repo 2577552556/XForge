@@ -1252,13 +1252,15 @@
 }
 
 .drawer-footer {
-  height: 56px;
+  min-height: 56px;
+  height: auto;
   padding: 12px 20px;
   border-top: 1px solid var(--c-border);
   background: var(--c-surface);
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
   flex-shrink: 0;
 }
@@ -1456,7 +1458,7 @@
 
 /* ── Structured Form Sections, Grids & Wide Drawer (v4.0) ── */
 .drawer-panel.drawer-xl {
-  width: min(780px, 94vw);
+  width: min(1080px, 94vw);
 }
 
 .field-group .select-ctrl {
@@ -2087,9 +2089,43 @@
 .agent-steer-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 8px 10px;
   border-radius: var(--r-md);
   background: var(--c-surface-tray);
   border: 1px solid var(--c-primary-20);
+}
+
+/* ── Full-Width Dual-Pane Task & Agent Workspace ── */
+.eng-ws-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.75fr) minmax(320px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 1040px) {
+  .eng-ws-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.eng-ws-timeline {
+  min-height: 440px;
+  max-height: calc(100vh - 360px);
+}
+
+.eng-ws-ctx-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--c-border-subtle);
+  overflow: hidden;
+}
+
+.eng-ws-ctx-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
 }

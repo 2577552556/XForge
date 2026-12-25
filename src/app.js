@@ -212,11 +212,14 @@ function appendAgentEventToDom(runId, ev) {
 }
 
 async function syncDay0EventStream() {
-  if (ctx.ui.drawer?.type !== 'task-detail') {
+  const isFullWs = ctx.ui.route === 'tasks' && ctx.ui.taskView === 'task-detail' && Boolean(ctx.ui.activeTaskId);
+  const isDrawer = ctx.ui.drawer?.type === 'task-detail';
+  if (!isFullWs && !isDrawer) {
     stopDay0EventStream();
     return;
   }
-  const t = (ctx.data.tasks || []).find((x) => x.id === ctx.ui.drawer.id);
+  const taskId = isFullWs ? ctx.ui.activeTaskId : ctx.ui.drawer.id;
+  const t = (ctx.data.tasks || []).find((x) => x.id === taskId);
   if (!t) {
     stopDay0EventStream();
     return;
@@ -224,8 +227,9 @@ async function syncDay0EventStream() {
   const runs = (ctx.data.day0Runs || [])
     .filter((r) => r.task_id === t.id)
     .sort((a, b) => (b.attempt_no || 0) - (a.attempt_no || 0));
-  const activeRunId = ctx.ui.drawer.day0RunId && runs.some((r) => r.id === ctx.ui.drawer.day0RunId)
-    ? ctx.ui.drawer.day0RunId
+  const wantedRunId = isFullWs ? ctx.ui.activeDay0RunId : ctx.ui.drawer?.day0RunId;
+  const activeRunId = wantedRunId && runs.some((r) => r.id === wantedRunId)
+    ? wantedRunId
     : runs[0]?.id;
   const activeRun = runs.find((r) => r.id === activeRunId);
   if (!activeRun) {
@@ -242,7 +246,8 @@ async function syncDay0EventStream() {
       try {
         const evs = await api.getDay0Events(runId, 0);
         ctx.ui.agentEventsByRun[runId] = evs || [];
-        if (ctx.ui.drawer?.type === 'task-detail') renderOverlays(ctx);
+        if (ctx.ui.route === 'tasks' && ctx.ui.taskView === 'task-detail') renderPage();
+        else if (ctx.ui.drawer?.type === 'task-detail') renderOverlays(ctx);
       } catch { /* ignore */ }
     }
     return;
@@ -261,13 +266,12 @@ async function syncDay0EventStream() {
     try {
       const ev = JSON.parse(msg.data);
       appendAgentEventToDom(runId, ev);
-      if (ev.event_type === 'done') {
+      if (ev.event_type === 'done' || ev.event_type === 'paused') {
         stopDay0EventStream();
         reloadBootstrap(true).then(() => {
-          if (ctx.ui.drawer?.type === 'task-detail') {
-            renderOverlays(ctx);
-            syncDay0EventStream();
-          }
+          if (ctx.ui.route === 'tasks' && ctx.ui.taskView === 'task-detail') renderPage();
+          else if (ctx.ui.drawer?.type === 'task-detail') renderOverlays(ctx);
+          syncDay0EventStream();
         }).catch(() => {});
       }
     } catch { /* ignore */ }
@@ -275,12 +279,13 @@ async function syncDay0EventStream() {
   es.addEventListener('end', () => {
     stopDay0EventStream();
     reloadBootstrap(true).then(() => {
-      if (ctx.ui.drawer?.type === 'task-detail') renderOverlays(ctx);
+      if (ctx.ui.route === 'tasks' && ctx.ui.taskView === 'task-detail') renderPage();
+      else if (ctx.ui.drawer?.type === 'task-detail') renderOverlays(ctx);
     }).catch(() => {});
   });
   es.onerror = () => {
-    // Allow browser auto-reconnect while running; stop if drawer closed
-    if (ctx.ui.drawer?.type !== 'task-detail') stopDay0EventStream();
+    const stillOpen = (ctx.ui.route === 'tasks' && ctx.ui.taskView === 'task-detail') || ctx.ui.drawer?.type === 'task-detail';
+    if (!stillOpen) stopDay0EventStream();
   };
 }
 
@@ -465,7 +470,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-pick-sizing-tier],[data-pick-sizing],[data-toggle-sizing],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-open-suite-form],[data-suite-template],[data-suite-pick],[data-suite-toggle-gate],[data-suite-add-gate],[data-suite-remove-gate],[data-suite-cgate-pick],[data-suite-add-scenario],[data-suite-remove-scenario],[data-suite-sc-pick],[data-suite-toggle-agent-trace],[data-submit-suite],[data-delete-suite],[data-use-suite-for-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-select-day0-attempt],[data-promote-day0-run],[data-cancel-day0-run],[data-send-day0-steer],[data-open-day0-retry],[data-pick-day0-model],[data-day0-quick-feedback],[data-day0-rerender-prompt],[data-submit-day0-retry],[data-open-day0-prompt],[data-submit-day0-prompt],[data-jump-day0-round],[data-jump-task-issue],[data-retry-task],[data-jump-campaign],[data-jump-components],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-pick-sizing-tier],[data-pick-sizing],[data-toggle-sizing],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-open-suite-form],[data-suite-template],[data-suite-pick],[data-suite-toggle-gate],[data-suite-add-gate],[data-suite-remove-gate],[data-suite-cgate-pick],[data-suite-add-scenario],[data-suite-remove-scenario],[data-suite-sc-pick],[data-suite-toggle-agent-trace],[data-submit-suite],[data-delete-suite],[data-use-suite-for-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-close-task-workspace],[data-ws-tab],[data-ws-ev-filter],[data-select-ws-day0],[data-ws-pick-file],[data-ws-open-file],[data-select-day0-attempt],[data-promote-day0-run],[data-pause-day0-run],[data-resume-day0-run],[data-resume-cfg-effort],[data-resume-cfg-ctx],[data-resume-cfg-steps],[data-cancel-day0-run],[data-send-day0-steer],[data-open-day0-retry],[data-pick-day0-model],[data-pick-day0-cfg],[data-role-pick-primary],[data-role-pick-fallback],[data-role-pick-cfg],[data-day0-quick-feedback],[data-day0-rerender-prompt],[data-submit-day0-retry],[data-open-day0-prompt],[data-submit-day0-prompt],[data-jump-day0-round],[data-jump-task-issue],[data-retry-task],[data-jump-campaign],[data-jump-components],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -1764,7 +1769,146 @@ document.addEventListener('click', async (e) => {
       renderPage();
       return;
     }
-    if (el.dataset.openTaskDetail) { ctx.ui.drawer = { type: 'task-detail', id: el.dataset.openTaskDetail }; renderOverlays(ctx); syncDay0EventStream(); return; }
+    if (el.dataset.openTaskDetail) {
+      ctx.ui.drawer = null;
+      ctx.ui.taskWsReturnView = ctx.ui.taskView && ctx.ui.taskView !== 'task-detail' ? ctx.ui.taskView : 'tasks';
+      ctx.ui.activeTaskId = el.dataset.openTaskDetail;
+      ctx.ui.activeDay0RunId = null;
+      ctx.ui.taskWsTab = null;
+      ctx.ui.taskWsEvFilter = 'all';
+      ctx.ui.resumeDraft = null;
+      ctx.ui.taskView = 'task-detail';
+      if (ctx.ui.route !== 'tasks') {
+        navigate('tasks');
+      } else {
+        renderPage();
+      }
+      renderOverlays(ctx);
+      syncDay0EventStream();
+      return;
+    }
+    if (el.dataset.closeTaskWorkspace) {
+      stopDay0EventStream();
+      ctx.ui.taskView = ctx.ui.taskWsReturnView || 'tasks';
+      renderPage();
+      return;
+    }
+    if (el.dataset.wsTab) {
+      ctx.ui.taskWsTab = el.dataset.wsTab;
+      renderPage();
+      return;
+    }
+    if (el.dataset.wsEvFilter) {
+      ctx.ui.taskWsEvFilter = el.dataset.wsEvFilter;
+      renderPage();
+      return;
+    }
+    if (el.dataset.selectWsDay0) {
+      ctx.ui.activeDay0RunId = el.dataset.selectWsDay0;
+      ctx.ui.resumeDraft = null;
+      renderPage();
+      syncDay0EventStream();
+      return;
+    }
+    if (el.dataset.wsPickFile) {
+      ctx.ui.taskWsFile = el.dataset.wsPickFile;
+      renderPage();
+      return;
+    }
+    if (el.dataset.wsOpenFile) {
+      ctx.ui.taskWsFile = el.dataset.wsOpenFile;
+      ctx.ui.taskWsTab = 'code';
+      renderPage();
+      return;
+    }
+    if (el.dataset.resumeCfgEffort) {
+      ctx.ui.resumeDraft = ctx.ui.resumeDraft || {};
+      ctx.ui.resumeDraft.reasoning_effort = el.dataset.resumeCfgEffort;
+      renderPage();
+      return;
+    }
+    if (el.dataset.resumeCfgCtx) {
+      ctx.ui.resumeDraft = ctx.ui.resumeDraft || {};
+      ctx.ui.resumeDraft.max_context_tokens = Number(el.dataset.resumeCfgCtx);
+      renderPage();
+      return;
+    }
+    if (el.dataset.resumeCfgSteps !== undefined) {
+      ctx.ui.resumeDraft = ctx.ui.resumeDraft || {};
+      ctx.ui.resumeDraft.max_steps = Number(el.dataset.resumeCfgSteps);
+      renderPage();
+      return;
+    }
+    if (el.dataset.pauseDay0Run) {
+      const rid = el.dataset.pauseDay0Run;
+      await api.pauseDay0Run(rid);
+      showToast('已发送暂停指令，正在保存完整上下文检查点…', 'warning');
+      return;
+    }
+    if (el.dataset.resumeDay0Run) {
+      const rid = el.dataset.resumeDay0Run;
+      const ta = document.querySelector(`[data-resume-instruction="${CSS.escape(rid)}"]`);
+      const inst = (ta?.value || '').trim();
+      const rd = ctx.ui.resumeDraft || {};
+      await api.resumeDay0Run(rid, {
+        instruction: inst,
+        runtime_config: {
+          reasoning_effort: rd.reasoning_effort || 'medium',
+          max_context_tokens: Number(rd.max_context_tokens || 200000),
+          max_steps: Number(rd.max_steps ?? 0),
+        },
+      });
+      if (ctx.ui.resumeDraft) ctx.ui.resumeDraft.instruction = '';
+      await reloadBootstrap(true);
+      renderPage();
+      syncDay0EventStream();
+      showToast('已从中断处无缝恢复 Agent 执行', 'success');
+      return;
+    }
+    if (el.dataset.pickDay0Cfg && ctx.ui.drawer?.type === 'day0-retry') {
+      const [k, v] = el.dataset.pickDay0Cfg.split(':');
+      ctx.ui.drawer.form[k] = (k === 'max_context_tokens' || k === 'max_steps') ? Number(v) : v;
+      renderOverlays(ctx);
+      return;
+    }
+    if (el.dataset.rolePickPrimary) {
+      const [rk, mid] = el.dataset.rolePickPrimary.split('|');
+      const role = (ctx.data.roleBindings || []).find((r) => r.role_key === rk) || {};
+      await api.updateRoleBinding(rk, {
+        primary_model_id: mid || null,
+        fallback_model_id: role.fallback_model_id || null,
+      });
+      await reloadBootstrap(true);
+      renderPage();
+      showToast('已更新 Agent 角色主模型绑定', 'success');
+      return;
+    }
+    if (el.dataset.rolePickFallback) {
+      const [rk, mid] = el.dataset.rolePickFallback.split('|');
+      const role = (ctx.data.roleBindings || []).find((r) => r.role_key === rk) || {};
+      await api.updateRoleBinding(rk, {
+        primary_model_id: role.primary_model_id || null,
+        fallback_model_id: mid || null,
+      });
+      await reloadBootstrap(true);
+      renderPage();
+      showToast('已更新 Agent 角色备用模型绑定', 'success');
+      return;
+    }
+    if (el.dataset.rolePickCfg) {
+      const [rk, k, v] = el.dataset.rolePickCfg.split('|');
+      const role = (ctx.data.roleBindings || []).find((r) => r.role_key === rk) || {};
+      const val = (k === 'max_context_tokens' || k === 'max_steps') ? Number(v) : v;
+      await api.updateRoleBinding(rk, {
+        primary_model_id: role.primary_model_id || null,
+        fallback_model_id: role.fallback_model_id || null,
+        runtime_config: { ...(role.runtime_config || {}), [k]: val },
+      });
+      await reloadBootstrap(true);
+      renderPage();
+      showToast('已保存 Agent 角色默认运行参数', 'success');
+      return;
+    }
     if (el.dataset.selectDay0Attempt && ctx.ui.drawer?.type === 'task-detail') {
       ctx.ui.drawer.day0RunId = el.dataset.selectDay0Attempt;
       renderOverlays(ctx);
@@ -1850,10 +1994,19 @@ document.addEventListener('click', async (e) => {
         user_feedback: f.user_feedback || '',
         auto_apply: f.auto_apply !== false,
         save_as_default_prompt: Boolean(f.save_as_default_prompt),
+        runtime_config: {
+          reasoning_effort: f.reasoning_effort || 'medium',
+          max_context_tokens: Number(f.max_context_tokens || 200000),
+          max_steps: Number(f.max_steps ?? 0),
+        },
       });
-      ctx.ui.drawer = { type: 'task-detail', id: tid, day0RunId: created.id };
+      ctx.ui.drawer = null;
+      ctx.ui.activeTaskId = tid;
+      ctx.ui.activeDay0RunId = created.id;
+      ctx.ui.taskView = 'task-detail';
       await reloadBootstrap(true);
       renderOverlays(ctx);
+      renderPage();
       syncDay0EventStream();
       showToast(
         created.status === 'needs_model'

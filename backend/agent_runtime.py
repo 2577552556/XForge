@@ -1,22 +1,22 @@
 """True Tool-Use ReAct Agent Runtime for XForge.
 
-Replaces one-shot blind prompt pipelines with a real tool-calling engineering loop:
-  - Streams LLM thinking/content/tool_calls (supports OpenAI-compatible + DeepSeek reasoning models)
-  - Gives the Agent real, sandboxed target-machine tools:
-      list_files, read_file, grep_search, write_file, edit_file,
-      register_capability, run_container_python, verify_ladder, finish_task
-  - Emits structured live events (thinking, tool_call, tool_result, file_diff, gate_check, done)
-    to `agent_events` for real-time SSE streaming in the XForge UI
-  - Supports mid-run user steering (`steer_agent_run`) and instant cancellation (`cancel_agent_run`)
-  - Enforces hard verification gates (L0 syntax+capabilities, L1 container import+interface)
-    before allowing `finish_task`.
+Upgraded capabilities:
+  - Unlimited iterations by default (`max_steps = 0`); if user sets N > 0, safely pauses at N steps
+  - Instant Pause / Cancel mid-stream with atomic message-boundary checkpointing (`messages_json`,
+    `toolbox_state_json`, `current_step`, `total_tokens_est`)
+  - Seamless Resume from interruption with new user instruction and optional hot-updated
+    runtime config (model, reasoning_effort, max_context_tokens, max_steps) on the same SSE timeline
+  - Configurable Reasoning Effort (`auto | low | medium | high | max`) with protocol passthrough,
+    automatic 400 fallback stripping, and coordinated system prompt guidance
+  - Configurable Max Context Window (default 200,000 tokens = 200K+) with live token budget
+    tracking and automatic staged compaction at 85% watermark
+  - Sandboxed target-machine tools & L0 -> L1 -> L2 verification ladder
 """
 from __future__ import annotations
 
 import base64
 import difflib
 import json
-import re
 import shlex
 import time
 from pathlib import Path
@@ -25,17 +25,84 @@ from typing import Any
 import httpx
 
 from .agent_events import (
+    _RunControl,
     emit_event,
     pop_steer_messages,
     register_run_control,
     unregister_run_control,
 )
+from .db import get_conn, utc_now
 from .prober import _run_remote_or_local
 
 PROTECTED_CORE_FILES = {
     "worker/xengine_worker/models/__init__.py",
     "worker/xengine_worker/capabilities.py",
 }
+
+DEFAULT_RUNTIME_CONFIG: dict[str, Any] = {
+    "max_steps": 0,                 # 0 = 无限制（推荐默认），用户可随时手动暂停并输入新指令续跑
+    "reasoning_effort": "medium",   # auto | low | medium | high | max
+    "max_context_tokens": 200000,   # 默认 200K Agent 级上下文预算
+    "max_output_tokens": 16384,     # 单步最大输出 token
+    "temperature": 0.2,
+    "context_compact_ratio": 0.85,
+}
+
+
+def merge_runtime_config(*layers: dict[str, Any] | str | None) -> dict[str, Any]:
+    cfg = dict(DEFAULT_RUNTIME_CONFIG)
+    for layer in layers:
+        if not layer:
+            continue
+        obj = layer
+        if isinstance(layer, str):
+            try:
+                obj = json.loads(layer)
+            except Exception:
+                continue
+        if not isinstance(obj, dict):
+            continue
+        for k, v in obj.items():
+            if v is None or v == "":
+                continue
+            if k == "max_steps":
+                try:
+                    cfg[k] = max(0, int(v))
+                except Exception:
+                    pass
+            elif k in ("max_context_tokens", "max_output_tokens"):
+                try:
+                    val = int(v)
+                    if val > 0:
+                        cfg[k] = val
+                except Exception:
+                    pass
+            elif k == "temperature":
+                try:
+                    cfg[k] = max(0.0, min(1.5, float(v)))
+                except Exception:
+                    pass
+            elif k == "reasoning_effort":
+                eff = str(v).strip().lower()
+                if eff in ("auto", "low", "medium", "high", "max"):
+                    cfg[k] = eff
+            elif k == "context_compact_ratio":
+                try:
+                    cfg[k] = max(0.5, min(0.95, float(v)))
+                except Exception:
+                    pass
+    return cfg
+
+
+def _reasoning_guidance(effort: str) -> str:
+    if effort == "low":
+        return "【思考强度：低】请保持极度精炼的思考，快速定位关键接口并立即修改验证，避免冗长推演。"
+    if effort == "high":
+        return "【思考强度：高】请深入审计模型 config.json、safetensors 张量命名、量化反量化、shape/dtype 与边界条件，充分验证后再结单。"
+    if effort == "max":
+        return "【思考强度：极限】请进行最全面严谨的系统级推演与逐层核验，不放过任何潜在运行时/精度/显存边界隐患。"
+    return "【思考强度：标准】先查明真实接口与权重结构再编码，保持推理清晰高效。"
+
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -208,6 +275,110 @@ def _truncate(text: str, limit: int = 4000) -> str:
     return text[:head] + f"\n... [truncated {len(text) - limit} chars] ...\n" + text[-tail:]
 
 
+def estimate_text_tokens(text: str) -> int:
+    if not text:
+        return 0
+    ascii_cnt = sum(1 for c in text if ord(c) < 128)
+    non_ascii = len(text) - ascii_cnt
+    return int(ascii_cnt / 3.8 + non_ascii / 1.5) + 4
+
+
+def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    total = 1800  # TOOL_SCHEMAS baseline
+    for m in messages:
+        total += 12
+        if m.get("content"):
+            total += estimate_text_tokens(str(m["content"]))
+        if m.get("reasoning_content"):
+            total += estimate_text_tokens(str(m["reasoning_content"]))
+        if m.get("tool_calls"):
+            total += estimate_text_tokens(json.dumps(m["tool_calls"], ensure_ascii=False))
+    return total
+
+
+def compact_messages_if_needed(
+    *,
+    messages: list[dict[str, Any]],
+    max_context_tokens: int,
+    max_output_tokens: int,
+    compact_ratio: float,
+    run_id: str,
+    task_id: str,
+    step_no: int,
+) -> tuple[int, bool]:
+    """Ensure conversation stays within configured context budget (default 200K+) without breaking tool pairs."""
+    input_budget = max(16384, int(max_context_tokens) - int(max_output_tokens))
+    threshold = int(input_budget * compact_ratio)
+    est = estimate_messages_tokens(messages)
+    if est < threshold:
+        return est, False
+
+    before = est
+    keep_tail = 6
+    safe_end = max(2, len(messages) - keep_tail)
+    # Align safe_end so we never split an assistant(tool_calls) -> tool* group
+    while safe_end > 2 and messages[safe_end].get("role") == "tool":
+        safe_end -= 1
+
+    # Stage 1: Strip old reasoning_content outside tail
+    for i in range(2, safe_end):
+        if messages[i].get("reasoning_content"):
+            messages[i].pop("reasoning_content", None)
+
+    est = estimate_messages_tokens(messages)
+    if est >= threshold:
+        # Stage 2: Compact long old tool outputs
+        for i in range(2, safe_end):
+            if messages[i].get("role") == "tool":
+                c = str(messages[i].get("content") or "")
+                if len(c) > 900:
+                    messages[i]["content"] = (
+                        f"[上下文自动折叠：原工具输出 {len(c)} 字符]\n"
+                        f"{c[:280]}\n...\n{c[-220:]}"
+                    )
+        est = estimate_messages_tokens(messages)
+
+    if est >= threshold and safe_end > 4:
+        # Stage 3: Drop middle turns while preserving system[0], initial_user[1], and tail
+        dropped = safe_end - 2
+        summary_msg = {
+            "role": "user",
+            "content": (
+                f"[系统上下文压缩提示] 为保持对话在最高上下文预算（{max_context_tokens:,} tokens）内，"
+                f"已自动折叠早期 {dropped} 条历史探索消息。请基于当前工作区真实文件与近期验证结果继续推进。"
+            ),
+        }
+        messages[2:safe_end] = [summary_msg]
+        est = estimate_messages_tokens(messages)
+
+    emit_event(
+        run_id,
+        task_id,
+        step_no,
+        "status",
+        f"触发上下文自动压缩：{before:,} → {est:,} tokens（预算上限 {max_context_tokens:,}）",
+        {"before_tokens": before, "after_tokens": est, "max_context_tokens": max_context_tokens},
+    )
+    return est, True
+
+
+def sanitize_messages_tail(messages: list[dict[str, Any]]) -> None:
+    """Guarantee messages ends at a valid OpenAI/Anthropic boundary (no dangling tool_calls)."""
+    if not messages:
+        return
+    last = messages[-1]
+    if last.get("role") == "assistant" and last.get("tool_calls"):
+        for tc in last["tool_calls"]:
+            tc_id = tc.get("id") or "call_interrupted"
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": "[上次运行在此处被手动暂停，该工具调用未执行]",
+                }
+            )
+
+
 class TargetWorkspaceToolbox:
     """Sandboxed target-machine engineering tools bound to one isolated XEngine workspace."""
 
@@ -224,6 +395,7 @@ class TargetWorkspaceToolbox:
         model_type: str,
         world_size: int,
         gpu_indices: str,
+        restored_state: dict[str, Any] | None = None,
     ) -> None:
         self.run_id = run_id
         self.task_id = task_id
@@ -237,13 +409,24 @@ class TargetWorkspaceToolbox:
         self.world_size = int(world_size or 1)
         self.gpu_indices = (gpu_indices or "0").strip()
 
-        self.touched_files: dict[str, str] = {}
-        self.cap_entry: str = ""
-        self.gate_state: dict[str, dict[str, Any]] = {}
-        self.last_validation_log: str = ""
-        self.last_validation_summary: str = ""
-        self.last_validation_ok: bool | None = None
+        st = restored_state or {}
+        self.touched_files: dict[str, str] = dict(st.get("touched_files") or {})
+        self.cap_entry: str = str(st.get("cap_entry") or "")
+        self.gate_state: dict[str, dict[str, Any]] = dict(st.get("gate_state") or {})
+        self.last_validation_log: str = str(st.get("last_validation_log") or "")
+        self.last_validation_summary: str = str(st.get("last_validation_summary") or "")
+        self.last_validation_ok: bool | None = st.get("last_validation_ok")
         self.finished_summary: str = ""
+
+    def export_state(self) -> dict[str, Any]:
+        return {
+            "touched_files": self.touched_files,
+            "cap_entry": self.cap_entry,
+            "gate_state": self.gate_state,
+            "last_validation_log": self.last_validation_log[-4000:],
+            "last_validation_summary": self.last_validation_summary,
+            "last_validation_ok": self.last_validation_ok,
+        }
 
     def _exec(self, cmd: str, timeout_s: int = 45) -> tuple[bool, str, str]:
         return _run_remote_or_local(self.machine, cmd, timeout_s=timeout_s)
@@ -342,9 +525,9 @@ class TargetWorkspaceToolbox:
                 n=2,
             )
         )
-        diff_txt = "\n".join(diff_lines[:180])
-        if len(diff_lines) > 180:
-            diff_txt += f"\n... (+{len(diff_lines) - 180} more diff lines)"
+        diff_txt = "\n".join(diff_lines[:220])
+        if len(diff_lines) > 220:
+            diff_txt += f"\n... (+{len(diff_lines) - 220} more diff lines)"
         emit_event(
             self.run_id,
             self.task_id,
@@ -446,6 +629,7 @@ class TargetWorkspaceToolbox:
             f"{gpu_flag}"
             f"-v {shlex.quote(self.xengine_dir + '/worker')}:/opt/xengine/worker:ro "
             f"-e PYTHONPATH=/opt/xengine/worker "
+            f"-e FLASHINFER_WORKSPACE_BASE=/tmp/flashinfer_cache "
             f"{model_mount}"
             f"{shlex.quote(self.image_uri)} -c {shlex.quote(runner_snippet)}"
         )
@@ -461,7 +645,6 @@ class TargetWorkspaceToolbox:
         target_lvl = level if level in ("L0", "L1", "L2") else "L1"
         logs: list[str] = []
 
-        # L0: py_compile + capabilities --json
         py_files = [
             f"{self.xengine_dir}/{rel}"
             for rel in self.touched_files
@@ -489,6 +672,7 @@ class TargetWorkspaceToolbox:
             f"docker run --rm --entrypoint python3 "
             f"-v {shlex.quote(self.xengine_dir + '/worker')}:/opt/xengine/worker:ro "
             f"-e PYTHONPATH=/opt/xengine/worker "
+            f"-e FLASHINFER_WORKSPACE_BASE=/tmp/flashinfer_cache "
             f"-v {shlex.quote(self.model_dir)}:/model:ro "
             f"{shlex.quote(self.image_uri)} "
             f"-m xengine_worker.capabilities --model-dir /model "
@@ -514,7 +698,6 @@ class TargetWorkspaceToolbox:
         if target_lvl == "L0":
             return True, f"L0 通过：Runner={rcls}\n" + "\n".join(logs)
 
-        # L1: Real container import + StepRunner interface & __init__ signature check
         imp_code = (
             "import inspect, xengine_worker.models as m\n"
             "from xengine_worker.models import instantiate_step_runner\n"
@@ -541,7 +724,6 @@ class TargetWorkspaceToolbox:
         if target_lvl == "L1":
             return True, f"L0+L1 全部通过（Runner={rcls}）\n" + "\n".join(logs)
 
-        # L2: Model weights inspection + config/safetensors sanity inside container
         l2_code = (
             "import json, pathlib\n"
             "m = pathlib.Path('/model')\n"
@@ -582,6 +764,50 @@ class TargetWorkspaceToolbox:
         )
 
 
+def _checkpoint_run(
+    run_id: str,
+    messages: list[dict[str, Any]],
+    toolbox: TargetWorkspaceToolbox,
+    trace: list[dict[str, Any]],
+    step_no: int,
+    tokens_est: int,
+    runtime_cfg: dict[str, Any],
+) -> None:
+    generated_files = [{"path": k, "content": v} for k, v in toolbox.touched_files.items()]
+    conn = get_conn()
+    try:
+        conn.execute(
+            """
+            UPDATE day0_runs
+            SET messages_json = ?, toolbox_state_json = ?, runtime_config_json = ?,
+                current_step = ?, total_tokens_est = ?,
+                generated_files_json = ?, apply_dir = ?, applied = ?,
+                validation_ok = ?, validation_summary = ?, validation_log = ?,
+                agent_trace_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                json.dumps(messages, ensure_ascii=False),
+                json.dumps(toolbox.export_state(), ensure_ascii=False),
+                json.dumps(runtime_cfg, ensure_ascii=False),
+                int(step_no),
+                int(tokens_est),
+                json.dumps(generated_files, ensure_ascii=False),
+                toolbox.xengine_dir,
+                1 if generated_files else 0,
+                None if toolbox.last_validation_ok is None else (1 if toolbox.last_validation_ok else 0),
+                toolbox.last_validation_summary,
+                toolbox.last_validation_log,
+                json.dumps(trace, ensure_ascii=False),
+                utc_now(),
+                run_id,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _stream_openai_turn(
     *,
     provider: dict[str, Any],
@@ -591,9 +817,10 @@ def _stream_openai_turn(
     run_id: str,
     task_id: str,
     step_no: int,
-    max_tokens: int = 16384,
+    runtime_cfg: dict[str, Any],
+    ctrl: _RunControl,
 ) -> tuple[bool, dict[str, Any], str]:
-    """Stream one OpenAI-compatible chat/completions turn with tool calling & live thinking updates."""
+    """Stream one OpenAI-compatible turn with reasoning_effort passthrough, instant pause/cancel & 400 fallback."""
     base_url = (provider.get("base_url") or "").rstrip("/")
     api_key = provider.get("api_key") or ""
     proxy_url = (provider.get("proxy_url") or "").strip()
@@ -607,32 +834,50 @@ def _stream_openai_turn(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    payload: dict[str, Any] = {
-        "model": model_id,
-        "messages": messages,
-        "tools": tools,
-        "tool_choice": "auto",
-        "temperature": 0.2,
-        "max_tokens": max_tokens,
-        "stream": True,
-    }
+    effort = str(runtime_cfg.get("reasoning_effort") or "medium").lower()
+    max_out = int(runtime_cfg.get("max_output_tokens") or 16384)
+    temp = float(runtime_cfg.get("temperature") if runtime_cfg.get("temperature") is not None else 0.2)
+
+    def _build_payload(include_effort: bool, include_temp: bool) -> dict[str, Any]:
+        p: dict[str, Any] = {
+            "model": model_id,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+            "max_tokens": max_out,
+            "stream": True,
+        }
+        if include_temp:
+            p["temperature"] = temp
+        if include_effort and effort in ("low", "medium", "high", "max"):
+            p["reasoning_effort"] = "high" if effort == "max" else effort
+        return p
+
     client_kwargs: dict[str, Any] = {"timeout": timeout_s}
     if proxy_url:
         client_kwargs["proxy"] = proxy_url
 
-    content_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    tc_acc: dict[int, dict[str, Any]] = {}
-    finish_reason = ""
-    last_heartbeat = time.monotonic()
+    def _do_stream(payload: dict[str, Any]) -> tuple[int, dict[str, Any], str]:
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tc_acc: dict[int, dict[str, Any]] = {}
+        finish_reason = ""
+        usage_tokens = 0
+        last_heartbeat = time.monotonic()
 
-    try:
         with httpx.Client(**client_kwargs) as client:
             with client.stream("POST", f"{base_url}/chat/completions", headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
-                    err_body = resp.read().decode("utf-8", errors="replace")[:400]
-                    return False, {}, f"HTTP {resp.status_code}: {err_body}"
+                    err_body = resp.read().decode("utf-8", errors="replace")[:450]
+                    return resp.status_code, {}, f"HTTP {resp.status_code}: {err_body}"
                 for raw_line in resp.iter_lines():
+                    if ctrl.pause_event.is_set() or ctrl.cancel_event.is_set():
+                        return 200, {
+                            "interrupted": True,
+                            "interrupted_by": "cancel" if ctrl.cancel_event.is_set() else "pause",
+                            "reasoning": "".join(reasoning_parts),
+                            "content": "".join(content_parts),
+                        }, ""
                     if not raw_line:
                         continue
                     line = raw_line.strip()
@@ -645,6 +890,9 @@ def _stream_openai_turn(
                         chunk = json.loads(data_str)
                     except Exception:
                         continue
+                    u = chunk.get("usage")
+                    if isinstance(u, dict) and u.get("total_tokens"):
+                        usage_tokens = int(u["total_tokens"])
                     choices = chunk.get("choices") or []
                     if not choices:
                         continue
@@ -672,9 +920,8 @@ def _stream_openai_turn(
                         if fn.get("arguments"):
                             entry["function"]["arguments"] += str(fn["arguments"])
 
-                    # Periodic live progress heartbeat while model is thinking/generating
                     now_m = time.monotonic()
-                    if now_m - last_heartbeat >= 5.0:
+                    if now_m - last_heartbeat >= 4.0:
                         last_heartbeat = now_m
                         r_len = sum(len(x) for x in reasoning_parts)
                         c_len = sum(len(x) for x in content_parts)
@@ -687,23 +934,37 @@ def _stream_openai_turn(
                             f"Step {step_no} 模型实时生成中…（思考 {r_len} 字 / 正文 {c_len} 字 / 工具调用 {t_cnt}）",
                             {"reasoning_chars": r_len, "content_chars": c_len, "tool_calls_count": t_cnt},
                         )
+
+        reasoning = "".join(reasoning_parts)
+        content = "".join(content_parts)
+        tool_calls = [tc_acc[i] for i in sorted(tc_acc.keys()) if tc_acc[i]["function"]["name"]]
+        if not content.strip() and not tool_calls:
+            return 200, {"reasoning": reasoning}, f"模型未输出正文或工具调用（finish_reason={finish_reason or 'unknown'}，思考长度={len(reasoning)}）"
+
+        assistant_msg: dict[str, Any] = {"role": "assistant", "content": content or None}
+        if reasoning:
+            assistant_msg["reasoning_content"] = reasoning
+        if tool_calls:
+            assistant_msg["tool_calls"] = tool_calls
+        return 200, {
+            "message": assistant_msg,
+            "reasoning": reasoning,
+            "content": content,
+            "tool_calls": tool_calls,
+            "finish_reason": finish_reason,
+            "usage_tokens": usage_tokens,
+        }, ""
+
+    try:
+        code, data, err = _do_stream(_build_payload(include_effort=True, include_temp=True))
+        if code == 400 and ("reasoning_effort" in err or "temperature" in err or "Unknown" in err or "invalid" in err.lower()):
+            # Auto-fallback without optional effort/temp fields if gateway doesn't support them
+            code, data, err = _do_stream(_build_payload(include_effort=False, include_temp=False))
+        if err:
+            return False, data, err
+        return True, data, ""
     except Exception as exc:
         return False, {}, f"流式调用模型失败：{exc}"
-
-    reasoning = "".join(reasoning_parts)
-    content = "".join(content_parts)
-    tool_calls = [tc_acc[i] for i in sorted(tc_acc.keys()) if tc_acc[i]["function"]["name"]]
-
-    if not content.strip() and not tool_calls:
-        return False, {"reasoning_content": reasoning}, f"模型未输出正文或工具调用（finish_reason={finish_reason or 'unknown'}，思考长度={len(reasoning)}）"
-
-    assistant_msg: dict[str, Any] = {"role": "assistant", "content": content or None}
-    if reasoning:
-        assistant_msg["reasoning_content"] = reasoning
-    if tool_calls:
-        assistant_msg["tool_calls"] = tool_calls
-
-    return True, {"message": assistant_msg, "reasoning": reasoning, "content": content, "tool_calls": tool_calls, "finish_reason": finish_reason}, ""
 
 
 def run_tool_use_day0_agent(
@@ -721,14 +982,22 @@ def run_tool_use_day0_agent(
     world_size: int,
     system_prompt: str,
     user_prompt: str,
-    max_steps: int = 24,
+    runtime_config: dict[str, Any] | None = None,
+    resume_state: dict[str, Any] | None = None,
     log_cb=None,
 ) -> dict[str, Any]:
-    """Execute a real Tool-Use ReAct Agent loop on the target machine's isolated XEngine workspace."""
+    """Execute or resume a Tool-Use ReAct Agent loop with unlimited steps, pause/resume & 200K+ context budget."""
     work_dir = (task.get("work_dir") or "").strip()
     xengine_dir = f"{work_dir}/XEngine" if work_dir else ""
     task_id = task.get("id") or ""
     model_label = f"{model.get('display_name') or model['model_id']} ({provider.get('name') or ''})"
+
+    cfg = merge_runtime_config(runtime_config)
+    max_steps = int(cfg.get("max_steps") or 0)  # 0 = 无限制
+    max_ctx = int(cfg.get("max_context_tokens") or 200000)
+    max_out = int(cfg.get("max_output_tokens") or 16384)
+    effort = str(cfg.get("reasoning_effort") or "medium")
+    compact_ratio = float(cfg.get("context_compact_ratio") or 0.85)
 
     def _log(msg: str) -> None:
         if log_cb:
@@ -737,13 +1006,13 @@ def run_tool_use_day0_agent(
     if not xengine_dir:
         err = "目标机工作目录为空，无法启动 Tool-Use Agent Runtime"
         emit_event(run_id, task_id, 0, "error", err, {})
-        return {"ok": False, "status": "failed", "error": err, "files": [], "trace": []}
+        return {"ok": False, "status": "failed", "error": err, "files": [], "trace": [], "runtime_config": cfg}
 
     ok_dir, _, _ = _run_remote_or_local(machine, f"test -d {shlex.quote(xengine_dir)} && echo OK", timeout_s=10)
     if not ok_dir:
         err = f"目标机工作目录不存在：{xengine_dir}"
         emit_event(run_id, task_id, 0, "error", err, {})
-        return {"ok": False, "status": "failed", "error": err, "files": [], "trace": []}
+        return {"ok": False, "status": "failed", "error": err, "files": [], "trace": [], "runtime_config": cfg}
 
     ctrl = register_run_control(run_id)
     toolbox = TargetWorkspaceToolbox(
@@ -757,6 +1026,7 @@ def run_tool_use_day0_agent(
         model_type=model_type,
         world_size=world_size,
         gpu_indices=task.get("gpu_indices") or "0",
+        restored_state=(resume_state or {}).get("toolbox_state"),
     )
 
     tool_system_prompt = (
@@ -764,44 +1034,85 @@ def run_tool_use_day0_agent(
         "【Tool-Use Agent Runtime 工程规范（必须严格遵守）】\n"
         "你现在拥有真实的目标机工作区工具（list_files / read_file / grep_search / write_file / edit_file / register_capability / run_container_python / verify_ladder / finish_task）。\n"
         "请像资深系统工程师一样工作，严禁盲猜接口：\n"
-        "1. 先用 list_files + read_file 检查 `/model/config.json` 与权重文件清单，并阅读 1 个同后端参考 StepRunner（如 worker/xengine_worker/models/ 下的文件）和 `worker/xengine_worker/shm_bridge.py`，确认真实接口签名。\n"
+        "1. 先用 list_files + read_file 检查 `/model/config.json` 与权重文件清单，并阅读 1 个同后端参考 StepRunner 和 `worker/xengine_worker/shm_bridge.py`，确认真实接口签名。\n"
         "2. 用 write_file 编写完整的 StepRunner 模块，并用 register_capability 安全注入 capabilities.py 与 models/__init__.py。\n"
         "3. 立即调用 `verify_ladder(level='L2')` 在目标机容器内做真实语法、capabilities、导入、接口签名与权重检查；若任何一级失败，根据真实报错用 `edit_file` 精准修复后再验。\n"
         "4. 只有当 `verify_ladder` 至少通过 L1（推荐 L2）后，才调用 `finish_task` 结单。\n"
-        "5. 严禁输出 `===FILE:...===` 纯文本应付，必须通过工具真实落盘并验证。"
+        "5. 严禁输出 `===FILE:...===` 纯文本应付，必须通过工具真实落盘并验证。\n"
+        f"{_reasoning_guidance(effort)}"
     )
 
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": tool_system_prompt},
-        {"role": "user", "content": user_prompt},
-    ]
-    trace: list[dict[str, Any]] = []
+    is_resume = bool(resume_state and (resume_state.get("messages") or []))
+    if is_resume:
+        messages: list[dict[str, Any]] = list(resume_state["messages"])
+        messages[0] = {"role": "system", "content": tool_system_prompt}
+        sanitize_messages_tail(messages)
+        resume_inst = str(resume_state.get("instruction") or "").strip()
+        if resume_inst:
+            messages.append({"role": "user", "content": resume_inst})
+        start_step = int(resume_state.get("current_step") or 0)
+        trace: list[dict[str, Any]] = list(resume_state.get("trace") or [])
+    else:
+        messages = [
+            {"role": "system", "content": tool_system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        start_step = 0
+        trace = []
+
+    step_no = start_step
+    steps_in_session = 0
+    tokens_est = estimate_messages_tokens(messages)
     final_status = "needs_retry"
     final_err = ""
+    pause_reason = ""
 
+    limit_lbl = "无限制（可随时手动暂停）" if max_steps == 0 else f"本轮上限 {max_steps} 步"
     emit_event(
         run_id,
         task_id,
-        0,
+        step_no,
         "status",
-        f"已启动 Tool-Use Agent Runtime（模型={model_label}，工作区={xengine_dir}，最多 {max_steps} 步）",
-        {"model": model_label, "xengine_dir": xengine_dir, "max_steps": max_steps},
+        (
+            f"从第 {start_step} 步无缝续跑 Tool-Use Agent（模型={model_label}，思考={effort}，上下文={max_ctx // 1000}K，{limit_lbl}）"
+            if is_resume
+            else f"已启动 Tool-Use Agent Runtime（模型={model_label}，思考={effort}，上下文={max_ctx // 1000}K，{limit_lbl}）"
+        ),
+        {"model": model_label, "xengine_dir": xengine_dir, "runtime_config": cfg, "resumed": is_resume, "tokens_est": tokens_est},
     )
-    _log(f"启动 Tool-Use Agent Runtime（模型={model_label}，工作区={xengine_dir}）")
+    _log(f"{'续跑' if is_resume else '启动'} Tool-Use Agent（模型={model_label}，思考={effort}，上下文={max_ctx // 1000}K，{limit_lbl}）")
 
     try:
-        for step_no in range(1, max_steps + 1):
+        while True:
             if ctrl.cancel_event.is_set():
                 final_status = "cancelled"
                 final_err = "用户手动中止了 Agent 执行"
-                emit_event(run_id, task_id, step_no, "done", final_err, {"status": "cancelled"})
+                break
+            if ctrl.pause_event.is_set():
+                final_status = "paused"
+                pause_reason = f"已在第 {step_no} 步手动暂停，完整对话上下文已保存，输入新指令即可原地续跑"
+                break
+            if max_steps > 0 and steps_in_session >= max_steps:
+                final_status = "paused"
+                pause_reason = f"已完成本轮设定的 {max_steps} 步预算（累计第 {step_no} 步），已自动暂停等待确认或输入新指令继续"
                 break
 
-            # Inject any mid-run user steering messages
-            steers = pop_steer_messages(ctrl)
-            for s_msg in steers:
+            step_no += 1
+            steps_in_session += 1
+
+            for s_msg in pop_steer_messages(ctrl):
                 messages.append({"role": "user", "content": f"【人工实时纠偏指令】{s_msg}"})
                 _log(f"[Step {step_no}] 收到人工实时指令：{s_msg}")
+
+            tokens_est, _ = compact_messages_if_needed(
+                messages=messages,
+                max_context_tokens=max_ctx,
+                max_output_tokens=max_out,
+                compact_ratio=compact_ratio,
+                run_id=run_id,
+                task_id=task_id,
+                step_no=step_no,
+            )
 
             t0 = time.perf_counter()
             step_rec = {
@@ -822,9 +1133,21 @@ def run_tool_use_day0_agent(
                 run_id=run_id,
                 task_id=task_id,
                 step_no=step_no,
-                max_tokens=16384,
+                runtime_cfg=cfg,
+                ctrl=ctrl,
             )
             elapsed_llm = round(time.perf_counter() - t0, 1)
+
+            if res.get("interrupted"):
+                step_no -= 1  # Keep step_no at last completed step
+                trace.pop()
+                if res.get("interrupted_by") == "cancel":
+                    final_status = "cancelled"
+                    final_err = "用户在模型生成期间手动中止了 Agent"
+                else:
+                    final_status = "paused"
+                    pause_reason = f"已在第 {step_no} 步安全暂停（中断了进行中的生成），输入新指令即可原地续跑"
+                break
 
             if not ok_llm:
                 step_rec["status"] = "failed"
@@ -833,13 +1156,15 @@ def run_tool_use_day0_agent(
                 emit_event(run_id, task_id, step_no, "error", f"Step {step_no} 模型调用失败：{err_llm}", {"elapsed_s": elapsed_llm})
                 _log(f"[Step {step_no}] 模型调用失败 ({elapsed_llm}s)：{err_llm}")
                 final_err = err_llm
-                final_status = "failed"
+                final_status = "paused"
+                pause_reason = f"Step {step_no} 调用模型失败（{err_llm[:120]}），已保留检查点，可切换模型或重试续跑"
                 break
 
             reasoning = res.get("reasoning") or ""
             content = res.get("content") or ""
             tool_calls = res.get("tool_calls") or []
             messages.append(res["message"])
+            tokens_est = int(res.get("usage_tokens") or 0) or estimate_messages_tokens(messages)
 
             if reasoning.strip():
                 emit_event(
@@ -848,7 +1173,7 @@ def run_tool_use_day0_agent(
                     step_no,
                     "thinking",
                     f"Step {step_no} 思考推理（{len(reasoning)} 字 · {elapsed_llm}s）",
-                    {"text": _truncate(reasoning, 3000), "elapsed_s": elapsed_llm},
+                    {"text": _truncate(reasoning, 3000), "elapsed_s": elapsed_llm, "tokens_est": tokens_est},
                 )
             if content.strip():
                 emit_event(
@@ -857,17 +1182,17 @@ def run_tool_use_day0_agent(
                     step_no,
                     "assistant_text",
                     f"Step {step_no} 工程师说明",
-                    {"text": _truncate(content, 2500)},
+                    {"text": _truncate(content, 2500), "tokens_est": tokens_est},
                 )
 
             if not tool_calls:
-                # Model stopped without calling finish_task -> nudge it if not verified yet
                 l1_ok = bool((toolbox.gate_state.get("L1") or {}).get("ok"))
                 if l1_ok:
                     step_rec["status"] = "completed"
                     step_rec["elapsed_s"] = elapsed_llm
                     step_rec["summary"] = content[:240] or "已完成并通过 L1 验证"
                     final_status = "completed"
+                    _checkpoint_run(run_id, messages, toolbox, trace, step_no, tokens_est, cfg)
                     break
                 step_rec["status"] = "warning"
                 step_rec["elapsed_s"] = elapsed_llm
@@ -876,20 +1201,31 @@ def run_tool_use_day0_agent(
                     "role": "user",
                     "content": "你还没有调用工具完成落盘并通过 `verify_ladder(level='L2')`。请立即调用工具检查、写入或验证代码，完成后调用 `finish_task`。",
                 })
+                _checkpoint_run(run_id, messages, toolbox, trace, step_no, tokens_est, cfg)
                 continue
 
             tool_summaries: list[str] = []
             did_finish = False
-            for tc in tool_calls:
-                tc_id = tc.get("id") or f"call_{step_no}_{len(tool_summaries)}"
+            paused_mid_tools = False
+            for idx_tc, tc in enumerate(tool_calls):
+                tc_id = tc.get("id") or f"call_{step_no}_{idx_tc}"
                 fn_name = tc["function"]["name"]
+
+                if ctrl.pause_event.is_set() or ctrl.cancel_event.is_set():
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": "[用户手动暂停/中止，该工具调用已跳过]",
+                    })
+                    paused_mid_tools = True
+                    continue
+
                 raw_args = tc["function"].get("arguments") or "{}"
                 try:
                     args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
                 except Exception:
                     args = {}
 
-                # Compact preview for UI
                 preview_args = {k: (_truncate(str(v), 180) if isinstance(v, str) else v) for k, v in args.items()}
                 emit_event(
                     run_id,
@@ -966,41 +1302,71 @@ def run_tool_use_day0_agent(
                     "content": t_out,
                 })
 
+            tokens_est = estimate_messages_tokens(messages)
             step_rec["elapsed_s"] = round(time.perf_counter() - t0, 1)
             step_rec["status"] = "completed"
             step_rec["summary"] = " → ".join(tool_summaries)
+            _checkpoint_run(run_id, messages, toolbox, trace, step_no, tokens_est, cfg)
 
             if did_finish:
                 final_status = "completed"
                 break
-        else:
-            # Exhausted max_steps
-            if bool((toolbox.gate_state.get("L1") or {}).get("ok")):
-                final_status = "completed"
-            else:
-                final_status = "needs_retry"
-                final_err = f"已达到最大迭代步数（{max_steps} 步）但尚未全部通过验证，可查看时间轴并补充反馈再次触发。"
+            if paused_mid_tools:
+                if ctrl.cancel_event.is_set():
+                    final_status = "cancelled"
+                    final_err = "用户手动中止了 Agent 执行"
+                else:
+                    final_status = "paused"
+                    pause_reason = f"已在第 {step_no} 步安全暂停，完整对话上下文已保存，输入新指令即可原地续跑"
+                break
 
     finally:
         unregister_run_control(run_id)
 
+    _checkpoint_run(run_id, messages, toolbox, trace, step_no, tokens_est, cfg)
     generated_files = [{"path": k, "content": v} for k, v in toolbox.touched_files.items()]
     val_ok = toolbox.last_validation_ok
-    val_summary = toolbox.finished_summary or toolbox.last_validation_summary or final_err or "执行结束"
-    emit_event(
-        run_id,
-        task_id,
-        len(trace),
-        "done",
-        f"Agent 执行结束：{final_status} · {val_summary[:180]}",
-        {
-            "status": final_status,
-            "validation_ok": val_ok,
-            "validation_summary": val_summary,
-            "gates": toolbox.gate_state,
-            "files_count": len(generated_files),
-        },
+    val_summary = (
+        pause_reason
+        if final_status == "paused"
+        else (toolbox.finished_summary or toolbox.last_validation_summary or final_err or "执行结束")
     )
+
+    if final_status == "paused":
+        emit_event(
+            run_id,
+            task_id,
+            step_no,
+            "paused",
+            f"Agent 已暂停（第 {step_no} 步 · {tokens_est:,}/{max_ctx:,} tokens）：{pause_reason}",
+            {
+                "status": "paused",
+                "current_step": step_no,
+                "tokens_est": tokens_est,
+                "max_context_tokens": max_ctx,
+                "reason": pause_reason,
+                "gates": toolbox.gate_state,
+            },
+        )
+    else:
+        emit_event(
+            run_id,
+            task_id,
+            step_no,
+            "done",
+            f"Agent 执行结束：{final_status} · {val_summary[:180]}",
+            {
+                "status": final_status,
+                "current_step": step_no,
+                "tokens_est": tokens_est,
+                "max_context_tokens": max_ctx,
+                "validation_ok": val_ok,
+                "validation_summary": val_summary,
+                "gates": toolbox.gate_state,
+                "files_count": len(generated_files),
+            },
+        )
+
     return {
         "ok": final_status == "completed",
         "status": final_status,
@@ -1013,4 +1379,9 @@ def run_tool_use_day0_agent(
         "validation_log": toolbox.last_validation_log,
         "trace": trace,
         "raw_response": toolbox.finished_summary or "",
+        "messages": messages,
+        "toolbox_state": toolbox.export_state(),
+        "current_step": step_no,
+        "total_tokens_est": tokens_est,
+        "runtime_config": cfg,
     }

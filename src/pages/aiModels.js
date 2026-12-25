@@ -211,7 +211,9 @@ export function renderAiModels(ctx) {
       ` : `
         <div class="flex-col" style="gap:12px;">
           ${roles.map((r) => {
+            const enabledModels = models.filter((m) => m.enabled);
             const prim = models.find((m) => m.id === r.primary_model_id);
+            const rcfg = r.runtime_config || { max_steps: 0, reasoning_effort: 'medium', max_context_tokens: 200000 };
             const primStatus = !prim
               ? statusTag('未绑定主模型', 'warning', false)
               : prim.last_test_ok === true
@@ -220,43 +222,69 @@ export function renderAiModels(ctx) {
                   ? statusTag('主模型最近测通失败', 'error')
                   : statusTag('主模型尚未测通', 'neutral', false);
             return `
-              <div class="card-l2-padded flex-col" style="gap:12px;">
-                <div class="flex-between flex-wrap">
+              <div class="card-l2-padded flex-col" style="gap:14px;">
+                <div class="flex-between flex-wrap" style="gap:8px;">
                   <div>
-                    <div class="flex-row flex-wrap">
+                    <div class="flex-row flex-wrap" style="gap:6px;">
                       <span class="fw-600">${escapeHtml(r.role_name)}</span>
                       <span class="font-mono text-xs text-subtle">(${escapeHtml(r.role_key)})</span>
                       ${primStatus}
                     </div>
                     <div class="text-xs text-muted" style="margin-top:2px;">${escapeHtml(r.description)}</div>
                   </div>
-                  <div class="flex-row">
+                  <div class="flex-row" style="gap:8px;">
                     ${prim ? `<button type="button" class="btn btn-sm" data-test-aimodel="${escapeHtml(prim.id)}">测通主模型</button>` : ''}
                     <span class="text-xs text-subtle font-mono">更新：${fmtDate(r.updated_at)}</span>
                   </div>
                 </div>
-                <div class="kv-grid cols-2">
-                  <div class="field-group">
+                <div class="form-grid-2">
+                  <div class="field-group" style="margin:0;">
                     <label class="field-label">默认主模型</label>
-                    <select class="select-ctrl" style="height:36px;" data-role-primary="${escapeHtml(r.role_key)}">
-                      <option value="">未绑定（请先添加可用 AI 模型）</option>
-                      ${models.filter((m) => m.enabled).map((m) => `
-                        <option value="${escapeHtml(m.id)}" ${r.primary_model_id === m.id ? 'selected' : ''}>
-                          ${escapeHtml(m.display_name)} (${escapeHtml(m.provider_name)} · ${escapeHtml(m.model_id)})
-                        </option>
+                    <div class="choice-pills" style="gap:5px;">
+                      <button type="button" class="choice-pill ${!r.primary_model_id ? 'is-selected' : ''}" style="font-size:12px;" data-role-pick-primary="${escapeHtml(r.role_key)}|">未绑定</button>
+                      ${enabledModels.map((m) => `
+                        <button type="button" class="choice-pill ${r.primary_model_id === m.id ? 'is-selected' : ''}" style="font-size:12px;" data-role-pick-primary="${escapeHtml(r.role_key)}|${escapeHtml(m.id)}">
+                          ${escapeHtml(m.display_name || m.model_id)}
+                        </button>
                       `).join('')}
-                    </select>
+                    </div>
                   </div>
-                  <div class="field-group">
+                  <div class="field-group" style="margin:0;">
                     <label class="field-label">备用回退模型</label>
-                    <select class="select-ctrl" style="height:36px;" data-role-fallback="${escapeHtml(r.role_key)}">
-                      <option value="">不配置备用模型</option>
-                      ${models.filter((m) => m.enabled).map((m) => `
-                        <option value="${escapeHtml(m.id)}" ${r.fallback_model_id === m.id ? 'selected' : ''}>
-                          ${escapeHtml(m.display_name)} (${escapeHtml(m.provider_name)} · ${escapeHtml(m.model_id)})
-                        </option>
+                    <div class="choice-pills" style="gap:5px;">
+                      <button type="button" class="choice-pill ${!r.fallback_model_id ? 'is-selected' : ''}" style="font-size:12px;" data-role-pick-fallback="${escapeHtml(r.role_key)}|">不配置</button>
+                      ${enabledModels.map((m) => `
+                        <button type="button" class="choice-pill ${r.fallback_model_id === m.id ? 'is-selected' : ''}" style="font-size:12px;" data-role-pick-fallback="${escapeHtml(r.role_key)}|${escapeHtml(m.id)}">
+                          ${escapeHtml(m.display_name || m.model_id)}
+                        </button>
                       `).join('')}
-                    </select>
+                    </div>
+                  </div>
+                </div>
+                <div class="form-grid-3" style="padding-top:10px;border-top:1px solid var(--c-border-subtle);">
+                  <div class="field-group" style="margin:0;">
+                    <label class="field-label">思考强度（Reasoning Effort）</label>
+                    <div class="choice-pills" style="gap:4px;">
+                      ${[['auto', '自动'], ['low', '低'], ['medium', '中'], ['high', '高'], ['max', '极限']].map(([val, lbl]) => `
+                        <button type="button" class="choice-pill ${(rcfg.reasoning_effort || 'medium') === val ? 'is-selected' : ''}" style="padding:2px 8px;font-size:11.5px;" data-role-pick-cfg="${escapeHtml(r.role_key)}|reasoning_effort|${val}">${lbl}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group" style="margin:0;">
+                    <label class="field-label">最高上下文预算（默认 200K）</label>
+                    <div class="choice-pills" style="gap:4px;">
+                      ${[[128000, '128K'], [200000, '200K'], [256000, '256K'], [1000000, '1M']].map(([val, lbl]) => `
+                        <button type="button" class="choice-pill ${Number(rcfg.max_context_tokens || 200000) === val ? 'is-selected' : ''}" style="padding:2px 8px;font-size:11.5px;" data-role-pick-cfg="${escapeHtml(r.role_key)}|max_context_tokens|${val}">${lbl}</button>
+                      `).join('')}
+                    </div>
+                  </div>
+                  <div class="field-group" style="margin:0;">
+                    <label class="field-label">迭代步数策略（推荐无限制）</label>
+                    <div class="choice-pills" style="gap:4px;">
+                      ${[[0, '无限制'], [20, '20 步暂停'], [50, '50 步暂停']].map(([val, lbl]) => `
+                        <button type="button" class="choice-pill ${Number(rcfg.max_steps ?? 0) === val ? 'is-selected' : ''}" style="padding:2px 8px;font-size:11.5px;" data-role-pick-cfg="${escapeHtml(r.role_key)}|max_steps|${val}">${lbl}</button>
+                      `).join('')}
+                    </div>
                   </div>
                 </div>
               </div>

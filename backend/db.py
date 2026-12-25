@@ -549,8 +549,25 @@ def init_db() -> None:
 
         bi_cols = {r[1] for r in conn.execute("PRAGMA table_info(base_images)").fetchall()}
         d0_cols = {r[1] for r in conn.execute("PRAGMA table_info(day0_runs)").fetchall()}
-        if d0_cols and "agent_trace_json" not in d0_cols:
-            conn.execute("ALTER TABLE day0_runs ADD COLUMN agent_trace_json TEXT NOT NULL DEFAULT '[]'")
+        for col_name, col_def in (
+            ("agent_trace_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("messages_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("runtime_config_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("toolbox_state_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("current_step", "INTEGER NOT NULL DEFAULT 0"),
+            ("paused_at", "TEXT"),
+            ("total_tokens_est", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if d0_cols and col_name not in d0_cols:
+                conn.execute(f"ALTER TABLE day0_runs ADD COLUMN {col_name} {col_def}")
+        am_cols = {r[1] for r in conn.execute("PRAGMA table_info(ai_models)").fetchall()}
+        if am_cols and "default_runtime_config_json" not in am_cols:
+            conn.execute("ALTER TABLE ai_models ADD COLUMN default_runtime_config_json TEXT NOT NULL DEFAULT '{}'")
+        arb_cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_role_bindings)").fetchall()}
+        if arb_cols and "runtime_config_json" not in arb_cols:
+            conn.execute("ALTER TABLE agent_role_bindings ADD COLUMN runtime_config_json TEXT NOT NULL DEFAULT '{}'")
+        if arb_cols and "auto_trigger_enabled" not in arb_cols:
+            conn.execute("ALTER TABLE agent_role_bindings ADD COLUMN auto_trigger_enabled INTEGER NOT NULL DEFAULT 1")
         for col_name, col_def in (
             ("source_type", "TEXT NOT NULL DEFAULT 'manual'"),
             ("source_tar_path", "TEXT NOT NULL DEFAULT ''"),

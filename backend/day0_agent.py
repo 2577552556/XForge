@@ -29,7 +29,8 @@ from typing import Any
 
 import httpx
 
-from .agent_runtime import run_tool_use_day0_agent
+from .agent_events import emit_event
+from .agent_runtime import DEFAULT_RUNTIME_CONFIG, merge_runtime_config, run_tool_use_day0_agent
 from .db import get_conn, utc_now
 from .local_catalog import get_builtin_root
 from .prober import _run_remote_or_local
@@ -834,9 +835,23 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
         and ptype in ("openai_compatible", "local_xengine", "openai", "deepseek")
     )
     if can_tool_use:
+        # Resolve effective runtime config: global default -> model default -> role default -> run override
+        conn_rc = get_conn()
+        try:
+            role_row = conn_rc.execute("SELECT runtime_config_json FROM agent_role_bindings WHERE role_key = 'day0_runner'").fetchone()
+            role_cfg = role_row["runtime_config_json"] if role_row else "{}"
+        finally:
+            conn_rc.close()
+        eff_cfg = merge_runtime_config(
+            DEFAULT_RUNTIME_CONFIG,
+            coder_model.get("default_runtime_config_json") if coder_model else "{}",
+            role_cfg,
+            run_d.get("runtime_config_json") or "{}",
+        )
         _append_run_log(
             run_id,
-            f"启动第 {run_d['attempt_no']} 次 Tool-Use Agent Runtime（模型={coder_label}，实时流式工具闭环 + 阶梯真机验证 L0→L2）",
+            f"启动第 {run_d['attempt_no']} 次 Tool-Use Agent Runtime（模型={coder_label}，思考={eff_cfg['reasoning_effort']}，"
+            f"上下文={eff_cfg['max_context_tokens'] // 1000}K，步数={'无限制' if eff_cfg['max_steps'] == 0 else eff_cfg['max_steps']}）",
         )
         res = run_tool_use_day0_agent(
             run_id=run_id,
@@ -852,45 +867,10 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
             world_size=int(run_d.get("world_size") or 1),
             system_prompt=run_d["system_prompt"],
             user_prompt=run_d["user_prompt"],
-            max_steps=24,
+            runtime_config=eff_cfg,
             log_cb=lambda m: _append_run_log(run_id, m),
         )
-        final_status = res.get("status") or ("completed" if res.get("ok") else "needs_retry")
-        val_summary = res.get("validation_summary") or res.get("error") or ""
-        _append_task_log_note(
-            run_d["task_id"],
-            f"[Day-0 Agent #{run_d['attempt_no']}] 已结束（状态={final_status}，{val_summary[:180]}）",
-        )
-        conn = get_conn()
-        try:
-            conn.execute(
-                """
-                UPDATE day0_runs
-                SET status = ?, raw_response = ?, generated_files_json = ?,
-                    apply_dir = ?, applied = ?, validation_ok = ?,
-                    validation_summary = ?, validation_log = ?, error_message = ?,
-                    agent_trace_json = ?, finished_at = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    final_status,
-                    res.get("raw_response") or "",
-                    json.dumps(res.get("files") or [], ensure_ascii=False),
-                    res.get("apply_dir") or "",
-                    1 if res.get("applied") else 0,
-                    None if res.get("validation_ok") is None else (1 if res.get("validation_ok") else 0),
-                    val_summary,
-                    res.get("validation_log") or "",
-                    res.get("error") or "",
-                    json.dumps(res.get("trace") or [], ensure_ascii=False),
-                    utc_now(),
-                    utc_now(),
-                    run_id,
-                ),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        _finalize_tool_use_run(run_id, run_d, res)
         return
 
     _append_run_log(
@@ -1122,6 +1102,54 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
         conn.close()
 
 
+def _finalize_tool_use_run(run_id: str, run_d: dict[str, Any], res: dict[str, Any]) -> None:
+    final_status = res.get("status") or ("completed" if res.get("ok") else "needs_retry")
+    val_summary = res.get("validation_summary") or res.get("error") or ""
+    now = utc_now()
+    _append_task_log_note(
+        run_d["task_id"],
+        f"[Day-0 Agent #{run_d['attempt_no']}] {'已暂停' if final_status == 'paused' else '已结束'}（状态={final_status}，第 {res.get('current_step') or 0} 步，{val_summary[:160]}）",
+    )
+    conn = get_conn()
+    try:
+        conn.execute(
+            """
+            UPDATE day0_runs
+            SET status = ?, raw_response = ?, generated_files_json = ?,
+                apply_dir = ?, applied = ?, validation_ok = ?,
+                validation_summary = ?, validation_log = ?, error_message = ?,
+                agent_trace_json = ?, messages_json = ?, toolbox_state_json = ?,
+                runtime_config_json = ?, current_step = ?, total_tokens_est = ?,
+                paused_at = ?, finished_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                final_status,
+                res.get("raw_response") or "",
+                json.dumps(res.get("files") or [], ensure_ascii=False),
+                res.get("apply_dir") or "",
+                1 if res.get("applied") else 0,
+                None if res.get("validation_ok") is None else (1 if res.get("validation_ok") else 0),
+                val_summary,
+                res.get("validation_log") or "",
+                res.get("error") or "",
+                json.dumps(res.get("trace") or [], ensure_ascii=False),
+                json.dumps(res.get("messages") or [], ensure_ascii=False),
+                json.dumps(res.get("toolbox_state") or {}, ensure_ascii=False),
+                json.dumps(res.get("runtime_config") or {}, ensure_ascii=False),
+                int(res.get("current_step") or 0),
+                int(res.get("total_tokens_est") or 0),
+                now if final_status == "paused" else None,
+                None if final_status == "paused" else now,
+                now,
+                run_id,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def row_to_day0_run(row) -> dict[str, Any]:
     d = dict(row)
     try:
@@ -1132,8 +1160,24 @@ def row_to_day0_run(row) -> dict[str, Any]:
         d["agent_trace"] = json.loads(d.pop("agent_trace_json", "[]") or "[]")
     except Exception:
         d["agent_trace"] = []
+    try:
+        d["runtime_config"] = merge_runtime_config(d.pop("runtime_config_json", "{}") or "{}")
+    except Exception:
+        d["runtime_config"] = dict(DEFAULT_RUNTIME_CONFIG)
+    raw_msgs = d.pop("messages_json", "[]") or "[]"
+    try:
+        msgs_len = len(json.loads(raw_msgs))
+    except Exception:
+        msgs_len = 0
+    d["messages_count"] = msgs_len
+    d.pop("toolbox_state_json", None)
     d["applied"] = bool(d.get("applied"))
     d["validation_ok"] = None if d.get("validation_ok") is None else bool(d["validation_ok"])
+    d["current_step"] = int(d.get("current_step") or 0)
+    d["total_tokens_est"] = int(d.get("total_tokens_est") or 0)
+    d["can_resume"] = bool(
+        msgs_len > 0 and d.get("status") in ("paused", "cancelled", "needs_retry", "failed", "completed")
+    )
     return d
 
 
@@ -1147,6 +1191,7 @@ def trigger_day0_run(
     user_feedback: str = "",
     auto_apply: bool = True,
     save_as_default_prompt: bool = False,
+    runtime_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     conn = get_conn()
     try:
@@ -1186,6 +1231,13 @@ def trigger_day0_run(
             )
 
         provider, model = resolve_day0_ai_model(conn, model_pk)
+        role_row = conn.execute("SELECT runtime_config_json FROM agent_role_bindings WHERE role_key = 'day0_runner'").fetchone()
+        eff_cfg = merge_runtime_config(
+            DEFAULT_RUNTIME_CONFIG,
+            model.get("default_runtime_config_json") if model else "{}",
+            role_row["runtime_config_json"] if role_row else "{}",
+            runtime_config or {},
+        )
         ai_model_pk = model["id"] if model else ""
         ai_model_label = f"{model.get('display_name') or model['model_id']} ({provider.get('name') or ''})" if (provider and model) else ""
         initial_status = "queued" if (provider and model) else "needs_model"
@@ -1194,18 +1246,20 @@ def trigger_day0_run(
         run_id = f"day0-{uuid.uuid4().hex[:8]}"
         now = utc_now()
         init_log = (
-            f"[{_now_hhmmss()}] 创建第 {attempt_no} 次多 Agent Day-0 编写任务（来源={trigger_source}，"
+            f"[{_now_hhmmss()}] 创建第 {attempt_no} 次 Day-0 Agent 任务（来源={trigger_source}，"
             f"backend={resolved_diag['backend']}，model_type={resolved_diag['model_type']}"
-            + (f"，主模型={ai_model_label}" if ai_model_label else "，未绑定可用 AI 模型")
-            + "）"
+            + (f"，模型={ai_model_label}" if ai_model_label else "，未绑定可用 AI 模型")
+            + f"，思考={eff_cfg['reasoning_effort']}，上下文={eff_cfg['max_context_tokens'] // 1000}K，"
+            + f"步数={'无限制' if eff_cfg['max_steps'] == 0 else eff_cfg['max_steps']}）"
         )
         conn.execute(
             """
             INSERT INTO day0_runs
             (id, task_id, campaign_id, machine_id, weight_id, attempt_no, trigger_source, status,
              backend, model_type, precision, world_size, ai_model_pk, ai_model_label,
-             system_prompt, user_prompt, user_feedback, error_message, log_text, agent_trace_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)
+             system_prompt, user_prompt, user_feedback, error_message, log_text,
+             agent_trace_json, runtime_config_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?)
             """,
             (
                 run_id,
@@ -1227,6 +1281,7 @@ def trigger_day0_run(
                 (user_feedback or "").strip(),
                 init_err,
                 init_log,
+                json.dumps(eff_cfg, ensure_ascii=False),
                 now,
                 now,
             ),
@@ -1240,3 +1295,129 @@ def trigger_day0_run(
         th = threading.Thread(target=_execute_day0_run, args=(run_id, auto_apply), daemon=True)
         th.start()
     return created
+
+
+def _execute_resume_day0_run(run_id: str, instruction: str, override_cfg: dict[str, Any], override_model_pk: str) -> None:
+    conn = get_conn()
+    try:
+        run = conn.execute("SELECT * FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+        if not run:
+            return
+        run_d = dict(run)
+        task = conn.execute("SELECT * FROM pipeline_tasks WHERE id = ?", (run_d["task_id"],)).fetchone()
+        task_d = dict(task) if task else {}
+        machine = conn.execute("SELECT * FROM machines WHERE id = ?", (run_d["machine_id"],)).fetchone()
+        machine_d = dict(machine) if machine else None
+        weight = conn.execute("SELECT * FROM model_weights WHERE id = ?", (run_d["weight_id"],)).fetchone()
+        weight_d = dict(weight) if weight else None
+        base_image = None
+        if task_d.get("base_image_id"):
+            bi = conn.execute("SELECT * FROM base_images WHERE id = ?", (task_d["base_image_id"],)).fetchone()
+            base_image = dict(bi) if bi else None
+        coder_prov, coder_model = resolve_role_ai_model(conn, "day0_runner", override_model_pk or run_d.get("ai_model_pk") or "")
+    finally:
+        conn.close()
+
+    if not coder_prov or not coder_model or not machine_d:
+        emit_event(run_id, run_d.get("task_id") or "", int(run_d.get("current_step") or 0), "error", "无法续跑：缺少可用 AI 模型或目标机器信息", {})
+        return
+
+    try:
+        prev_msgs = json.loads(run_d.get("messages_json") or "[]")
+    except Exception:
+        prev_msgs = []
+    try:
+        prev_tb = json.loads(run_d.get("toolbox_state_json") or "{}")
+    except Exception:
+        prev_tb = {}
+    try:
+        prev_trace = json.loads(run_d.get("agent_trace_json") or "[]")
+    except Exception:
+        prev_trace = []
+
+    eff_cfg = merge_runtime_config(run_d.get("runtime_config_json") or "{}", override_cfg)
+    res = run_tool_use_day0_agent(
+        run_id=run_id,
+        task=task_d,
+        machine=machine_d,
+        weight=weight_d,
+        base_image=base_image,
+        provider=coder_prov,
+        model=coder_model,
+        backend=run_d["backend"],
+        model_type=run_d["model_type"],
+        precision=run_d.get("precision") or "bf16",
+        world_size=int(run_d.get("world_size") or 1),
+        system_prompt=run_d["system_prompt"],
+        user_prompt=run_d["user_prompt"],
+        runtime_config=eff_cfg,
+        resume_state={
+            "messages": prev_msgs,
+            "toolbox_state": prev_tb,
+            "current_step": int(run_d.get("current_step") or 0),
+            "trace": prev_trace,
+            "instruction": instruction,
+        },
+        log_cb=lambda m: _append_run_log(run_id, m),
+    )
+    _finalize_tool_use_run(run_id, run_d, res)
+
+
+def resume_day0_run(
+    run_id: str,
+    instruction: str = "",
+    model_pk: str = "",
+    runtime_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+        if not row:
+            raise ValueError(f"未找到 Agent 运行记录：{run_id}")
+        run_d = dict(row)
+        if run_d["status"] in ("queued", "running"):
+            raise RuntimeError("当前 Agent 正在运行中，请先暂停或直接发送实时纠偏指令。")
+        try:
+            prev_msgs = json.loads(run_d.get("messages_json") or "[]")
+        except Exception:
+            prev_msgs = []
+        if not prev_msgs:
+            raise RuntimeError("该历史记录未保存可恢复的对话检查点，请使用「再次触发 AI」开启新一轮。")
+
+        eff_cfg = merge_runtime_config(run_d.get("runtime_config_json") or "{}", runtime_config or {})
+        provider, model = resolve_role_ai_model(conn, "day0_runner", model_pk or run_d.get("ai_model_pk") or "")
+        if not provider or not model:
+            raise RuntimeError("尚未配置或启用可用 AI 模型。")
+        ai_model_pk = model["id"]
+        ai_model_label = f"{model.get('display_name') or model['model_id']} ({provider.get('name') or ''})"
+        now = utc_now()
+        conn.execute(
+            """
+            UPDATE day0_runs
+            SET status = 'running', paused_at = NULL, finished_at = NULL,
+                ai_model_pk = ?, ai_model_label = ?, runtime_config_json = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (ai_model_pk, ai_model_label, json.dumps(eff_cfg, ensure_ascii=False), now, run_id),
+        )
+        conn.commit()
+        updated = row_to_day0_run(conn.execute("SELECT * FROM day0_runs WHERE id = ?", (run_id,)).fetchone())
+    finally:
+        conn.close()
+
+    if (instruction or "").strip():
+        emit_event(
+            run_id,
+            run_d.get("task_id") or "",
+            int(run_d.get("current_step") or 0),
+            "user_steer",
+            "从中断处恢复 · 新指令注入",
+            {"message": instruction.strip(), "resumed": True},
+        )
+    th = threading.Thread(
+        target=_execute_resume_day0_run,
+        args=(run_id, (instruction or "").strip(), runtime_config or {}, model_pk or ""),
+        daemon=True,
+    )
+    th.start()
+    return updated

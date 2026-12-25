@@ -172,6 +172,10 @@ export const api = {
     request('GET', `/api/day0-runs/${encodeURIComponent(runId)}/events?after_id=${Number(afterId || 0)}`),
   cancelDay0Run: (runId) =>
     request('POST', `/api/day0-runs/${encodeURIComponent(runId)}/cancel`),
+  pauseDay0Run: (runId) =>
+    request('POST', `/api/day0-runs/${encodeURIComponent(runId)}/pause`),
+  resumeDay0Run: (runId, payload) =>
+    request('POST', `/api/day0-runs/${encodeURIComponent(runId)}/resume`, payload || {}),
   steerDay0Run: (runId, message) =>
     request('POST', `/api/day0-runs/${encodeURIComponent(runId)}/steer`, { message }),
   getDay0StreamUrl: (runId, afterId = 0) =>

@@ -1763,6 +1763,33 @@ function buildDay0RetryDrawer(ctx, d) {
         </div>
       </div>
 
+      <div class="form-grid-3">
+        <div class="field-group" style="margin:0;">
+          <label class="field-label">模型思考强度（Reasoning Effort）</label>
+          <div class="choice-pills" style="gap:4px;">
+            ${[['auto', '自动'], ['low', '低'], ['medium', '中'], ['high', '高'], ['max', '极限']].map(([v, lbl]) => `
+              <button type="button" class="choice-pill ${(f.reasoning_effort || 'medium') === v ? 'is-selected' : ''}" style="padding:3px 9px;font-size:12px;" data-pick-day0-cfg="reasoning_effort:${v}">${lbl}</button>
+            `).join('')}
+          </div>
+        </div>
+        <div class="field-group" style="margin:0;">
+          <label class="field-label">最高上下文预算（默认 200K）</label>
+          <div class="choice-pills" style="gap:4px;">
+            ${[[128000, '128K'], [200000, '200K'], [256000, '256K'], [1000000, '1M']].map(([v, lbl]) => `
+              <button type="button" class="choice-pill ${Number(f.max_context_tokens || 200000) === v ? 'is-selected' : ''}" style="padding:3px 9px;font-size:12px;" data-pick-day0-cfg="max_context_tokens:${v}">${lbl}</button>
+            `).join('')}
+          </div>
+        </div>
+        <div class="field-group" style="margin:0;">
+          <label class="field-label">迭代步数策略（默认无限制）</label>
+          <div class="choice-pills" style="gap:4px;">
+            ${[[0, '无限制'], [20, '20 步暂停'], [50, '50 步暂停']].map(([v, lbl]) => `
+              <button type="button" class="choice-pill ${Number(f.max_steps ?? 0) === v ? 'is-selected' : ''}" style="padding:3px 9px;font-size:12px;" data-pick-day0-cfg="max_steps:${v}">${lbl}</button>
+            `).join('')}
+          </div>
+        </div>
+      </div>
+
       <div class="field-group">
         <div class="flex-between" style="margin-bottom:6px;">
           <label class="field-label" style="margin:0;">效果不达标原因 / 本轮改进要求（可选，会注入上下文）</label>

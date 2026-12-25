@@ -977,25 +977,25 @@ function renderCampaignOverview(ctx) {
         </div>
       </div>
 
-      <!-- 一屏化二级 Tab 切换（告别 2.5 屏瀑布流） -->
+      <!-- 一屏化二级 Tab 切换（工程实现优先：多轮迭代默认置顶） -->
       ${(() => {
-        const cTab = ctx.ui.campaignTab || 'roofline';
+        const cTab = ctx.ui.campaignTab || 'rounds';
         return `
           <div class="flex-between flex-wrap" style="gap:8px;margin-bottom:12px;">
             <div class="pill-tabs" role="tablist">
-              <button type="button" class="pill-tab ${cTab === 'roofline' ? 'active' : ''}" data-campaign-tab="roofline">
-                物理极限与演进趋势
+              <button type="button" class="pill-tab ${cTab === 'rounds' ? 'active' : ''}" data-campaign-tab="rounds">
+                多轮迭代与实现记录 <span class="tab-count">${rounds.length}</span>
               </button>
               <button type="button" class="pill-tab ${cTab === 'benchmarks' ? 'active' : ''}" data-campaign-tab="benchmarks">
                 对标标尺与测试报告 <span class="tab-count">${competitors.length}</span>
               </button>
-              <button type="button" class="pill-tab ${cTab === 'rounds' ? 'active' : ''}" data-campaign-tab="rounds">
-                多轮迭代与回滚记录 <span class="tab-count">${rounds.length}</span>
+              <button type="button" class="pill-tab ${cTab === 'roofline' ? 'active' : ''}" data-campaign-tab="roofline">
+                物理极限与演进趋势
               </button>
             </div>
             <div class="flex-row" style="gap:6px;">
-              ${cTab === 'benchmarks' ? `<button type="button" class="btn btn-sm btn-primary" data-open-competitor-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 录入测试报告 / 竞品</button>` : ''}
               ${cTab === 'rounds' ? `<button type="button" class="btn btn-sm btn-primary" data-open-round-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 开启第 ${nextRoundNo} 轮</button>` : ''}
+              ${cTab === 'benchmarks' ? `<button type="button" class="btn btn-sm btn-primary" data-open-competitor-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 录入测试报告 / 竞品</button>` : ''}
             </div>
           </div>
 

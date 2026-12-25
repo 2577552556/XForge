@@ -62,7 +62,9 @@ def generate_deploy_compose(
     slug = sanitize_slug(model_name, "xengine-model")
     lcfg = _parse_dict_maybe(launch_config)
     camp = campaign if isinstance(campaign, dict) else {}
-    sizing = _parse_dict_maybe(camp.get("sizing_config") if camp.get("sizing_config") is not None else camp.get("sizing_config_json"))
+    camp_sizing = _parse_dict_maybe(camp.get("sizing_config") if camp.get("sizing_config") is not None else camp.get("sizing_config_json"))
+    l_sizing = _parse_dict_maybe(lcfg.get("sizing_config"))
+    sizing = {**camp_sizing, **l_sizing}
     camp_offload = _parse_dict_maybe(camp.get("offload_config") if camp.get("offload_config") is not None else camp.get("offload_config_json"))
     l_offload = _parse_dict_maybe(lcfg.get("offload_config"))
     offload_cfg = l_offload if l_offload else camp_offload

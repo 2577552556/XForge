@@ -121,8 +121,33 @@ export function renderTaskWorkspace(ctx) {
 
   const canAiRepair = blk.isDay0 || day0Runs.length > 0 || /GATE_FAILED|门控未通过|沙箱启动失败|worker initialization failed|Traceback|ImportError|AttributeError|RuntimeError/i.test(`${t.verdict_status || ''}\n${t.error_message || ''}\n${t.log_text || ''}`);
 
-  const taskTone = t.status === 'completed' ? 'success' : t.status === 'failed' ? 'error' : t.status === 'awaiting_review' ? 'warning' : 'navy';
-  const taskLbl = t.status === 'running' ? '执行中' : t.status === 'awaiting_review' ? '待验收' : t.status === 'completed' ? '已完成' : t.status === 'failed' ? '失败' : t.status;
+  const isDay0Adapting = t.status === 'failed' && blk.isDay0 && anyDay0Running;
+  const isDay0Passed = t.status === 'failed' && blk.isDay0 && day0Runs.some((r) => r.validation_ok === true);
+  const isDay0Paused = t.status === 'failed' && blk.isDay0 && day0Runs.some((r) => r.status === 'paused');
+  const taskTone = t.status === 'completed' || isDay0Passed
+    ? 'success'
+    : (isDay0Adapting || isActive)
+      ? 'navy'
+      : (t.status === 'awaiting_review' || isDay0Paused)
+        ? 'warning'
+        : t.status === 'failed'
+          ? 'error'
+          : 'navy';
+  const taskLbl = isDay0Adapting
+    ? 'Day-0 AI 适配中'
+    : isDay0Passed
+      ? 'Day-0 适配通过 · 待立基线'
+      : isDay0Paused
+        ? '预检挂起 · 待续跑'
+        : t.status === 'running'
+          ? '执行中'
+          : t.status === 'awaiting_review'
+            ? '待验收'
+            : t.status === 'completed'
+              ? '已完成'
+              : t.status === 'failed'
+                ? '失败'
+                : t.status;
 
   // Compute single primary CTA slot across the entire workspace viewport (U4.2: <= 1 .btn-primary)
   const primarySlot = (wsTab === 'timeline' && activeRunIsRunning)
@@ -188,7 +213,7 @@ export function renderTaskWorkspace(ctx) {
                 </button>
               ` : ''}
               ${visibleEvents.length
-                ? visibleEvents.map((ev) => renderAgentEventItem(ev)).join('')
+                ? visibleEvents.map((ev, idx) => renderAgentEventItem(ev, { autoOpen: idx >= visibleEvents.length - 2 })).join('')
                 : `<div class="text-xs text-muted" style="padding:14px;">${activeRunIsRunning ? '正在建立 SSE 实时事件流，等待 Agent 输出首个事件…' : '当前过滤条件下暂无事件。'}</div>`}
             </div>
             <button type="button" class="agent-scroll-bottom-pill" style="${unreadCount > 0 ? '' : 'display:none;'}" data-agent-scroll-bottom="${escapeHtml(activeRun.id)}">
@@ -314,11 +339,15 @@ export function renderTaskWorkspace(ctx) {
       })}
 
       ${t.error_message && !activeRun?.validation_ok ? alertBanner({
-        tone: 'error',
-        title: blk.isDay0 ? '离线能力预检阻断 · 需 Day-0 Runner 架构适配' : '任务执行阻断 / 报错信息',
-        fact: t.error_message,
+        tone: anyDay0Running ? 'info' : (isDay0Paused ? 'warning' : 'error'),
+        title: blk.isDay0
+          ? (anyDay0Running ? '离线预检触发 Day-0 自动适配 · AI 工程师正在编写并真机验证 StepRunner' : '离线能力预检挂起 · 需完成 Day-0 Runner 架构适配')
+          : '任务执行阻断 / 报错信息',
+        fact: anyDay0Running
+          ? `首轮离线能力校验发现新架构未内置，平台已自动拦截盲目拉起沙箱并无缝转入 Day-0 Tool-Use Agent 实时适配（当前第 ${activeRun?.current_step || 0} 步）。`
+          : t.error_message,
         cause: blk.isDay0
-          ? `后端 ${blk.backend || '当前目标机'} 暂未内置 ${blk.mType || '该模型'} 的 StepRunner。下方 Tool-Use Agent 实时工作台可直接探查目标机源码与权重并完成 L0–L2 真机校验。`
+          ? `后端 ${blk.backend || '当前目标机'} 暂未内置 ${blk.mType || '该模型'} 的 StepRunner。下方时间轴实时展示每次源码读写、容器 GPU 实测与 L0–L2 门控进度，跑通后一键即可继续立基线。`
           : '',
       }) : ''}
 

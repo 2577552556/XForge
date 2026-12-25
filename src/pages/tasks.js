@@ -77,7 +77,12 @@ const ROUND_DECISION_MAP = {
   rejected: ['未达标 · 已退回', 'error'],
 };
 
-function taskStatusTag(st) {
+function taskStatusTag(st, latestD0 = null, t = null) {
+  if (st === 'failed' && latestD0 && /Day-0|预检阻断|capabilities ERROR/i.test(`${t?.current_step || ''} ${t?.error_message || ''}`)) {
+    if (['queued', 'running'].includes(latestD0.status)) return statusTag('Day-0 适配中', 'navy', true);
+    if (latestD0.validation_ok === true) return statusTag('Day-0 已跑通', 'success', true);
+    if (latestD0.status === 'paused') return statusTag('预检挂起', 'warning', true);
+  }
   const map = {
     queued: ['排队中', 'info'],
     running: ['执行中', 'navy'],
@@ -1401,7 +1406,7 @@ function renderTaskQueue(ctx) {
                       </td>
                       <td class="font-mono text-xs">${escapeHtml(t.machine_name || t.machine_id)} · GPU ${escapeHtml(t.gpu_indices || '0')}</td>
                       <td>
-                        <div class="flex-row flex-wrap" style="gap:5px;">${taskStatusTag(t.status)} ${d0Tag} ${verdictBadge(t.verdict_status)}</div>
+                        <div class="flex-row flex-wrap" style="gap:5px;">${taskStatusTag(t.status, latestD0, t)} ${d0Tag} ${verdictBadge(t.verdict_status)}</div>
                         <div class="text-xs text-muted" style="margin-top:2px;">${escapeHtml(t.current_step || '')}</div>
                       </td>
                       <td class="font-mono text-xs text-subtle">${fmtDate(t.updated_at)}</td>

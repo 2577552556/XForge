@@ -1157,6 +1157,29 @@ function repositionOpenPopovers(ev) {
   });
 }
 
+let _initialScrolledTimelineKey = '';
+
+function autoScrollWorkspaceTimelineOnEnter() {
+  if (!(ctx.ui.route === 'tasks' && ctx.ui.taskView === 'task-detail')) {
+    _initialScrolledTimelineKey = '';
+    return;
+  }
+  const tl = document.querySelector('#page-root [data-agent-timeline]');
+  if (!tl) return;
+  const runId = tl.getAttribute('data-agent-timeline') || '';
+  const hasEvents = Boolean(tl.querySelector('.agent-ev'));
+  if (!runId || !hasEvents) return;
+  const key = `${runId}:${ctx.ui.taskWsEvFilter || 'all'}`;
+  if (_initialScrolledTimelineKey !== key) {
+    _initialScrolledTimelineKey = key;
+    requestAnimationFrame(() => {
+      tl.scrollTop = tl.scrollHeight;
+      if (ctx.ui.agentUnreadByRun) ctx.ui.agentUnreadByRun[runId] = 0;
+      updateUnreadPillDom(runId);
+    });
+  }
+}
+
 function renderPage() {
   const popRoot = document.getElementById('popover-root');
   if (popRoot) popRoot.innerHTML = '';
@@ -1194,6 +1217,7 @@ function renderPage() {
   }
 
   syncFloatingPopovers();
+  autoScrollWorkspaceTimelineOnEnter();
   renderTopbar();
   syncHashFromState();
 }

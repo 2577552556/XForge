@@ -575,9 +575,42 @@ function formatDiffHtml(diffText) {
     .join('');
 }
 
-export function renderAgentEventItem(ev) {
+function cleanAgentToolTitle(rawTitle) {
+  const s = String(rawTitle || '');
+  const map = {
+    run_container_python: 'run_container_python（容器 GPU 执行）',
+    read_file: 'read_file（读取文件）',
+    write_file: 'write_file（落盘源码）',
+    edit_file: 'edit_file（增量修改）',
+    list_files: 'list_files（浏览目录）',
+    grep_search: 'grep_search（检索源码）',
+    verify_ladder: 'verify_ladder（L0–L2 阶梯门控）',
+    register_capability: 'register_capability（注册模型能力）',
+    finish_task: 'finish_task（提交完成）',
+  };
+  let cleaned = s.replace(/\bxforge_xforge_/g, '').replace(/\bxforge_/g, '');
+  Object.entries(map).forEach(([k, v]) => {
+    if (cleaned.startsWith(`${k} `)) cleaned = v + cleaned.slice(k.length);
+    else if (cleaned === k) cleaned = v;
+  });
+  return cleaned;
+}
+
+function summarizeEventPreview(rawText, maxLen = 180) {
+  const lines = String(rawText || '')
+    .replace(/\[STDOUT\]|\[STDERR\]/g, '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('import base64; exec(compile('));
+  if (!lines.length) return '';
+  const joined = lines.slice(0, 2).join(' · ');
+  return joined.length > maxLen ? `${joined.slice(0, maxLen)}…` : joined;
+}
+
+export function renderAgentEventItem(ev, opts = {}) {
   const et = ev.event_type || 'status';
   const p = ev.payload || {};
+  const autoOpen = Boolean(opts.autoOpen);
   const isFail = (et === 'tool_result' && p.ok === false) || (et === 'gate_check' && p.ok === false) || et === 'error';
   const badgeMap = {
     thinking: ['思考', 'navy'],
@@ -594,18 +627,21 @@ export function renderAgentEventItem(ev) {
   };
   const [bLbl, bTone] = badgeMap[et] || ['事件', 'neutral'];
   const ts = ev.created_at ? String(ev.created_at).slice(11, 19) : '';
+  const displayTitle = cleanAgentToolTitle(ev.title || et);
 
   let bodyHtml = '';
   if (et === 'file_diff' && p.diff) {
-    bodyHtml = `<details open><summary class="text-xs text-muted" style="cursor:pointer;margin-top:4px;">查看 Diff (${escapeHtml(p.path || '')})</summary><div class="agent-ev-body font-mono">${formatDiffHtml(p.diff)}</div></details>`;
+    bodyHtml = `<details ${autoOpen ? 'open' : ''}><summary class="text-xs text-muted" style="cursor:pointer;margin-top:4px;">查看代码 Diff：${escapeHtml(p.path || '')}（${Number(p.bytes || 0)} B）</summary><div class="agent-ev-body font-mono">${formatDiffHtml(p.diff)}</div></details>`;
   } else if (et === 'thinking' && p.text) {
-    bodyHtml = `<details><summary class="text-xs text-muted" style="cursor:pointer;margin-top:4px;">展开模型思考过程</summary><div class="agent-ev-body">${escapeHtml(p.text)}</div></details>`;
+    const prev = summarizeEventPreview(p.text, 200);
+    bodyHtml = `<details ${autoOpen ? 'open' : ''}><summary class="text-xs" style="cursor:pointer;margin-top:4px;color:var(--c-ink-2);line-height:1.45;">${escapeHtml(prev || '展开模型思考过程')}</summary><div class="agent-ev-body">${escapeHtml(p.text)}</div></details>`;
   } else if (et === 'tool_call' && p.args) {
     bodyHtml = `<div class="agent-ev-body font-mono">${escapeHtml(JSON.stringify(p.args, null, 2))}</div>`;
   } else if (et === 'tool_result' && p.output) {
-    bodyHtml = `<details ${p.ok === false ? 'open' : ''}><summary class="text-xs text-muted" style="cursor:pointer;margin-top:4px;">${p.ok === false ? '查看报错输出' : '展开工具输出'}</summary><div class="agent-ev-body font-mono">${escapeHtml(p.output)}</div></details>`;
+    const prev = summarizeEventPreview(p.output, 190);
+    bodyHtml = `<details ${p.ok === false || autoOpen ? 'open' : ''}><summary class="text-xs font-mono" style="cursor:pointer;margin-top:4px;color:${p.ok === false ? 'var(--c-error-ink)' : 'var(--c-ink-2)'};line-height:1.45;">${escapeHtml(prev || (p.ok === false ? '查看报错输出' : '展开工具输出'))}</summary><div class="agent-ev-body font-mono">${escapeHtml(p.output)}</div></details>`;
   } else if (et === 'gate_check' && p.log) {
-    bodyHtml = `<details ${p.ok === false ? 'open' : ''}><summary class="text-xs text-muted" style="cursor:pointer;margin-top:4px;">查看 ${escapeHtml(p.level || '')} 校验详情</summary><div class="agent-ev-body font-mono">${escapeHtml(p.log)}</div></details>`;
+    bodyHtml = `<details ${p.ok === false || autoOpen ? 'open' : ''}><summary class="text-xs text-muted" style="cursor:pointer;margin-top:4px;">${escapeHtml(p.summary || `查看 ${p.level || ''} 校验详情`)}</summary><div class="agent-ev-body font-mono">${escapeHtml(p.log)}</div></details>`;
   } else if (et === 'assistant_text' && p.text) {
     bodyHtml = `<div class="agent-ev-body" style="font-family:inherit;">${escapeHtml(p.text)}</div>`;
   } else if (et === 'user_steer' && p.message) {
@@ -618,7 +654,7 @@ export function renderAgentEventItem(ev) {
         <div class="flex-row flex-wrap" style="gap:6px;">
           ${ev.step_no ? `<span class="font-mono text-xs text-subtle">S${ev.step_no}</span>` : ''}
           ${statusTag(bLbl, bTone, false)}
-          <strong class="text-xs">${escapeHtml(ev.title || et)}</strong>
+          <strong class="text-xs">${escapeHtml(displayTitle)}</strong>
         </div>
         <span class="font-mono text-xs text-subtle">${escapeHtml(ts)}</span>
       </div>

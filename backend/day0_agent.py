@@ -29,6 +29,7 @@ from typing import Any
 
 import httpx
 
+from .agent_runtime import run_tool_use_day0_agent
 from .db import get_conn, utc_now
 from .local_catalog import get_builtin_root
 from .prober import _run_remote_or_local
@@ -823,6 +824,74 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
     coder_label = f"{coder_model.get('display_name') or coder_model['model_id']} ({coder_prov.get('name') or ''})"
     arch_label = f"{arch_model.get('display_name') or arch_model['model_id']} ({arch_prov.get('name') or ''})" if (arch_prov and arch_model) else coder_label
     rev_label = f"{rev_model.get('display_name') or rev_model['model_id']} ({rev_prov.get('name') or ''})" if (rev_prov and rev_model) else coder_label
+
+    # Prefer True Tool-Use ReAct Agent Runtime when target workspace is ready and provider is OpenAI-compatible
+    ptype = coder_prov.get("provider_type", "openai_compatible")
+    can_tool_use = bool(
+        auto_apply
+        and machine_d
+        and (task_d.get("work_dir") or "").strip()
+        and ptype in ("openai_compatible", "local_xengine", "openai", "deepseek")
+    )
+    if can_tool_use:
+        _append_run_log(
+            run_id,
+            f"启动第 {run_d['attempt_no']} 次 Tool-Use Agent Runtime（模型={coder_label}，实时流式工具闭环 + 阶梯真机验证 L0→L2）",
+        )
+        res = run_tool_use_day0_agent(
+            run_id=run_id,
+            task=task_d,
+            machine=machine_d,
+            weight=weight_d,
+            base_image=base_image,
+            provider=coder_prov,
+            model=coder_model,
+            backend=run_d["backend"],
+            model_type=run_d["model_type"],
+            precision=run_d.get("precision") or "bf16",
+            world_size=int(run_d.get("world_size") or 1),
+            system_prompt=run_d["system_prompt"],
+            user_prompt=run_d["user_prompt"],
+            max_steps=24,
+            log_cb=lambda m: _append_run_log(run_id, m),
+        )
+        final_status = res.get("status") or ("completed" if res.get("ok") else "needs_retry")
+        val_summary = res.get("validation_summary") or res.get("error") or ""
+        _append_task_log_note(
+            run_d["task_id"],
+            f"[Day-0 Agent #{run_d['attempt_no']}] 已结束（状态={final_status}，{val_summary[:180]}）",
+        )
+        conn = get_conn()
+        try:
+            conn.execute(
+                """
+                UPDATE day0_runs
+                SET status = ?, raw_response = ?, generated_files_json = ?,
+                    apply_dir = ?, applied = ?, validation_ok = ?,
+                    validation_summary = ?, validation_log = ?, error_message = ?,
+                    agent_trace_json = ?, finished_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    final_status,
+                    res.get("raw_response") or "",
+                    json.dumps(res.get("files") or [], ensure_ascii=False),
+                    res.get("apply_dir") or "",
+                    1 if res.get("applied") else 0,
+                    None if res.get("validation_ok") is None else (1 if res.get("validation_ok") else 0),
+                    val_summary,
+                    res.get("validation_log") or "",
+                    res.get("error") or "",
+                    json.dumps(res.get("trace") or [], ensure_ascii=False),
+                    utc_now(),
+                    utc_now(),
+                    run_id,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return
 
     _append_run_log(
         run_id,

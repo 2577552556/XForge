@@ -1447,6 +1447,90 @@ function day0StatusTag(run) {
   return statusTag(`编写失败 #${run.attempt_no}`, 'error', false);
 }
 
+function formatDiffHtml(diffText) {
+  return String(diffText || '')
+    .split('\n')
+    .map((ln) => {
+      const esc = escapeHtml(ln);
+      if (ln.startsWith('+') && !ln.startsWith('+++')) return `<span class="agent-diff-line-add">${esc}</span>`;
+      if (ln.startsWith('-') && !ln.startsWith('---')) return `<span class="agent-diff-line-del">${esc}</span>`;
+      if (ln.startsWith('@@')) return `<span class="agent-diff-line-hunk">${esc}</span>`;
+      return `<span>${esc}</span>\n`;
+    })
+    .join('');
+}
+
+export function renderAgentEventItem(ev) {
+  const et = ev.event_type || 'status';
+  const p = ev.payload || {};
+  const isFail = (et === 'tool_result' && p.ok === false) || (et === 'gate_check' && p.ok === false) || et === 'error';
+  const badgeMap = {
+    thinking: ['思考', 'navy'],
+    assistant_text: ['说明', 'neutral'],
+    tool_call: ['工具调用', 'navy'],
+    tool_result: [p.ok === false ? '工具失败' : '工具输出', p.ok === false ? 'error' : 'success'],
+    file_diff: ['代码变更', 'warning'],
+    gate_check: [p.ok ? '门控通过' : '门控未过', p.ok ? 'success' : 'error'],
+    user_steer: ['人工纠偏', 'navy'],
+    error: ['异常', 'error'],
+    done: ['结束', p.status === 'completed' ? 'success' : 'warning'],
+    status: ['状态', 'neutral'],
+  };
+  const [bLbl, bTone] = badgeMap[et] || ['事件', 'neutral'];
+  const ts = ev.created_at ? String(ev.created_at).slice(11, 19) : '';
+
+  let bodyHtml = '';
+  if (et === 'file_diff' && p.diff) {
+    bodyHtml = `<details open><summary class="text-xs text-muted" style="cursor:pointer;margin-top:4px;">查看 Diff (${escapeHtml(p.path || '')})</summary><div class="agent-ev-body">${formatDiffHtml(p.diff)}</div></details>`;
+  } else if (et === 'thinking' && p.text) {
+    bodyHtml = `<details><summary class="text-xs text-muted" style="cursor:pointer;margin-top:4px;">展开模型思考过程</summary><div class="agent-ev-body">${escapeHtml(p.text)}</div></details>`;
+  } else if (et === 'tool_call' && p.args) {
+    bodyHtml = `<div class="agent-ev-body">${escapeHtml(JSON.stringify(p.args, null, 2))}</div>`;
+  } else if (et === 'tool_result' && p.output) {
+    bodyHtml = `<details ${p.ok === false ? 'open' : ''}><summary class="text-xs text-muted" style="cursor:pointer;margin-top:4px;">${p.ok === false ? '查看报错输出' : '展开工具输出'}</summary><div class="agent-ev-body">${escapeHtml(p.output)}</div></details>`;
+  } else if (et === 'gate_check' && p.log) {
+    bodyHtml = `<details ${p.ok === false ? 'open' : ''}><summary class="text-xs text-muted" style="cursor:pointer;margin-top:4px;">查看 ${escapeHtml(p.level || '')} 校验详情</summary><div class="agent-ev-body">${escapeHtml(p.log)}</div></details>`;
+  } else if (et === 'assistant_text' && p.text) {
+    bodyHtml = `<div class="agent-ev-body" style="font-family:inherit;">${escapeHtml(p.text)}</div>`;
+  } else if (et === 'user_steer' && p.message) {
+    bodyHtml = `<div class="agent-ev-body" style="font-family:inherit;">${escapeHtml(p.message)}</div>`;
+  }
+
+  return `
+    <div class="agent-ev ev-${escapeHtml(et)} ${isFail ? 'is-fail' : ''}" data-agent-ev-id="${Number(ev.id || 0)}">
+      <div class="agent-ev-head">
+        <div class="flex-row flex-wrap" style="gap:6px;">
+          ${ev.step_no ? `<span class="font-mono text-xs text-subtle">S${ev.step_no}</span>` : ''}
+          ${statusTag(bLbl, bTone)}
+          <strong class="text-xs">${escapeHtml(ev.title || et)}</strong>
+        </div>
+        <span class="font-mono text-xs text-subtle">${escapeHtml(ts)}</span>
+      </div>
+      ${bodyHtml}
+    </div>
+  `;
+}
+
+export function renderAgentGateBar(events) {
+  const gates = {};
+  for (const ev of (events || [])) {
+    if (ev.event_type === 'gate_check' && ev.payload?.level) {
+      gates[ev.payload.level] = ev.payload;
+    }
+  }
+  const defs = [
+    ['L0', 'L0 语法与能力'],
+    ['L1', 'L1 容器导入与接口'],
+    ['L2', 'L2 权重与初始化'],
+  ];
+  return defs.map(([lvl, label]) => {
+    const g = gates[lvl];
+    const cls = g ? (g.ok ? 'is-ok' : 'is-fail') : '';
+    const mark = g ? (g.ok ? '✓' : '✕') : '○';
+    return `<span class="agent-gate-pill ${cls}">${mark} ${escapeHtml(label)}</span>`;
+  }).join('');
+}
+
 function buildTaskDetail(ctx, d) {
   const t = (ctx.data.tasks || []).find((x) => x.id === d.id);
   if (!t) return { titleHtml: '任务详情', size: 'xl', tabs: [], bodyHtml: '', footerHtml: '' };
@@ -1463,7 +1547,7 @@ function buildTaskDetail(ctx, d) {
   const activeRun = day0Runs.find((r) => r.id === activeRunId) || null;
   const anyDay0Running = day0Runs.some((r) => ['queued', 'running'].includes(r.status));
 
-  const canAiRepair = blk.isDay0 || /沙箱启动失败|worker initialization failed|engine launch failed|Traceback|ImportError|AttributeError|RuntimeError/i.test(`${t.error_message || ''}\n${t.log_text || ''}`);
+  const canAiRepair = blk.isDay0 || /GATE_FAILED|门控未通过|沙箱启动失败|worker initialization failed|engine launch failed|Traceback|ImportError|AttributeError|RuntimeError/i.test(`${t.verdict_status || ''}\n${t.error_message || ''}\n${t.log_text || ''}`);
   const blockActionHtml = t.error_message ? `
     <div class="flex-row flex-wrap" style="gap:6px;">
       ${canAiRepair ? `<button type="button" class="btn btn-sm btn-primary" data-open-day0-retry="${escapeHtml(t.id)}">${icon('sparkles', 13)} ${day0Runs.length ? '不达标 · 再次触发 AI 编写' : (blk.isDay0 ? '立即触发 AI 编写 Runner' : '携带报错触发 AI 修复')}</button>` : ''}
@@ -1476,11 +1560,14 @@ function buildTaskDetail(ctx, d) {
     </div>
   ` : '';
 
+  const activeRunEvents = activeRun ? ((ctx.ui.agentEventsByRun || {})[activeRun.id] || []) : [];
+  const activeRunIsRunning = Boolean(activeRun && ['queued', 'running'].includes(activeRun.status));
+
   const day0PanelHtml = (blk.isDay0 || day0Runs.length > 0) ? `
     <div class="eng-section" style="margin:0;">
       <div class="eng-section-head">
         <div class="flex-row flex-wrap" style="gap:8px;">
-          <strong class="text-sm">${icon('sparkles', 14)} Day-0 StepRunner AI 自动编写与迭代</strong>
+          <strong class="text-sm">${icon('sparkles', 14)} Day-0 Tool-Use Agent 实时工作台</strong>
           ${day0StatusTag(activeRun)}
           ${day0Runs.length > 1 ? `
             <div class="choice-pills" style="gap:4px;">
@@ -1493,6 +1580,7 @@ function buildTaskDetail(ctx, d) {
           ` : ''}
         </div>
         <div class="flex-row flex-wrap" style="gap:6px;">
+          ${activeRunIsRunning ? `<button type="button" class="btn btn-sm btn-danger-soft" data-cancel-day0-run="${escapeHtml(activeRun.id)}">中止 Agent</button>` : ''}
           ${activeRun?.validation_ok && activeRun?.apply_dir ? `<button type="button" class="btn btn-sm btn-primary" data-promote-day0-run="${escapeHtml(activeRun.id)}">${icon('play', 13)} 使用此 Runner 继续部署立基线</button>` : ''}
           <button type="button" class="btn btn-sm" data-open-day0-prompt="1">修改默认提示词</button>
           <button type="button" class="btn btn-sm ${activeRun?.validation_ok ? '' : 'btn-primary'}" data-open-day0-retry="${escapeHtml(t.id)}" ${anyDay0Running ? 'disabled' : ''}>
@@ -1503,7 +1591,7 @@ function buildTaskDetail(ctx, d) {
       <div class="eng-section-body flex-col" style="gap:10px;">
         ${!activeRun ? `
           <div class="text-xs text-muted">
-            检测到当前后端（<code>${escapeHtml(blk.backend || '未知')}</code>）缺少 <code>${escapeHtml(blk.model_type || '该模型')}</code> 的 StepRunner。新任务在离线预检发现缺少 Runner 时会自动触发 AI 编写；您也可以点击右上角按钮立即手动触发或修改提示词。
+            检测到当前后端（<code>${escapeHtml(blk.backend || '未知')}</code>）缺少 <code>${escapeHtml(blk.model_type || '该模型')}</code> 的 StepRunner。新任务在离线预检发现缺少 Runner 时会自动启动 Tool-Use Agent 编写并验证；您也可以点击右上角按钮立即手动触发或修改提示词。
           </div>
         ` : `
           <div class="kv-grid cols-3" style="margin:0;">
@@ -1517,8 +1605,15 @@ function buildTaskDetail(ctx, d) {
             </div>
             <div class="kv-item">
               <div class="kv-key">校验结论</div>
-              <div class="kv-val text-xs">${escapeHtml(activeRun.validation_summary || activeRun.error_message || (['queued', 'running'].includes(activeRun.status) ? 'AI 正在编写与校验中…' : '—'))}</div>
+              <div class="kv-val text-xs">${escapeHtml(activeRun.validation_summary || activeRun.error_message || (activeRunIsRunning ? 'Tool-Use Agent 正在实时读取源码、编写并验证…' : '—'))}</div>
             </div>
+          </div>
+          <div class="agent-gate-bar">
+            <span class="text-xs fw-600" style="color:var(--c-ink);">阶梯式真机门控：</span>
+            <div class="flex-row flex-wrap" style="gap:6px;" data-agent-gate-bar="${escapeHtml(activeRun.id)}">
+              ${renderAgentGateBar(activeRunEvents)}
+            </div>
+            ${activeRunIsRunning ? `<span class="text-xs text-subtle" style="margin-left:auto;">● SSE 实时流已连接</span>` : ''}
           </div>
           ${activeRun.status === 'needs_model' ? `
             <div class="flex-between flex-wrap" style="gap:8px;padding:8px 10px;border-radius:var(--r-md);background:var(--c-warning-bg);border:1px solid var(--c-warning-border);">
@@ -1531,31 +1626,25 @@ function buildTaskDetail(ctx, d) {
               <strong>本轮人工改进要求：</strong>${escapeHtml(activeRun.user_feedback)}
             </div>
           ` : ''}
-          ${(activeRun.agent_trace || []).length ? `
-            <div class="eng-soft-block" style="padding:10px 12px;">
-              <div class="text-xs fw-600" style="margin-bottom:8px;color:var(--c-ink);">多 Agent 协同流水线（Architect → Coder → Reviewer 自动闭环修复）</div>
-              <div class="flex-col" style="gap:6px;">
-                ${activeRun.agent_trace.map((st) => {
-                  const tone = st.status === 'completed' ? 'success' : st.status === 'running' ? 'navy' : st.status === 'warning' ? 'warning' : 'error';
-                  const lbl = st.status === 'completed' ? '完成' : st.status === 'running' ? '执行中' : st.status === 'warning' ? '触发修复' : '失败';
-                  return `
-                    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:7px 9px;border-radius:var(--r-sm);background:var(--c-surface);border:1px solid var(--c-border-subtle);">
-                      <div style="min-width:0;flex:1;">
-                        <div class="flex-row flex-wrap" style="gap:6px;">
-                          <strong class="text-xs">${escapeHtml(st.title || st.agent)}</strong>
-                          ${statusTag(lbl, tone, st.status === 'running')}
-                          <span class="font-mono text-xs text-subtle">${escapeHtml(st.model || '')}${st.elapsed_s ? ` · ${st.elapsed_s}s` : ''}</span>
-                        </div>
-                        ${st.summary ? `<div class="text-xs text-muted" style="margin-top:4px;white-space:pre-wrap;line-height:1.45;">${escapeHtml(st.summary.slice(0, 280))}${st.summary.length > 280 ? '…' : ''}</div>` : ''}
-                      </div>
-                    </div>
-                  `;
-                }).join('')}
-              </div>
+          <div class="flex-col" style="gap:6px;">
+            <div class="flex-between">
+              <span class="text-xs fw-600" style="color:var(--c-ink);">实时透明执行时间轴（思考 / 工具调用 / Diff / 真机门控）</span>
+              <span class="font-mono text-xs text-subtle" data-agent-ev-count="${escapeHtml(activeRun.id)}">${activeRunEvents.length} 条事件</span>
+            </div>
+            <div class="agent-timeline" data-agent-timeline="${escapeHtml(activeRun.id)}">
+              ${activeRunEvents.length
+                ? activeRunEvents.map((ev) => renderAgentEventItem(ev)).join('')
+                : `<div class="text-xs text-muted" style="padding:8px;">${activeRunIsRunning ? '正在建立 SSE 实时流，等待 Agent 输出首个事件…' : '该轮次暂无结构化时间轴事件（历史旧版流水线记录请展开下方日志）。'}</div>`}
+            </div>
+          </div>
+          ${activeRunIsRunning ? `
+            <div class="agent-steer-bar">
+              <input type="text" class="input-ctrl" style="flex:1;height:34px;font-size:12.5px;" data-day0-steer-input="${escapeHtml(activeRun.id)}" placeholder="运行中实时插话纠偏：例如“参考 qwen35_dense_sm120.py 的权重加载方式”…" />
+              <button type="button" class="btn btn-sm btn-primary" data-send-day0-steer="${escapeHtml(activeRun.id)}">发送指令</button>
             </div>
           ` : ''}
           ${(activeRun.generated_files || []).length ? `
-            <details class="card-l3" open>
+            <details class="card-l3">
               <summary class="text-xs fw-600" style="cursor:pointer;">
                 AI 生成源码（${activeRun.generated_files.length} 个文件${activeRun.applied && activeRun.apply_dir ? ` · 已写入 ${escapeHtml(activeRun.apply_dir)}` : ''}）
               </summary>
@@ -1566,12 +1655,12 @@ function buildTaskDetail(ctx, d) {
           ` : ''}
           ${activeRun.validation_log ? `
             <details class="card-l3">
-              <summary class="text-xs fw-600" style="cursor:pointer;">自动校验日志（py_compile + capabilities --json）</summary>
+              <summary class="text-xs fw-600" style="cursor:pointer;">自动校验日志（L0→L2 真机复检）</summary>
               <div style="margin-top:8px;">${codeBlock({ title: 'validation.log', lang: 'log', content: activeRun.validation_log })}</div>
             </details>
           ` : ''}
-          <details class="card-l3" ${['queued', 'running', 'failed'].includes(activeRun.status) ? 'open' : ''}>
-            <summary class="text-xs fw-600" style="cursor:pointer;">AI 编写执行日志（${['queued', 'running'].includes(activeRun.status) ? '实时刷新中' : '已结束'}）</summary>
+          <details class="card-l3">
+            <summary class="text-xs fw-600" style="cursor:pointer;">底层执行日志（${activeRunIsRunning ? '实时刷新中' : '已结束'}）</summary>
             <div style="margin-top:8px;">${codeBlock({ title: `day0-${activeRun.attempt_no}.log`, lang: 'log', content: activeRun.log_text || '等待输出…' })}</div>
           </details>
         `}

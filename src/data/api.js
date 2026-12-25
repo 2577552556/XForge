@@ -168,4 +168,12 @@ export const api = {
     request('POST', `/api/tasks/${encodeURIComponent(taskId)}/day0-runs`, payload),
   promoteDay0Run: (runId) =>
     request('POST', `/api/day0-runs/${encodeURIComponent(runId)}/promote`),
+  getDay0Events: (runId, afterId = 0) =>
+    request('GET', `/api/day0-runs/${encodeURIComponent(runId)}/events?after_id=${Number(afterId || 0)}`),
+  cancelDay0Run: (runId) =>
+    request('POST', `/api/day0-runs/${encodeURIComponent(runId)}/cancel`),
+  steerDay0Run: (runId, message) =>
+    request('POST', `/api/day0-runs/${encodeURIComponent(runId)}/steer`, { message }),
+  getDay0StreamUrl: (runId, afterId = 0) =>
+    `/api/day0-runs/${encodeURIComponent(runId)}/stream?after_id=${Number(afterId || 0)}`,
 };

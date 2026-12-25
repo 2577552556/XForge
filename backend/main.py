@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import queue
 import re
 import sqlite3
 import threading
@@ -12,10 +13,17 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .agent_events import (
+    cancel_agent_run,
+    list_events,
+    steer_agent_run,
+    subscribe as subscribe_agent_events,
+    unsubscribe as unsubscribe_agent_events,
+)
 from .ai_tester import BUILTIN_PROVIDER_PRESETS, discover_provider_models, test_ai_model, test_ai_provider
 from .campaigns import compute_roofline, parse_tester_report_text
 from .day0_agent import (
@@ -3916,6 +3924,97 @@ def api_trigger_task_day0_run(task_id: str, body: Day0TriggerIn) -> dict[str, An
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+class AgentSteerIn(BaseModel):
+    message: str = Field(..., min_length=1)
+
+
+@app.get("/api/day0-runs/{run_id}/events")
+def api_list_day0_events(run_id: str, after_id: int = 0) -> list[dict[str, Any]]:
+    return list_events(run_id, after_id=after_id)
+
+
+@app.get("/api/day0-runs/{run_id}/stream")
+def api_stream_day0_events(run_id: str, after_id: int = 0):
+    """Real-time SSE stream of structured Agent events (thinking, tool_call, tool_result, file_diff, gate_check, done)."""
+    def _gen():
+        q = subscribe_agent_events(run_id)
+        last_id = int(after_id or 0)
+        try:
+            # Flush historical events first
+            for ev in list_events(run_id, after_id=last_id):
+                last_id = max(last_id, int(ev["id"]))
+                yield f"id: {ev['id']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                if ev.get("event_type") == "done":
+                    return
+
+            # Check if run already finished (e.g. legacy run with no done event)
+            conn = get_conn()
+            try:
+                row = conn.execute("SELECT status FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+                st = row["status"] if row else ""
+            finally:
+                conn.close()
+            if st and st not in ("queued", "running"):
+                yield f"event: end\ndata: {json.dumps({'status': st}, ensure_ascii=False)}\n\n"
+                return
+
+            while True:
+                try:
+                    ev = q.get(timeout=12.0)
+                    if int(ev["id"]) <= last_id:
+                        continue
+                    last_id = int(ev["id"])
+                    yield f"id: {ev['id']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    if ev.get("event_type") == "done":
+                        return
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+                    conn = get_conn()
+                    try:
+                        row = conn.execute("SELECT status FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+                        st = row["status"] if row else ""
+                    finally:
+                        conn.close()
+                    if st and st not in ("queued", "running"):
+                        yield f"event: end\ndata: {json.dumps({'status': st}, ensure_ascii=False)}\n\n"
+                        return
+        finally:
+            unsubscribe_agent_events(run_id, q)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/day0-runs/{run_id}/cancel")
+def api_cancel_day0_run(run_id: str) -> dict[str, Any]:
+    ok = cancel_agent_run(run_id)
+    return {"ok": ok, "run_id": run_id}
+
+
+@app.post("/api/day0-runs/{run_id}/steer")
+def api_steer_day0_run(run_id: str, body: AgentSteerIn) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT task_id, status FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+    finally:
+        conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"未找到 Agent 运行记录：{run_id}")
+    if row["status"] not in ("queued", "running"):
+        raise HTTPException(status_code=400, detail="当前 Agent 已结束运行，请使用「再次触发 AI」开启新一轮。")
+    ok = steer_agent_run(run_id, body.message, task_id=row["task_id"] or "")
+    if not ok:
+        raise HTTPException(status_code=409, detail="Agent 尚未进入工具循环或即将结束，请稍后重试。")
+    return {"ok": True, "run_id": run_id}
 
 
 @app.post("/api/day0-runs/{run_id}/promote")

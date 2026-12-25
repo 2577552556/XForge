@@ -1,6 +1,12 @@
 // XForge Main Application Controller — Full Phase 1 Real FastAPI + SQLite Integration
 import { icon } from './components/icons.js';
-import { closeAllOverlays, renderOverlays, showToast } from './components/overlays.js';
+import {
+  closeAllOverlays,
+  renderAgentEventItem,
+  renderAgentGateBar,
+  renderOverlays,
+  showToast,
+} from './components/overlays.js';
 import { escapeHtml } from './components/primitives.js';
 import { api } from './data/api.js';
 import { renderAgent } from './pages/agent.js';
@@ -165,11 +171,118 @@ const ctx = {
     sandboxModel: localStorage.getItem('xforge_sandbox_model') || '',
     chatHistory: {},
     issueQuery: '',
+    agentEventsByRun: {},
   },
   renderOverlays() {
     renderOverlays(ctx);
+    syncDay0EventStream();
   },
 };
+
+let _day0EventSource = null;
+let _day0StreamRunId = '';
+
+function stopDay0EventStream() {
+  if (_day0EventSource) {
+    try { _day0EventSource.close(); } catch { /* ignore */ }
+    _day0EventSource = null;
+  }
+  _day0StreamRunId = '';
+}
+
+function appendAgentEventToDom(runId, ev) {
+  ctx.ui.agentEventsByRun = ctx.ui.agentEventsByRun || {};
+  const list = ctx.ui.agentEventsByRun[runId] || [];
+  if (list.some((x) => x.id === ev.id)) return;
+  list.push(ev);
+  ctx.ui.agentEventsByRun[runId] = list;
+
+  const tl = document.querySelector(`[data-agent-timeline="${CSS.escape(runId)}"]`);
+  if (tl) {
+    if (list.length === 1) tl.innerHTML = '';
+    tl.insertAdjacentHTML('beforeend', renderAgentEventItem(ev));
+    tl.scrollTop = tl.scrollHeight;
+  }
+  const cntEl = document.querySelector(`[data-agent-ev-count="${CSS.escape(runId)}"]`);
+  if (cntEl) cntEl.textContent = `${list.length} 条事件`;
+  if (ev.event_type === 'gate_check') {
+    const gb = document.querySelector(`[data-agent-gate-bar="${CSS.escape(runId)}"]`);
+    if (gb) gb.innerHTML = renderAgentGateBar(list);
+  }
+}
+
+async function syncDay0EventStream() {
+  if (ctx.ui.drawer?.type !== 'task-detail') {
+    stopDay0EventStream();
+    return;
+  }
+  const t = (ctx.data.tasks || []).find((x) => x.id === ctx.ui.drawer.id);
+  if (!t) {
+    stopDay0EventStream();
+    return;
+  }
+  const runs = (ctx.data.day0Runs || [])
+    .filter((r) => r.task_id === t.id)
+    .sort((a, b) => (b.attempt_no || 0) - (a.attempt_no || 0));
+  const activeRunId = ctx.ui.drawer.day0RunId && runs.some((r) => r.id === ctx.ui.drawer.day0RunId)
+    ? ctx.ui.drawer.day0RunId
+    : runs[0]?.id;
+  const activeRun = runs.find((r) => r.id === activeRunId);
+  if (!activeRun) {
+    stopDay0EventStream();
+    return;
+  }
+
+  const runId = activeRun.id;
+  const isRunning = ['queued', 'running'].includes(activeRun.status);
+
+  if (!isRunning) {
+    if (_day0StreamRunId === runId) stopDay0EventStream();
+    if (!ctx.ui.agentEventsByRun[runId]) {
+      try {
+        const evs = await api.getDay0Events(runId, 0);
+        ctx.ui.agentEventsByRun[runId] = evs || [];
+        if (ctx.ui.drawer?.type === 'task-detail') renderOverlays(ctx);
+      } catch { /* ignore */ }
+    }
+    return;
+  }
+
+  if (_day0StreamRunId === runId && _day0EventSource) return;
+  stopDay0EventStream();
+  _day0StreamRunId = runId;
+
+  const existing = ctx.ui.agentEventsByRun[runId] || [];
+  const lastId = existing.length ? existing[existing.length - 1].id : 0;
+  const es = new EventSource(api.getDay0StreamUrl(runId, lastId));
+  _day0EventSource = es;
+
+  es.onmessage = (msg) => {
+    try {
+      const ev = JSON.parse(msg.data);
+      appendAgentEventToDom(runId, ev);
+      if (ev.event_type === 'done') {
+        stopDay0EventStream();
+        reloadBootstrap(true).then(() => {
+          if (ctx.ui.drawer?.type === 'task-detail') {
+            renderOverlays(ctx);
+            syncDay0EventStream();
+          }
+        }).catch(() => {});
+      }
+    } catch { /* ignore */ }
+  };
+  es.addEventListener('end', () => {
+    stopDay0EventStream();
+    reloadBootstrap(true).then(() => {
+      if (ctx.ui.drawer?.type === 'task-detail') renderOverlays(ctx);
+    }).catch(() => {});
+  });
+  es.onerror = () => {
+    // Allow browser auto-reconnect while running; stop if drawer closed
+    if (ctx.ui.drawer?.type !== 'task-detail') stopDay0EventStream();
+  };
+}
 
 function parseHashRoute() {
   const hash = (window.location.hash || '#dashboard').replace(/^#\/?/, '').split('?')[0];
@@ -352,7 +465,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-pick-sizing-tier],[data-pick-sizing],[data-toggle-sizing],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-open-suite-form],[data-suite-template],[data-suite-pick],[data-suite-toggle-gate],[data-suite-add-gate],[data-suite-remove-gate],[data-suite-cgate-pick],[data-suite-add-scenario],[data-suite-remove-scenario],[data-suite-sc-pick],[data-suite-toggle-agent-trace],[data-submit-suite],[data-delete-suite],[data-use-suite-for-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-select-day0-attempt],[data-promote-day0-run],[data-open-day0-retry],[data-pick-day0-model],[data-day0-quick-feedback],[data-day0-rerender-prompt],[data-submit-day0-retry],[data-open-day0-prompt],[data-submit-day0-prompt],[data-jump-day0-round],[data-jump-task-issue],[data-retry-task],[data-jump-campaign],[data-jump-components],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-pick-sizing-tier],[data-pick-sizing],[data-toggle-sizing],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-open-suite-form],[data-suite-template],[data-suite-pick],[data-suite-toggle-gate],[data-suite-add-gate],[data-suite-remove-gate],[data-suite-cgate-pick],[data-suite-add-scenario],[data-suite-remove-scenario],[data-suite-sc-pick],[data-suite-toggle-agent-trace],[data-submit-suite],[data-delete-suite],[data-use-suite-for-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-select-day0-attempt],[data-promote-day0-run],[data-cancel-day0-run],[data-send-day0-steer],[data-open-day0-retry],[data-pick-day0-model],[data-day0-quick-feedback],[data-day0-rerender-prompt],[data-submit-day0-retry],[data-open-day0-prompt],[data-submit-day0-prompt],[data-jump-day0-round],[data-jump-task-issue],[data-retry-task],[data-jump-campaign],[data-jump-components],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -383,7 +496,7 @@ document.addEventListener('click', async (e) => {
     }
     if (el.dataset.closeOverlay) {
       if (el.dataset.closeOverlay === 'modal') ctx.ui.modal = null;
-      else ctx.ui.drawer = null;
+      else { ctx.ui.drawer = null; stopDay0EventStream(); }
       renderOverlays(ctx);
       return;
     }
@@ -1651,10 +1764,27 @@ document.addEventListener('click', async (e) => {
       renderPage();
       return;
     }
-    if (el.dataset.openTaskDetail) { ctx.ui.drawer = { type: 'task-detail', id: el.dataset.openTaskDetail }; renderOverlays(ctx); return; }
+    if (el.dataset.openTaskDetail) { ctx.ui.drawer = { type: 'task-detail', id: el.dataset.openTaskDetail }; renderOverlays(ctx); syncDay0EventStream(); return; }
     if (el.dataset.selectDay0Attempt && ctx.ui.drawer?.type === 'task-detail') {
       ctx.ui.drawer.day0RunId = el.dataset.selectDay0Attempt;
       renderOverlays(ctx);
+      syncDay0EventStream();
+      return;
+    }
+    if (el.dataset.cancelDay0Run) {
+      const rid = el.dataset.cancelDay0Run;
+      await api.cancelDay0Run(rid);
+      showToast('已发送中止指令，Agent 将在当前步骤安全停止', 'warning');
+      return;
+    }
+    if (el.dataset.sendDay0Steer) {
+      const rid = el.dataset.sendDay0Steer;
+      const inp = document.querySelector(`[data-day0-steer-input="${CSS.escape(rid)}"]`);
+      const msg = (inp?.value || '').trim();
+      if (!msg) { showToast('请输入要发送给运行中 Agent 的指令', 'warning'); return; }
+      await api.steerDay0Run(rid, msg);
+      if (inp) inp.value = '';
+      showToast('已向运行中的 Agent 注入实时指令，下一轮立即生效', 'success');
       return;
     }
     if (el.dataset.promoteDay0Run) {
@@ -1724,6 +1854,7 @@ document.addEventListener('click', async (e) => {
       ctx.ui.drawer = { type: 'task-detail', id: tid, day0RunId: created.id };
       await reloadBootstrap(true);
       renderOverlays(ctx);
+      syncDay0EventStream();
       showToast(
         created.status === 'needs_model'
           ? '尚未配置可用 AI 模型，请前往「AI 模型配置」绑定后重试'

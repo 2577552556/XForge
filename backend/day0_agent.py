@@ -32,9 +32,10 @@ import httpx
 from .agent_events import emit_event
 from .agent_runtime import DEFAULT_RUNTIME_CONFIG, merge_runtime_config, run_tool_use_day0_agent
 from .db import get_conn, utc_now
-from .opencode_executor import detect_opencode_binary, run_opencode_day0_agent
 from .local_catalog import get_builtin_root
+from .opencode_executor import detect_opencode_binary, run_opencode_day0_agent
 from .prober import _run_remote_or_local
+from .sandbox import get_work_root
 
 DEFAULT_DAY0_PROMPT_KEY = "day0_runner"
 MAX_AUTO_REPAIR_ROUNDS = 2
@@ -422,9 +423,13 @@ def build_campaign_negative_memory_block(
 
         dead_end_rows = conn.execute(
             """
-            SELECT round_no, ladder_level, title, hypothesis, dead_end_reason
+            SELECT round_no, ladder_level, title, hypothesis, decision, dead_end_reason
             FROM campaign_rounds
-            WHERE campaign_id = ? AND decision = 'reverted_dead_end'
+            WHERE campaign_id = ?
+              AND (
+                decision = 'reverted_dead_end'
+                OR (decision = 'rejected' AND COALESCE(dead_end_reason, '') != '')
+              )
             ORDER BY round_no ASC, created_at ASC
             """,
             (cid,),
@@ -474,15 +479,16 @@ def build_campaign_negative_memory_block(
             f"当前任务归属优化项目「{camp_row['name']}」({cid})。以下为已实测证伪的无效与回滚记录及未解决缺陷，生成代码或调优策略时严禁重复采用相同劣化路径：",
         ]
         if dead_end_rows:
-            lines.append("#### 1. 历史无效与回滚轮次（reverted_dead_end）")
+            lines.append("#### 1. 历史无效、回滚与人工验收退回轮次（reverted_dead_end / rejected）")
             for rd in dead_end_rows:
                 r_no = rd["round_no"]
                 lvl = (rd["ladder_level"] or "").strip()
                 lvl_tag = f" · {lvl}" if lvl else ""
+                dec_tag = " · 验收退回" if rd["decision"] == "rejected" else ""
                 title = (rd["title"] or "未命名轮次").strip()
                 hyp = (rd["hypothesis"] or "未记录").strip()
                 reason = (rd["dead_end_reason"] or "实测门控未通过或性能劣化，已执行回滚").strip()
-                lines.append(f"- [第 {r_no} 轮{lvl_tag}] 标题：{title} | 原假设：{hyp} | 无效与回滚原因：{reason}")
+                lines.append(f"- [第 {r_no} 轮{lvl_tag}{dec_tag}] 标题：{title} | 原假设：{hyp} | 无效与退回原因：{reason}")
         if open_issues:
             lines.append("#### 2. 关联未解决问题单（Open / In-Progress Issues）")
             for iss_d in open_issues[:12]:
@@ -1268,6 +1274,10 @@ def _execute_day0_run(run_id: str, auto_apply: bool = True) -> None:
 
     conn = get_conn()
     try:
+        cur_d0 = conn.execute("SELECT status FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+        cur_tk = conn.execute("SELECT status FROM pipeline_tasks WHERE id = ?", (run_d["task_id"],)).fetchone() if run_d.get("task_id") else None
+        if (cur_d0 and cur_d0["status"] == "cancelled") or (cur_tk and cur_tk["status"] == "cancelled"):
+            final_status = "cancelled"
         conn.execute(
             """
             UPDATE day0_runs
@@ -1356,7 +1366,7 @@ def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
 
         # Create an immutable component snapshot outside transient /runs/<task_id> on the target machine
         if machine_d:
-            work_root = (machine_d.get("work_dir") or "/data/xforge-work").rstrip("/")
+            work_root = get_work_root(machine_d)
             perm_dir = f"{work_root}/components/{ver_id}/XEngine"
             snap_cmd = (
                 f"set -e && test -d {shlex.quote(apply_dir)} "
@@ -1364,9 +1374,11 @@ def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
                 f"&& tar --exclude=__pycache__ -cf - -C {shlex.quote(apply_dir)} . | tar -xf - -C {shlex.quote(perm_dir)} "
                 f"&& echo __SNAP_OK__"
             )
-            ok_s, out_s, _ = _run_remote_or_local(machine_d, snap_cmd, timeout_s=45)
-            if ok_s and "__SNAP_OK__" in out_s:
-                snapshot_dir = perm_dir
+            ok_s, out_s, err_s = _run_remote_or_local(machine_d, snap_cmd, timeout_s=45)
+            if not ok_s or "__SNAP_OK__" not in out_s:
+                detail = (err_s or out_s or "快照拷贝未返回成功标记").strip()[-300:]
+                raise RuntimeError(f"固化 XEngine 组件快照至 {perm_dir} 失败（源目录 {apply_dir}）：{detail}")
+            snapshot_dir = perm_dir
 
         now = utc_now()
         val_sum = r.get("validation_summary") or "L0–L2 阶梯真机验证通过"
@@ -1406,6 +1418,16 @@ def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
                     break
 
         git_branch_val = f"xforge/{git_ref_val}"
+        base_ver_name = ver_name
+        dup_idx = 2
+        while conn.execute(
+            "SELECT 1 FROM component_versions WHERE component = 'xengine' AND name = ? AND id != ?",
+            (ver_name, ver_id),
+        ).fetchone():
+            suffix = run_id[-4:] if dup_idx == 2 else f"{run_id[-4:]}-{dup_idx}"
+            ver_name = f"{base_ver_name} ({suffix})"
+            dup_idx += 1
+
         conn.execute(
             """
             INSERT INTO component_versions
@@ -1531,6 +1553,14 @@ def _handle_day0_post_completion(
     finally:
         conn.close()
 
+    if task.get("status") == "cancelled":
+        _append_task_log_note(
+            task_id,
+            f"[Day-0 闭环] 父任务已处于取消状态 (cancelled)，跳过 Day-0 ({run_id}) 自动固化版本与后续流水线接续。",
+        )
+        _append_run_log(run_id, f"父任务 {task_id} 已取消，停止自动版本固化与后续任务接续。")
+        return
+
     # Do not overwrite tasks that have already generated an Evalith receipt
     if (task.get("result_receipt_id") or "").strip():
         if final_status == "completed" and val_ok is True:
@@ -1571,6 +1601,14 @@ def _handle_day0_post_completion(
                     conn.close()
                 _sync_campaign_after_task(task, gates_passed=True, verdict_status="PASSED", failed=False)
             else:
+                conn_chk = get_conn()
+                try:
+                    latest_t = conn_chk.execute("SELECT status FROM pipeline_tasks WHERE id = ?", (task_id,)).fetchone()
+                finally:
+                    conn_chk.close()
+                if latest_t and latest_t["status"] == "cancelled":
+                    _append_task_log_note(task_id, f"[Day-0 闭环] 父任务已取消，跳过后续沙箱接续 ({run_id})。")
+                    return
                 continue_pipeline_after_day0(task_id, run_id, ver)
         except Exception as exc:
             _append_task_log_note(task_id, f"[Day-0 闭环 WARN] 自动升级版本或接续任务异常：{exc}")
@@ -1632,6 +1670,10 @@ def _finalize_tool_use_run(run_id: str, run_d: dict[str, Any], res: dict[str, An
     )
     conn = get_conn()
     try:
+        cur_d0 = conn.execute("SELECT status FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+        cur_tk = conn.execute("SELECT status FROM pipeline_tasks WHERE id = ?", (run_d["task_id"],)).fetchone() if run_d.get("task_id") else None
+        if (cur_d0 and cur_d0["status"] == "cancelled") or (cur_tk and cur_tk["status"] == "cancelled"):
+            final_status = "cancelled"
         conn.execute(
             """
             UPDATE day0_runs

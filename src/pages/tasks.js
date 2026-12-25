@@ -188,7 +188,12 @@ function renderEvolutionTrendSvg(rounds, roofline, competitors) {
   const compVal = compWithTpot ? Number(compWithTpot.tpot_ms) : null;
 
   const pts = (rounds || [])
-    .map((r) => ({ no: r.round_no, title: r.title, val: r.metrics_snapshot?.tpotMs }))
+    .map((r) => ({
+      no: r.round_no,
+      title: r.title,
+      val: r.metrics_snapshot?.tpotMs,
+      isReverted: ['reverted_dead_end', 'rejected'].includes(r.decision),
+    }))
     .filter((p) => p.val != null && Number(p.val) > 0);
 
   const vals = [...pts.map((p) => Number(p.val))];
@@ -226,21 +231,31 @@ function renderEvolutionTrendSvg(rounds, roofline, competitors) {
 
   let pathHtml = '';
   let dotsHtml = '';
+  const hasRevertedPts = pts.some((p) => p.isReverted);
   if (pts.length > 0) {
     const coords = pts.map((p, idx) => {
       const x = pts.length === 1 ? padL + plotW * 0.35 : padL + (idx / (pts.length - 1)) * plotW;
       const y = yOf(Number(p.val));
       return { ...p, x, y };
     });
-    if (coords.length > 1) {
-      const d = coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+    const validCoords = coords.filter((c) => !c.isReverted);
+    if (validCoords.length > 1) {
+      const d = validCoords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
       pathHtml = `<path d="${d}" fill="none" stroke="var(--chart-1)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />`;
     }
-    dotsHtml = coords.map((c) => `
-      <circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4" fill="var(--c-surface)" stroke="var(--chart-1)" stroke-width="2.2" />
+    dotsHtml = coords.map((c) => (c.isReverted ? `
+      <circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4" fill="var(--c-surface)" stroke="var(--c-ink-4)" stroke-width="1.6" stroke-dasharray="2 1.5">
+        <title>第${c.no}轮（已回滚/退回）${escapeHtml(c.title || '')}: ${c.val}ms</title>
+      </circle>
+      <text x="${c.x.toFixed(1)}" y="${(c.y - 8).toFixed(1)}" text-anchor="middle" font-size="10" fill="var(--c-ink-4)" font-family="var(--font-mono)">${c.val}ms</text>
+      <text x="${c.x.toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="var(--c-ink-4)">第${c.no}轮</text>
+    ` : `
+      <circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4" fill="var(--c-surface)" stroke="var(--chart-1)" stroke-width="2.2">
+        <title>第${c.no}轮 ${escapeHtml(c.title || '')}: ${c.val}ms</title>
+      </circle>
       <text x="${c.x.toFixed(1)}" y="${(c.y - 8).toFixed(1)}" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--c-ink)" font-family="var(--font-mono)">${c.val}ms</text>
       <text x="${c.x.toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="var(--c-ink-3)">第${c.no}轮</text>
-    `).join('');
+    `)).join('');
   } else {
     dotsHtml = `<text x="${padL + plotW / 2}" y="${padT + plotH / 2 + 4}" text-anchor="middle" font-size="11.5" fill="var(--c-ink-3)">完成第 1 轮首次部署立基线后，自动绘制真实多轮 TPOT 演进折线</text>`;
   }
@@ -250,7 +265,8 @@ function renderEvolutionTrendSvg(rounds, roofline, competitors) {
       <div class="flex-between" style="flex-wrap:wrap;gap:6px;margin-bottom:6px;">
         <span class="text-xs" style="font-weight:600;color:var(--c-ink);">多轮优化演进趋势（TPOT ms · 越低越好）</span>
         <div class="eng-svg-legend" style="margin:0;">
-          <span><span class="eng-legend-dot" style="background:var(--chart-1);"></span>XEngine 实测</span>
+          <span><span class="eng-legend-dot" style="background:var(--chart-1);"></span>XEngine 有效轮次</span>
+          ${hasRevertedPts ? `<span><span class="eng-legend-dot" style="background:var(--c-surface);border:1.5px dashed var(--c-ink-4);"></span>回滚/退回轮次</span>` : ''}
           ${ceiling ? `<span><span class="eng-legend-dot" style="background:var(--chart-2);"></span>实用物理极限</span>` : ''}
           ${compVal ? `<span><span class="eng-legend-dot" style="background:var(--chart-3);"></span>外部对标报告</span>` : ''}
         </div>
@@ -280,47 +296,10 @@ function matchPathMount(mounts, pathStr) {
   return matched;
 }
 
-function renderLiveResourceBudget(ctx, machine, weight, gpuCount, oc) {
+function renderLiveResourceBudget(ctx, machine, oc) {
   const probe = getMachineProbe(machine);
-  const gpus = probe?.gpus || [];
   const st = machine ? (ctx.ui.storageProbes || {})[machine.id] : null;
-  const nGpus = Math.max(1, Number(gpuCount || 1));
-  const vramPerGpu = gpus[0]?.memTotalMiB ? (gpus[0].memTotalMiB / 1024) : 32;
-  const totalVram = vramPerGpu * nGpus;
-
-  let wGb = 0;
-  try {
-    const meta = typeof weight?.metadata === 'object' && weight?.metadata ? weight.metadata : JSON.parse(weight?.metadata_json || '{}');
-    const bytes = meta?.total_size_bytes || meta?.totalSizeBytes || 0;
-    if (bytes) wGb = bytes / (1024 ** 3);
-    else if (meta?.totalWeightGiB) wGb = Number(meta.totalWeightGiB);
-  } catch (_) {}
-  if (!wGb && weight?.name) {
-    const m = String(weight.name).match(/(\d+(?:\.\d+)?)\s*[bB]\b/);
-    if (m) wGb = Number(m[1]) * (/fp4|int4|awq|gptq/i.test(weight.name) ? 0.6 : /fp8|int8/i.test(weight.name) ? 1.0 : 2.0);
-  }
-  const rtGb = 2.2 * nGpus;
-  const kvAvailGb = Math.max(0, totalVram - wGb - rtGb);
-  const vramOver = (wGb + rtGb) > totalVram;
-  const wPct = Math.min(100, (wGb / Math.max(1, totalVram)) * 100);
-  const rtPct = Math.min(100 - wPct, (rtGb / Math.max(1, totalVram)) * 100);
-  const kvPct = Math.max(0, 100 - wPct - rtPct);
-
   const items = [];
-  items.push(`
-    <div class="eng-budget-item">
-      <div class="eng-budget-head">
-        <span>GPU 显存分布 (${nGpus}×${vramPerGpu.toFixed(0)}GB)</span>
-        <span class="font-mono" style="color:${vramOver ? 'var(--c-error-ink)' : 'var(--c-ink)'};">${vramOver ? '显存不足' : `余 KV ${kvAvailGb.toFixed(1)} GB`}</span>
-      </div>
-      <div class="eng-budget-track">
-        <div class="eng-budget-seg" style="width:${wPct.toFixed(1)}%;background:${vramOver ? 'var(--c-error-ink)' : 'var(--c-primary)'};"></div>
-        <div class="eng-budget-seg" style="width:${rtPct.toFixed(1)}%;background:var(--c-ink-4);"></div>
-        <div class="eng-budget-seg" style="width:${kvPct.toFixed(1)}%;background:var(--c-success-ink);"></div>
-      </div>
-      <div class="text-xs text-subtle font-mono">权重 ~${wGb.toFixed(1)}G · 运行时 ~${rtGb.toFixed(1)}G · 可用 KV ${kvAvailGb.toFixed(1)}G</div>
-    </div>
-  `);
 
   if (oc?.cpu_ram?.enabled) {
     const q = Number(oc.cpu_ram.quota_gb || 0);
@@ -611,7 +590,9 @@ export function initTaskForm(ctx, opts = {}) {
   const defaultMachineId = opts.machine_id || boundCamp?.machine_id || allowedMachines[0]?.id || '';
   const defaultMachine = allowedMachines.find((m) => m.id === defaultMachineId);
   const machineWeights = weights.filter((w) => w.machine_id === defaultMachineId);
-  const defaultWeight = weights.find((w) => w.id === (opts.weight_id || boundCamp?.weight_id)) || machineWeights[0] || weights[0];
+  const defaultWeight = weights.find((w) => w.id === (opts.weight_id || boundCamp?.weight_id) && (!defaultMachineId || w.machine_id === defaultMachineId))
+    || machineWeights[0]
+    || null;
   const defaultImg = images.find((i) => i.id === boundCamp?.base_image_id)
     || images.find((i) => i.is_default && (!defaultMachine || i.backend === defaultMachine.backend))
     || images.find((i) => i.is_default)
@@ -633,7 +614,11 @@ export function initTaskForm(ctx, opts = {}) {
   }
 
   const targetCtxLen = Number(boundCamp?.target_context_len || 32768);
+  const campSuiteId = boundCamp?.default_suite_id
+    || (boundCamp ? suites.find((s) => s.isCustom && s.campaignId === boundCamp.id)?.id : '')
+    || '';
   const autoDefaultSuiteId = (() => {
+    if (campSuiteId) return campSuiteId;
     if (mode === 'iteration_smoke') return 'quick_smoke';
     if (reqCount >= 8 && targetCtxLen >= 131072 && suites.some((s) => s.id === 'dsv41_sm120_tp8')) {
       return 'dsv41_sm120_tp8';
@@ -641,6 +626,14 @@ export function initTaskForm(ctx, opts = {}) {
     if (suites.some((s) => s.id === 'quick_smoke')) return 'quick_smoke';
     return suites[0]?.id || 'quick_smoke';
   })();
+
+  const sameModelBaselineId = defaultWeight?.name
+    ? (
+      receipts.find((r) => r.isAgentBaseline && r.hasRawReceipt && r.model === defaultWeight.name)?.id
+      || receipts.find((r) => r.isAgentBaseline && r.model === defaultWeight.name)?.id
+      || ''
+    )
+    : '';
 
   return {
     campaign_id: boundCamp?.id || '',
@@ -663,24 +656,22 @@ export function initTaskForm(ctx, opts = {}) {
     evolith_version_id: opts.evolith_version_id || boundCamp?.evolith_version_id || cvs.find((c) => c.component === 'evolith' && c.is_default)?.id || cvs.find((c) => c.component === 'evolith')?.id || '',
     evalith_version_id: opts.evalith_version_id || boundCamp?.evalith_version_id || cvs.find((c) => c.component === 'evalith' && c.is_default)?.id || cvs.find((c) => c.component === 'evalith')?.id || '',
     baseline_receipt_id: opts.baseline_receipt_id !== undefined ? opts.baseline_receipt_id : (
-      boundCamp?.baseline_receipt_id
-      || receipts.find((r) => r.isAgentBaseline && r.hasRawReceipt)?.id
-      || receipts.find((r) => r.isAgentBaseline)?.id
-      || ''
+      boundCamp?.baseline_receipt_id || sameModelBaselineId || ''
     ),
     suite_id: opts.suite_id || autoDefaultSuiteId,
     auto_create_sandbox: true,
-    keep_sandbox_for_review: modeCard.defaultKeepSandbox,
+    keep_sandbox_for_review: opts.keep_sandbox_for_review !== undefined ? Boolean(opts.keep_sandbox_for_review) : modeCard.defaultKeepSandbox,
     sandbox_id: '',
     sandbox_endpoint: '',
-    enable_greedy_probe: false,
-    enable_logprob_probe: false,
-    max_model_len: boundCamp?.target_context_len || 32768,
-    max_seqs: boundCamp?.target_concurrency || 16,
-    kv_cache_dtype: boundCamp?.kv_cache_dtype || 'auto',
-    external_cache_type: boundCamp?.external_cache_type || 'none',
-    external_cache_path: boundCamp?.external_cache_path || '',
-    extra_args: '',
+    enable_greedy_probe: opts.enable_greedy_probe !== undefined ? Boolean(opts.enable_greedy_probe) : false,
+    enable_logprob_probe: opts.enable_logprob_probe !== undefined ? Boolean(opts.enable_logprob_probe) : false,
+    max_model_len: opts.max_model_len || boundCamp?.target_context_len || 32768,
+    max_seqs: opts.max_seqs || boundCamp?.target_concurrency || 16,
+    kv_cache_dtype: opts.kv_cache_dtype || boundCamp?.kv_cache_dtype || 'auto',
+    external_cache_type: opts.external_cache_type || boundCamp?.external_cache_type || 'none',
+    external_cache_path: opts.external_cache_path ?? (boundCamp?.external_cache_path || ''),
+    sizing_config: opts.sizing_config || boundCamp?.sizing_config || {},
+    extra_args: opts.extra_args || '',
   };
 }
 
@@ -881,8 +872,16 @@ function renderCampaignOverview(ctx) {
   const hasBaseline = Boolean(camp.baseline_receipt_id);
   const nextRoundNo = rounds.length + 1;
   const campReceipts = receipts.filter((r) => r.campaignId === camp.id || r.id === camp.baseline_receipt_id || r.id === camp.best_receipt_id);
-  const pendingReviewRcp = campReceipts.find((r) => !r.signoff || r.signoff.status === 'pending');
-  const signedRcp = campReceipts.find((r) => r.signoff?.status === 'approved');
+  const pendingReviewList = campReceipts.filter(
+    (r) => r.signoff?.status === 'pending' && !['baseline', 'smoke'].includes(r.phaseTag) && r.id !== camp.baseline_receipt_id,
+  );
+  const pendingReviewRcp = pendingReviewList[0] || null;
+  const signedRcp = campReceipts.find(
+    (r) => r.signoff?.status === 'approved' && r.gatesPassed === true && r.phaseTag !== 'baseline' && r.id !== camp.baseline_receipt_id,
+  );
+  const hasDelivered = Boolean(camp.has_delivered)
+    || (ctx.data.releases || []).some((rel) => rel.status === 'published' && (rel.campaign_id === camp.id || (signedRcp && rel.receipt_id === signedRcp.id)))
+    || (ctx.data.evolutionExports || []).some((ex) => ['ready', 'pushed'].includes(ex.status) && (ex.campaign_id === camp.id || (signedRcp && ex.receipt_id === signedRcp.id)));
   const optRounds = rounds.filter((r) => r.round_type !== 'onboarding_baseline');
   const hasRunningRound = rounds.some((r) => r.decision === 'running') || tasks.some((t) => t.campaign_id === camp.id && (t.status === 'running' || t.status === 'queued'));
   const campDay0Runs = (ctx.data.day0Runs || [])
@@ -903,6 +902,11 @@ function renderCampaignOverview(ctx) {
         : d0NeedsRetry
           ? `待重试 #${latestCampD0.attempt_no}`
           : (hasRunningRound ? '执行中' : '待立基线');
+
+  const sloChecks = rf.sloChecks || [];
+  const stage3State = (hasBaseline && sloChecks.some((s) => s.passed === false))
+    ? 'warning'
+    : (!competitors.length && !camp.slo_ttft_ms && !camp.slo_tpot_ms && !camp.slo_throughput_tps ? 'current' : 'done');
 
   const flowNodes = [
     {
@@ -930,15 +934,15 @@ function renderCampaignOverview(ctx) {
     {
       step: '03',
       title: '极限对标',
-      state: 'done',
-      metric: `极限 ${dec.practicalTpotMs || '—'}ms · ${competitors.length}对标`,
+      state: stage3State,
+      metric: `${hasBaseline && sloChecks.some((s) => s.passed === false) ? 'SLO未达标 · ' : ''}极限 ${dec.practicalTpotMs || '—'}ms · ${competitors.length}对标`,
       actionLabel: '录入',
       actionAttrs: `data-open-competitor-form="${escapeHtml(camp.id)}"`,
     },
     {
       step: '04',
       title: '多轮迭代',
-      state: signedRcp ? 'done' : (hasBaseline ? 'current' : 'todo'),
+      state: (hasDelivered || (signedRcp && !pendingReviewRcp)) ? 'done' : (hasBaseline ? 'current' : 'todo'),
       metric: `${optRounds.length}轮 · MBU ${dec.mbuPct ?? '—'}%`,
       actionLabel: `+第${nextRoundNo}轮`,
       actionAttrs: `data-open-round-form="${escapeHtml(camp.id)}"`,
@@ -946,8 +950,8 @@ function renderCampaignOverview(ctx) {
     {
       step: '05',
       title: '人工签核',
-      state: signedRcp ? 'done' : (pendingReviewRcp ? 'warning' : 'todo'),
-      metric: signedRcp ? '已签核' : (pendingReviewRcp ? '待验收 1' : '待候选'),
+      state: pendingReviewRcp ? 'warning' : (signedRcp ? 'done' : 'todo'),
+      metric: pendingReviewRcp ? `待验收 ${pendingReviewList.length}` : (signedRcp ? '已签核' : '待候选'),
       actionLabel: pendingReviewRcp ? '去签核' : '发起验收',
       actionAttrs: pendingReviewRcp
         ? `data-goto-review="${escapeHtml(pendingReviewRcp.id)}"`
@@ -956,10 +960,10 @@ function renderCampaignOverview(ctx) {
     {
       step: '06',
       title: '成品交付',
-      state: signedRcp ? 'current' : 'todo',
-      metric: signedRcp ? '已解锁交付' : '签核解锁',
+      state: hasDelivered ? 'done' : (signedRcp ? 'current' : 'todo'),
+      metric: hasDelivered ? '已完成交付' : (signedRcp ? '已解锁交付' : '签核解锁'),
       actionLabel: '交付',
-      actionAttrs: `data-nav="releases"`,
+      actionAttrs: `data-goto-release="${escapeHtml(camp.id)}:${escapeHtml(signedRcp?.id || '')}"`,
     },
   ];
 
@@ -999,6 +1003,11 @@ function renderCampaignOverview(ctx) {
     `;
   } else if (cTab === 'benchmarks') {
     primaryAdvancingHtml = `<button type="button" class="btn btn-sm btn-primary" data-open-competitor-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 录入对标测试报告</button>`;
+  } else if (signedRcp && !hasDelivered) {
+    primaryAdvancingHtml = `
+      <button type="button" class="btn btn-sm" data-open-round-form="${escapeHtml(camp.id)}">+ 开启第 ${nextRoundNo} 轮</button>
+      <button type="button" class="btn btn-sm btn-primary" data-goto-release="${escapeHtml(camp.id)}:${escapeHtml(signedRcp.id)}">${icon('releases', 13)} 前往成品交付</button>
+    `;
   } else {
     primaryAdvancingHtml = `<button type="button" class="btn btn-sm btn-primary" data-open-round-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 开启第 ${nextRoundNo} 轮</button>`;
   }
@@ -1085,7 +1094,14 @@ function renderCampaignOverview(ctx) {
               <div class="text-xs text-muted font-mono">
                 ${escapeHtml(hw.label || '未知硬件')} × ${hw.gpuCount || 1} · 有效带宽 ${hw.effectiveBwGbps || '—'} GB/s · 有效算力 ${hw.effectiveTflops || '—'} TFLOPS · 总显存 ${hw.totalVramGb || '—'} GB
               </div>
-              ${curM.receiptId ? statusTag(`当前最佳：${curM.receiptId.slice(0, 14)}`, 'info', false) : neutralTag('待建立首次实测基线')}
+              <div class="flex-row flex-wrap" style="gap:6px;align-items:center;">
+                ${(rf.sloChecks || []).map((sc) => statusTag(
+                  `${sc.key}：${sc.actual} (${sc.target})`,
+                  sc.passed === true ? 'success' : sc.passed === false ? 'error' : 'neutral',
+                  sc.passed !== null && sc.passed !== undefined,
+                )).join('')}
+                ${curM.receiptId ? statusTag(`当前最佳：${curM.receiptId.slice(0, 14)}`, 'info', false) : neutralTag('待建立首次实测基线')}
+              </div>
             </div>
 
             <div class="eng-metric-grid-3">
@@ -1119,11 +1135,11 @@ function renderCampaignOverview(ctx) {
                   <span>显存与分级 KV 容量墙</span>
                   ${cap.externalCacheEnabled ? statusTag('已启用分级扩展', 'success', false) : neutralTag('纯 HBM')}
                 </div>
-                <div class="eng-kpi-num font-mono">${cap.externalCacheEnabled ? cap.totalMaxConcurrency : (cap.hbmMaxConcurrency || 0)}<span class="eng-kpi-unit">路 @${Math.round((cap.targetContextLen || 32768) / 1024)}K</span></div>
+                <div class="eng-kpi-num font-mono">${cap.activeMaxConcurrency ?? cap.hbmMaxConcurrency ?? 0}<span class="eng-kpi-unit">路活跃 @${Math.round((cap.targetContextLen || 32768) / 1024)}K</span></div>
                 <div class="eng-kpi-sub font-mono">
-                  目标 ${cap.targetConcurrency} 路 · 纯 HBM 可用 ${cap.availableHbmKvGb || 0}GB (${cap.hbmMaxConcurrency || 0}路)
+                  目标 ${cap.targetConcurrency} 路 · HBM 可用 ${cap.availableHbmKvGb || 0}GB${cap.externalCacheEnabled ? ` · 外置分级缓存池可容纳 ${cap.cachedPoolConcurrency ?? cap.totalMaxConcurrency ?? 0} 路跨会话上下文` : ''}
                 </div>
-                ${pctBar(Math.min(100, ((cap.externalCacheEnabled ? cap.totalMaxConcurrency : cap.hbmMaxConcurrency) / Math.max(1, cap.targetConcurrency)) * 100), (cap.externalCacheEnabled ? cap.totalMaxConcurrency : cap.hbmMaxConcurrency) >= cap.targetConcurrency ? 'var(--c-success-ink)' : 'var(--c-warning-ink)')}
+                ${pctBar(Math.min(100, (((cap.activeMaxConcurrency ?? cap.hbmMaxConcurrency ?? 0)) / Math.max(1, cap.targetConcurrency)) * 100), (cap.activeMaxConcurrency ?? cap.hbmMaxConcurrency ?? 0) >= cap.targetConcurrency ? 'var(--c-success-ink)' : 'var(--c-warning-ink)')}
               </div>
             </div>
 
@@ -1210,7 +1226,7 @@ function renderCampaignOverview(ctx) {
                 ${competitors.map((cb) => `
                   <tr>
                     <td>${cb.source === 'tester_report' || cb.source_type === 'tester_report' ? statusTag('测试人员报告', 'warning', false) : neutralTag('外部竞品基线')}</td>
-                    <td class="text-xs"><strong>${escapeHtml(cb.engine || '外部引擎')}</strong><div class="text-subtle">${escapeHtml(cb.label || cb.title || '')}</div></td>
+                    <td class="text-xs"><strong>${escapeHtml(cb.engine || '外部引擎')}</strong><div class="text-subtle">${escapeHtml(cb.title || cb.label || '')}</div></td>
                     <td class="font-mono text-xs">${cb.context_len ? `${Math.round(cb.context_len / 1024)}K` : '—'} · C=${cb.concurrency || '—'}</td>
                     <td class="col-num font-mono text-xs">${cb.ttft_ms != null ? `${cb.ttft_ms} ms` : '—'}</td>
                     <td class="col-num font-mono text-xs">${cb.tpot_ms != null ? `${cb.tpot_ms} ms` : '—'}</td>
@@ -1219,7 +1235,7 @@ function renderCampaignOverview(ctx) {
                     <td class="col-actions">
                       <div class="row-actions">
                         <button type="button" class="btn btn-sm" data-edit-competitor="${escapeHtml(camp.id)}:${escapeHtml(cb.id)}">编辑</button>
-                        <button type="button" class="btn btn-sm btn-danger-soft" data-confirm-delete="competitor" data-target-id="${escapeHtml(camp.id)}:${escapeHtml(cb.id)}" data-target-name="${escapeHtml(cb.label || cb.engine || '对标报告')}">删除</button>
+                        <button type="button" class="btn btn-sm btn-danger-soft" data-confirm-delete="competitor" data-target-id="${escapeHtml(camp.id)}:${escapeHtml(cb.id)}" data-target-name="${escapeHtml(cb.title || cb.label || cb.engine || '对标报告')}">删除</button>
                       </div>
                     </td>
                   </tr>
@@ -1965,7 +1981,6 @@ function renderTaskCreateSubpage(ctx) {
   const suites = ctx.data.evalithSuites || [];
   const receipts = ctx.data.receipts || [];
   const campaigns = ctx.data.campaigns || [];
-  const activeSandboxes = (ctx.data.sandboxes || []).filter((s) => s.status === 'running');
 
   if (!ctx.ui.taskForm) {
     ctx.ui.taskForm = initTaskForm(ctx);
@@ -1974,10 +1989,27 @@ function renderTaskCreateSubpage(ctx) {
   const selMachine = allowedMachines.find((m) => m.id === f.machine_id);
   const probedGpus = getMachineProbe(selMachine)?.gpus || [];
   const selectedGpuList = (f.gpu_indices || '').split(',').map((s) => s.trim()).filter(Boolean);
-  const machineWeights = weights.filter((w) => !f.machine_id || w.machine_id === f.machine_id);
-  const weightOpts = (machineWeights.length ? machineWeights : weights).map((w) => ({ value: w.id, label: w.name, sub: w.path }));
-  const selWeight = weights.find((w) => w.id === f.weight_id);
+  const machineWeights = weights.filter((w) => w.machine_id === f.machine_id);
+  if (machineWeights.length === 0) {
+    f.weight_id = '';
+  } else if (!machineWeights.some((w) => w.id === f.weight_id)) {
+    f.weight_id = machineWeights[0].id;
+  }
+  const weightOpts = machineWeights.map((w) => ({ value: w.id, label: w.name, sub: w.path }));
+  const selWeight = machineWeights.find((w) => w.id === f.weight_id) || null;
   const selCamp = campaigns.find((c) => c.id === f.campaign_id);
+  const activeSandboxes = (ctx.data.sandboxes || []).filter(
+    (s) => s.status === 'running' && s.machine_id === f.machine_id && (!f.weight_id || s.weight_id === f.weight_id),
+  );
+  if (f.sandbox_id && !activeSandboxes.some((s) => s.id === f.sandbox_id)) {
+    f.sandbox_id = '';
+  }
+  const compatibleReceipts = receipts.filter(
+    (r) => (f.campaign_id && r.campaignId === f.campaign_id)
+      || (selCamp?.baseline_receipt_id && r.id === selCamp.baseline_receipt_id)
+      || (selWeight?.name && r.model === selWeight.name)
+      || (f.baseline_receipt_id && r.id === f.baseline_receipt_id),
+  );
   const isOnlyPreflight = Boolean(f.only_preflight) || f.task_mode === 'deploy_preflight';
   const showEval = !isOnlyPreflight;
 
@@ -2135,7 +2167,7 @@ function renderTaskCreateSubpage(ctx) {
 
               <div class="field-group">
                 <label class="field-label">本地模型权重 *</label>
-                ${renderAdaptivePills({
+                ${machineWeights.length ? renderAdaptivePills({
                   pickerId: 'task-create-weight',
                   options: weightOpts,
                   value: f.weight_id,
@@ -2143,6 +2175,11 @@ function renderTaskCreateSubpage(ctx) {
                   actionPrefix: 'weight_id:',
                   mode: 'inline',
                   pickerState: ctx.ui.pickers,
+                }) : alertBanner({
+                  tone: 'warning',
+                  title: '所选算力机器尚无已登记的模型权重',
+                  fact: `机器「${selMachine?.name || f.machine_id || '未选择'}」名下暂无登记权重，请先登记本地权重后再启动任务。`,
+                  actionHtml: `<button type="button" class="btn btn-sm" data-nav="weights">${icon('plus', 13)} 前往模型权重登记</button>`,
                 })}
               </div>
 
@@ -2198,7 +2235,7 @@ function renderTaskCreateSubpage(ctx) {
                   <label class="field-label">对比基线报告 (--incumbent)</label>
                   ${renderAdaptivePills({
                     pickerId: 'task-create-incumbent',
-                    options: receipts.map((r) => ({ value: r.id, label: `${r.isAgentBaseline ? '★ ' : ''}${r.id} · ${r.model}` })),
+                    options: compatibleReceipts.map((r) => ({ value: r.id, label: `${r.isAgentBaseline ? '★ ' : ''}${r.id} · ${r.model}` })),
                     value: f.baseline_receipt_id || '',
                     actionAttr: 'pick-task',
                     actionPrefix: 'baseline_receipt_id:',
@@ -2344,7 +2381,7 @@ function renderTaskCreateSubpage(ctx) {
       </div>
 
       ${renderSubpageFooter({
-        primaryHtml: `<button type="button" class="btn btn-primary" data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>`,
+        primaryHtml: `<button type="button" class="btn btn-primary" ${!machineWeights.length || !f.weight_id ? 'disabled' : ''} data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>`,
         cancelAttr: 'close-task-create',
       })}
     </div>
@@ -2370,12 +2407,13 @@ export function initCampaignForm(ctx, id = 'new', trigger = 'initial_onboarding'
       xengine_version_id: existing.xengine_version_id || '',
       evalith_version_id: existing.evalith_version_id || '',
       evolith_version_id: existing.evolith_version_id || '',
+      default_suite_id: existing.default_suite_id || '',
       target_gpu_count: existing.target_gpu_count || 1,
       gpu_indices: existing.gpu_indices || '0',
       parallel_strategy: existing.parallel_strategy || 'TP',
       target_context_len: existing.target_context_len || 32768,
       kv_pool_gb: existing.kv_pool_gb ?? '',
-      kv_cache_dtype: existing.kv_cache_dtype || 'bf16',
+      kv_cache_dtype: (!existing.kv_cache_dtype || existing.kv_cache_dtype === 'auto') ? null : existing.kv_cache_dtype,
       external_cache_type: existing.external_cache_type || 'none',
       external_cache_path: existing.external_cache_path || '',
       external_cache_gb: existing.external_cache_gb ?? '',
@@ -2393,8 +2431,8 @@ export function initCampaignForm(ctx, id = 'new', trigger = 'initial_onboarding'
     };
   }
   const defM = machines[0];
-  const mWeights = weights.filter((w) => !defM || w.machine_id === defM.id);
-  const defW = mWeights[0] || weights[0];
+  const machineWeights = weights.filter((w) => w.machine_id === (defM?.id || ''));
+  const defW = machineWeights[0] || null;
   return {
     editId: 'new',
     name: defW ? `${defW.name} 性能优化` : '新推理引擎优化项目',
@@ -2402,9 +2440,10 @@ export function initCampaignForm(ctx, id = 'new', trigger = 'initial_onboarding'
     machine_id: defM?.id || '',
     weight_id: defW?.id || '',
     base_image_id: images.find((i) => i.is_default)?.id || images[0]?.id || '',
-    xengine_version_id: cvs.find((c) => c.component === 'xengine' && c.is_default)?.id || '',
-    evalith_version_id: cvs.find((c) => c.component === 'evalith' && c.is_default)?.id || '',
-    evolith_version_id: cvs.find((c) => c.component === 'evolith' && c.is_default)?.id || '',
+    xengine_version_id: cvs.find((c) => c.component === 'xengine' && c.is_default)?.id || cvs.find((c) => c.component === 'xengine')?.id || '',
+    evalith_version_id: cvs.find((c) => c.component === 'evalith' && c.is_default)?.id || cvs.find((c) => c.component === 'evalith')?.id || '',
+    evolith_version_id: cvs.find((c) => c.component === 'evolith' && c.is_default)?.id || cvs.find((c) => c.component === 'evolith')?.id || '',
+    default_suite_id: '',
     target_gpu_count: null,
     parallel_strategy: null,
     target_context_len: null,
@@ -2470,11 +2509,34 @@ function renderCampaignFormSubpage(ctx) {
   const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
   const weights = ctx.data.weights || [];
   const images = ctx.data.baseImages || [];
+  const cvs = ctx.data.componentVersions || [];
+  const suites = ctx.data.evalithSuites || [];
   const selMachine = machines.find((m) => m.id === f.machine_id);
-  const mWeights = weights.filter((w) => !f.machine_id || w.machine_id === f.machine_id);
-  const weightOpts = (mWeights.length ? mWeights : weights).map((w) => ({ value: w.id, label: w.name, sub: w.path }));
-  const selWeight = weights.find((w) => w.id === f.weight_id);
+  const machineWeights = weights.filter((w) => w.machine_id === f.machine_id);
+  if (machineWeights.length === 0) {
+    f.weight_id = '';
+  } else if (!isEdit && !machineWeights.some((w) => w.id === f.weight_id)) {
+    f.weight_id = machineWeights[0].id;
+  }
+  const weightOpts = machineWeights.map((w) => ({ value: w.id, label: w.name, sub: w.path }));
+  const selWeight = machineWeights.find((w) => w.id === f.weight_id) || null;
   const storageProbe = selMachine ? (ctx.ui.storageProbes || {})[selMachine.id] : null;
+  const isLineageForkVer = (v) => Boolean(v.parent_version_id || /^(ver-day0-|ver-opt-|ver-fork-)/.test(v.id || ''));
+  const xeVerOpts = cvs
+    .filter((v) => v.component === 'xengine')
+    .sort((a, b) => Number(isLineageForkVer(b)) - Number(isLineageForkVer(a)))
+    .map((v) => ({
+      value: v.id,
+      label: `${isLineageForkVer(v) ? '★ ' : ''}${v.name}${v.git_branch ? ` [${v.git_branch}]` : ''}`,
+      sub: `${v.id}${(v.git_head_sha || v.resolved_sha) ? ` · ${(v.git_head_sha || v.resolved_sha).slice(0, 8)}` : ''}`,
+    }));
+  const evalithVerOpts = cvs.filter((v) => v.component === 'evalith').map((v) => ({ value: v.id, label: v.name, sub: v.id }));
+  const evolithVerOpts = cvs.filter((v) => v.component === 'evolith').map((v) => ({ value: v.id, label: v.name, sub: v.id }));
+  const suiteOpts = suites.map((stItem) => ({
+    value: stItem.id,
+    label: `${stItem.isCustom ? '★ ' : ''}${stItem.id}`,
+    sub: stItem.name || `${stItem.gates || 0}门控/${stItem.scenarios || 0}场景`,
+  }));
 
   const sizing = computeLiveSizing(selMachine, selWeight, f, storageProbe);
   const arch = sizing.arch;
@@ -2572,7 +2634,7 @@ function renderCampaignFormSubpage(ctx) {
 
                 <div class="field-group">
                   <label class="field-label">目标模型权重 *</label>
-                  ${renderAdaptivePills({
+                  ${machineWeights.length > 0 ? renderAdaptivePills({
                     pickerId: 'camp-form-weight',
                     options: weightOpts,
                     value: f.weight_id,
@@ -2581,6 +2643,11 @@ function renderCampaignFormSubpage(ctx) {
                     mode: 'inline',
                     pickerState: ctx.ui.pickers,
                     disabled: isEdit,
+                  }) : alertBanner({
+                    tone: 'warning',
+                    title: '当前所选算力机器尚无已登记的本地模型权重',
+                    fact: `机器「${selMachine?.name || f.machine_id || '未选择'}」名下暂无登记权重，禁止跨机器回退绑定其他节点的权重路径。`,
+                    actionHtml: `<button type="button" class="btn btn-sm" data-nav="weights">${icon('plus', 13)} 前往模型权重登记</button>`,
                   })}
                 </div>
 
@@ -2770,6 +2837,70 @@ function renderCampaignFormSubpage(ctx) {
                 </div>
               </div>
             </div>
+
+            <div class="eng-section" style="margin:0;">
+              <div class="eng-section-head">
+                <div class="form-section-title"><span class="form-section-num">A2</span> 组件版本与项目默认评测套件绑定</div>
+              </div>
+              <div class="eng-section-body flex-col" style="gap:14px;">
+                <div class="field-group">
+                  <label class="field-label">XEngine 组件版本（含 Git 谱系分叉 / Day-0 快照）</label>
+                  ${renderAdaptivePills({
+                    pickerId: 'camp-form-xe-ver',
+                    options: xeVerOpts,
+                    value: f.xengine_version_id || '',
+                    actionAttr: 'pick-subform',
+                    actionPrefix: 'campaign:xengine_version_id:',
+                    mode: 'inline',
+                    pickerState: ctx.ui.pickers,
+                    allOption: { value: '', label: '未绑定（使用基础镜像内置）' },
+                    placeholder: '检索 XEngine 组件版本、谱系分叉或 Day-0 快照…',
+                  })}
+                </div>
+                <div class="field-group">
+                  <label class="field-label">项目默认评测套件</label>
+                  ${renderAdaptivePills({
+                    pickerId: 'camp-form-default-suite',
+                    options: suiteOpts,
+                    value: f.default_suite_id || '',
+                    actionAttr: 'pick-subform',
+                    actionPrefix: 'campaign:default_suite_id:',
+                    mode: 'inline',
+                    pickerState: ctx.ui.pickers,
+                    allOption: { value: '', label: '按任务阶段自动匹配' },
+                    placeholder: '检索内置或自定义评测套件…',
+                  })}
+                </div>
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label">Evalith 裁判版本</label>
+                    ${renderAdaptivePills({
+                      pickerId: 'camp-form-evalith-ver',
+                      options: evalithVerOpts,
+                      value: f.evalith_version_id || '',
+                      actionAttr: 'pick-subform',
+                      actionPrefix: 'campaign:evalith_version_id:',
+                      mode: 'inline',
+                      pickerState: ctx.ui.pickers,
+                      allOption: { value: '', label: '未绑定' },
+                    })}
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label">Evolith 演化器版本</label>
+                    ${renderAdaptivePills({
+                      pickerId: 'camp-form-evolith-ver',
+                      options: evolithVerOpts,
+                      value: f.evolith_version_id || '',
+                      actionAttr: 'pick-subform',
+                      actionPrefix: 'campaign:evolith_version_id:',
+                      mode: 'inline',
+                      pickerState: ctx.ui.pickers,
+                      allOption: { value: '', label: '未绑定' },
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
           ` : `
             <div class="eng-section" style="margin:0;">
               <div class="eng-section-head">
@@ -2871,7 +3002,7 @@ function renderCampaignFormSubpage(ctx) {
             ${(f.offload_config.cpu_ram?.enabled || f.offload_config.local_disk?.enabled || f.offload_config.shared_storage?.enabled) ? `
               <div style="border-top:1px solid var(--c-border-light);padding-top:10px;">
                 <div class="text-xs" style="font-weight:600;color:var(--c-ink);margin-bottom:8px;">外置分层 KV 容量（总计 ${sizing.extTotalGb} GB）</div>
-                ${renderLiveResourceBudget(ctx, selMachine, selWeight, f.target_gpu_count, f.offload_config)}
+                ${renderLiveResourceBudget(ctx, selMachine, f.offload_config)}
               </div>
             ` : ''}
 
@@ -2885,7 +3016,7 @@ function renderCampaignFormSubpage(ctx) {
       </div>
 
       ${renderSubpageFooter({
-        primaryHtml: `<button type="button" class="btn btn-primary" data-submit-campaign="${isEdit ? escapeHtml(f.editId) : 'new'}">${icon('check', 14)} ${isEdit ? '保存部署约束并重算极限' : '创建优化项目并核算物理极限'}</button>`,
+        primaryHtml: `<button type="button" class="btn btn-primary" ${!machineWeights.length || !f.weight_id ? 'disabled' : ''} data-submit-campaign="${isEdit ? escapeHtml(f.editId) : 'new'}">${icon('check', 14)} ${isEdit ? '保存部署约束并重算极限' : '创建优化项目并核算物理极限'}</button>`,
         cancelAttr: 'task-view',
         cancelVal: 'campaigns',
       })}
@@ -3195,9 +3326,19 @@ export function initSuiteForm(ctx, opts = {}) {
       const ctxLen = Number(camp.target_context_len || camp.sizing_config?.max_context_len || 32768);
       const conc = Number(camp.target_concurrency || camp.sizing_config?.target_concurrency || 16);
       const avgOut = Number(camp.sizing_config?.avg_output_tokens || 512);
-      const hitRatio = Number(camp.sizing_config?.prefix_hit_ratio ?? 0.9);
-      const safeHit = hitRatio > 0 && hitRatio < 1 ? hitRatio : 0.9;
+      const rawHitPct = camp.sizing_config?.prefix_cache_hit_rate ?? camp.sizing_config?.prefix_hit_ratio;
+      let safeHit = 0.9;
+      if (rawHitPct !== null && rawHitPct !== undefined && rawHitPct !== '') {
+        const numHit = Number(rawHitPct);
+        if (!Number.isNaN(numHit)) {
+          safeHit = numHit > 1
+            ? Math.min(0.95, Math.max(0, Number((numHit / 100).toFixed(2))))
+            : Math.min(0.95, Math.max(0, numHit));
+        }
+      }
       const slugBase = (camp.weight_name || camp.name || 'project').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 28) || 'project';
+      const ctxSlug = formatTokShort(ctxLen).toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+      const cleanSuiteId = `custom_${slugBase}_${ctxSlug}_c${conc}`.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
       const gates = EVALITH_GATE_TEMPLATES.filter((g) => (ctxLen >= 32768 ? true : !g.kind.includes('long'))).map((g) => ({
         case_id: g.case_id, kind: g.kind, prompt: g.prompt, expected_substring: g.expected_substring,
         target_tokens: g.target_tokens, min_cached_tokens: g.min_cached_tokens, max_tokens: g.max_tokens,
@@ -3211,7 +3352,7 @@ export function initSuiteForm(ctx, opts = {}) {
       return {
         editId: 'new',
         returnToTask,
-        suite_id: `custom_${slugBase}_${formatTokShort(ctxLen).toLowerCase()}_c${conc}`,
+        suite_id: cleanSuiteId,
         name: `${camp.name} 专属评测套件`,
         description: `按优化项目「${camp.name}」部署约束自动派生（上下文 ${formatTokShort(ctxLen)} · 并发 C=${conc}）。`,
         base_suite_id: '',

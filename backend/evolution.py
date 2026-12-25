@@ -18,10 +18,13 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .db import get_db_path, utc_now
+from .db import get_conn, get_db_path, utc_now
+from .git_lineage import _ensure_component_lineage_repo, _ref_sha, sync_single_version_lineage
 from .offline import sha256_file
 from .prober import _run_remote_or_local, build_ssh_command
 from .sandbox import ensure_work_root, get_work_root, sanitize_slug, sync_component_version
+
+_EMPTY_GIT_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 def get_exports_root() -> Path:
@@ -122,14 +125,184 @@ def _run_git_cmd(repo_path: str, git_args: str, machine: dict[str, Any] | None =
     return _run_remote_or_local(machine, cmd, timeout_s=timeout_s)
 
 
+def _lookup_version_id_by_artifact_path(repo_path: str, machine: dict[str, Any] | None = None) -> str:
+    """Reverse-lookup `component_versions.id` when user passed a snapshot `repo_path` without `component_version_id`."""
+    norm = (repo_path or "").strip().rstrip("/")
+    if not norm:
+        return ""
+    mid = str((machine or {}).get("id") or "").strip()
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            """
+            SELECT id FROM component_versions
+            WHERE RTRIM(artifact_path, '/') = ?
+            ORDER BY CASE WHEN artifact_machine_id = ? THEN 0 ELSE 1 END, updated_at DESC
+            LIMIT 1
+            """,
+            (norm, mid),
+        ).fetchone()
+        return str(row["id"]) if row else ""
+    finally:
+        conn.close()
+
+
+def _inspect_component_version_lineage(ver_id: str, base_commit: str = "") -> dict[str, Any]:
+    """Inspect a registered `component_version_id` directly from controller `<data>/lineage/<component>` mirror."""
+    vid = (ver_id or "").strip()
+    if not vid:
+        return {"ok": False, "error": "组件版本 ID 为空"}
+
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (vid,)).fetchone()
+        if not row:
+            return {"ok": False, "error": f"未找到组件版本：{vid}"}
+
+        sync_res = sync_single_version_lineage(conn, vid, force=False)
+        row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (vid,)).fetchone()
+        v = dict(row)
+        comp = v["component"]
+        lineage_repo = _ensure_component_lineage_repo(comp)
+        head_ref = f"refs/xforge/{vid}"
+        head_sha = _ref_sha(lineage_repo, head_ref)
+        if not head_sha:
+            return {
+                "ok": False,
+                "error": str(sync_res.get("error") or f"组件版本 {vid} 尚未同步到本地 Git 谱系库"),
+            }
+
+        def _resolve_lineage_base(v_dict: dict[str, Any]) -> tuple[str, bool]:
+            req_base = (base_commit or "").strip()
+            if req_base:
+                if req_base.startswith("ver-"):
+                    b_ver_sha = _ref_sha(lineage_repo, f"refs/xforge/{req_base}")
+                    if not b_ver_sha:
+                        sync_single_version_lineage(conn, req_base, force=False)
+                        b_ver_sha = _ref_sha(lineage_repo, f"refs/xforge/{req_base}")
+                    if b_ver_sha:
+                        return b_ver_sha, False
+                b_explicit = _ref_sha(lineage_repo, f"{req_base}^{{commit}}")
+                if b_explicit and b_explicit != head_sha:
+                    return b_explicit, False
+
+            parent_id = str(v_dict.get("parent_version_id") or "").strip()
+            if parent_id and parent_id != vid:
+                p_sha = _ref_sha(lineage_repo, f"refs/xforge/{parent_id}")
+                if not p_sha:
+                    sync_single_version_lineage(conn, parent_id, force=False)
+                    p_sha = _ref_sha(lineage_repo, f"refs/xforge/{parent_id}")
+                if p_sha:
+                    return p_sha, False
+
+            up_sha = _ref_sha(lineage_repo, f"refs/xforge-upstream/{vid}")
+            if up_sha and up_sha != head_sha:
+                return up_sha, False
+
+            db_base = str(v_dict.get("base_commit") or "").strip()
+            if db_base:
+                b_db = _ref_sha(lineage_repo, f"{db_base}^{{commit}}")
+                if b_db and b_db != head_sha:
+                    return b_db, False
+
+            p1 = _ref_sha(lineage_repo, f"{head_sha}^")
+            if p1:
+                return p1, False
+
+            if up_sha:
+                return up_sha, False
+
+            # Orphan snapshot without cached parent ref (e.g. Day-0 / Opt snapshot whose parent was uncached remote git)
+            if vid.startswith(("ver-day0-", "ver-opt-", "ver-fork-")) or parent_id:
+                return _EMPTY_GIT_TREE_SHA, True
+
+            return head_sha, False
+
+        base_sha, is_root_export = _resolve_lineage_base(v)
+        if not is_root_export and base_sha == head_sha and (v.get("source_type") or "git") != "git":
+            # Re-sync once with force=True in case new edits/commits were written to artifact_path after registration
+            sync_single_version_lineage(conn, vid, force=True)
+            row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (vid,)).fetchone()
+            v = dict(row)
+            head_sha = _ref_sha(lineage_repo, head_ref) or head_sha
+            base_sha, is_root_export = _resolve_lineage_base(v)
+
+        remote_url = str(v.get("repo_url") or "").strip()
+        if not remote_url:
+            def_row = conn.execute(
+                "SELECT repo_url FROM component_versions WHERE component = ? AND repo_url != '' ORDER BY is_default DESC, created_at ASC LIMIT 1",
+                (comp,),
+            ).fetchone()
+            if def_row:
+                remote_url = str(def_row["repo_url"] or "").strip()
+    finally:
+        conn.close()
+
+    log_range = head_ref if is_root_export else f"{base_sha}..{head_ref}"
+    lp = subprocess.run(
+        ["git", "-C", str(lineage_repo), "log", "--format=%H|%h|%an|%ai|%s", log_range],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    commits: list[dict[str, str]] = []
+    if lp.returncode == 0:
+        for ln in lp.stdout.splitlines():
+            parts = ln.split("|", 4)
+            if len(parts) == 5:
+                commits.append({
+                    "sha": parts[0],
+                    "short": parts[1],
+                    "author": parts[2],
+                    "date": parts[3],
+                    "subject": parts[4],
+                })
+
+    sp = subprocess.run(
+        ["git", "-C", str(lineage_repo), "diff", "--stat", f"{base_sha}..{head_ref}"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    diff_stat = sp.stdout.strip() if sp.returncode == 0 else ""
+
+    raw_branch = str(v.get("git_branch") or v.get("git_ref") or "").strip()
+    if not raw_branch or raw_branch in ("HEAD", "detached", "local", "builtin"):
+        branch = f"xforge/{vid}"
+    else:
+        branch = raw_branch
+
+    return {
+        "ok": True,
+        "repoPath": str(lineage_repo),
+        "machineName": "XForge 控制面 (Git 谱系库)",
+        "componentVersionId": vid,
+        "headRef": head_ref,
+        "isRootExport": is_root_export,
+        "branch": branch,
+        "baseCommit": base_sha,
+        "headCommit": head_sha,
+        "remoteUrl": remote_url,
+        "dirtyCount": 0,
+        "commitCount": len(commits),
+        "commits": commits,
+        "diffStat": diff_stat,
+    }
+
+
 def inspect_git_repo(
-    repo_path: str,
+    repo_path: str = "",
     machine: dict[str, Any] | None = None,
     base_commit: str = "",
+    component_version_id: str = "",
 ) -> dict[str, Any]:
-    """Inspect a local or SSH-remote Git repository: branch, HEAD, inferred base, commits, diff stat, dirty count."""
+    """Inspect a local/SSH Git repository or fall back seamlessly to controller Git lineage via `component_version_id`."""
     rp = (repo_path or "").strip()
+    vid = (component_version_id or "").strip()
+
     if not rp:
+        if vid:
+            return _inspect_component_version_lineage(vid, base_commit=base_commit)
         return {"ok": False, "error": "仓库路径为空"}
 
     base = (base_commit or "").strip()
@@ -178,57 +351,70 @@ echo "__STAT_END__"
     else:
         ok, out, err = _run_remote_or_local(machine, probe, timeout_s=25)
 
+    direct_res: dict[str, Any]
     if "__NOT_GIT__" in out:
-        return {"ok": False, "error": f"目录 {rp} 不是有效的 Git 仓库（缺少 .git）"}
-    if "__BAD_BASE__" in out:
-        return {"ok": False, "error": f"无法解析指定的基线 Commit：{base}"}
-    if not ok:
-        return {"ok": False, "error": f"检查 Git 仓库失败：{(err or out)[-300:]}"}
+        direct_res = {"ok": False, "error": f"目录 {rp} 不是有效的 Git 仓库（缺少 .git）"}
+    elif "__BAD_BASE__" in out:
+        direct_res = {"ok": False, "error": f"无法解析指定的基线 Commit：{base}"}
+    elif not ok:
+        direct_res = {"ok": False, "error": f"检查 Git 仓库失败：{(err or out)[-300:]}"}
+    else:
+        head_sha = base_sha = branch = remote_url = ""
+        dirty = 0
+        commits: list[dict[str, str]] = []
+        stat_lines: list[str] = []
+        mode = None
+        for ln in out.splitlines():
+            if ln == "__COMMITS_BEGIN__":
+                mode = "commits"; continue
+            if ln == "__COMMITS_END__":
+                mode = None; continue
+            if ln == "__STAT_BEGIN__":
+                mode = "stat"; continue
+            if ln == "__STAT_END__":
+                mode = None; continue
+            if mode == "commits":
+                parts = ln.split("|", 4)
+                if len(parts) == 5:
+                    commits.append({"sha": parts[0], "short": parts[1], "author": parts[2], "date": parts[3], "subject": parts[4]})
+            elif mode == "stat":
+                stat_lines.append(ln)
+            elif ln.startswith("__HEAD__="):
+                head_sha = ln.split("=", 1)[1].strip()
+            elif ln.startswith("__BASE__="):
+                base_sha = ln.split("=", 1)[1].strip()
+            elif ln.startswith("__BRANCH__="):
+                branch = ln.split("=", 1)[1].strip()
+            elif ln.startswith("__DIRTY__="):
+                dirty = int(ln.split("=", 1)[1].strip() or "0")
+            elif ln.startswith("__REMOTE__="):
+                remote_url = ln.split("=", 1)[1].strip()
 
-    head_sha = base_sha = branch = remote_url = ""
-    dirty = 0
-    commits: list[dict[str, str]] = []
-    stat_lines: list[str] = []
-    mode = None
-    for ln in out.splitlines():
-        if ln == "__COMMITS_BEGIN__":
-            mode = "commits"; continue
-        if ln == "__COMMITS_END__":
-            mode = None; continue
-        if ln == "__STAT_BEGIN__":
-            mode = "stat"; continue
-        if ln == "__STAT_END__":
-            mode = None; continue
-        if mode == "commits":
-            parts = ln.split("|", 4)
-            if len(parts) == 5:
-                commits.append({"sha": parts[0], "short": parts[1], "author": parts[2], "date": parts[3], "subject": parts[4]})
-        elif mode == "stat":
-            stat_lines.append(ln)
-        elif ln.startswith("__HEAD__="):
-            head_sha = ln.split("=", 1)[1].strip()
-        elif ln.startswith("__BASE__="):
-            base_sha = ln.split("=", 1)[1].strip()
-        elif ln.startswith("__BRANCH__="):
-            branch = ln.split("=", 1)[1].strip()
-        elif ln.startswith("__DIRTY__="):
-            dirty = int(ln.split("=", 1)[1].strip() or "0")
-        elif ln.startswith("__REMOTE__="):
-            remote_url = ln.split("=", 1)[1].strip()
+        direct_res = {
+            "ok": True,
+            "repoPath": rp,
+            "machineName": machine["name"] if machine else "XForge 控制面",
+            "branch": branch,
+            "baseCommit": base_sha,
+            "headCommit": head_sha,
+            "remoteUrl": remote_url,
+            "dirtyCount": dirty,
+            "commitCount": len(commits),
+            "commits": commits,
+            "diffStat": "\n".join(stat_lines).strip(),
+        }
 
-    return {
-        "ok": True,
-        "repoPath": rp,
-        "machineName": machine["name"] if machine else "XForge 控制面",
-        "branch": branch,
-        "baseCommit": base_sha,
-        "headCommit": head_sha,
-        "remoteUrl": remote_url,
-        "dirtyCount": dirty,
-        "commitCount": len(commits),
-        "commits": commits,
-        "diffStat": "\n".join(stat_lines).strip(),
-    }
+    if direct_res.get("ok") and int(direct_res.get("commitCount") or 0) > 0:
+        return direct_res
+
+    # Fallback to controller Git lineage repository when component_version_id is given or repo_path is registered in component_versions
+    fallback_vid = vid or _lookup_version_id_by_artifact_path(rp, machine=machine)
+    if fallback_vid:
+        lin_res = _inspect_component_version_lineage(fallback_vid, base_commit=base_commit)
+        if lin_res.get("ok") and (not direct_res.get("ok") or int(lin_res.get("commitCount") or 0) > 0):
+            return lin_res
+
+    return direct_res
 
 
 def init_evolution_workspace(
@@ -456,14 +642,20 @@ def create_offline_export_bundle(
     *,
     export_id: str,
     component: str,
-    repo_path: str,
-    base_commit: str,
+    repo_path: str = "",
+    base_commit: str = "",
     export_mode: str = "offline_bundle",
     machine: dict[str, Any] | None = None,
     receipt_row: dict[str, Any] | None = None,
+    component_version_id: str = "",
 ) -> tuple[bool, dict[str, Any], str]:
     """Create a downloadable air-gapped `.tar.gz` evolution export bundle (bundle + patches + manifest + guide)."""
-    info = inspect_git_repo(repo_path, machine=machine, base_commit=base_commit)
+    info = inspect_git_repo(
+        repo_path,
+        machine=machine,
+        base_commit=base_commit,
+        component_version_id=component_version_id,
+    )
     if not info.get("ok"):
         return False, {}, info.get("error") or "仓库检查失败"
     if info["commitCount"] == 0:
@@ -471,12 +663,28 @@ def create_offline_export_bundle(
 
     base_sha = info["baseCommit"]
     head_sha = info["headCommit"]
-    is_detached = info["branch"] in ("HEAD", "detached", "")
-    branch_name = f"xforge-export-{export_id}" if is_detached else info["branch"]
-    bundle_ref = "HEAD" if is_detached else branch_name
+    lineage_head_ref = str(info.get("headRef") or "").strip()
+    is_root_export = bool(info.get("isRootExport"))
+
+    if lineage_head_ref:
+        eff_repo_path = info["repoPath"]
+        eff_machine = None
+        branch_name = info["branch"] if info["branch"] not in ("HEAD", "detached", "") else f"xforge-export-{export_id}"
+        bundle_ref = lineage_head_ref
+    else:
+        eff_repo_path = info["repoPath"]
+        eff_machine = machine
+        is_detached = info["branch"] in ("HEAD", "detached", "")
+        branch_name = f"xforge-export-{export_id}" if is_detached else info["branch"]
+        bundle_ref = "HEAD" if is_detached else branch_name
 
     # 1. Fetch full diff for 100% Fail-Closed privacy scan (zero bypass allowed)
-    ok_d, diff_text, err_d = _run_git_cmd(repo_path, f"diff {shlex.quote(base_sha)}..{shlex.quote(head_sha)}", machine=machine, timeout_s=45)
+    ok_d, diff_text, err_d = _run_git_cmd(
+        eff_repo_path,
+        f"diff {shlex.quote(base_sha)}..{shlex.quote(head_sha)}",
+        machine=eff_machine,
+        timeout_s=45,
+    )
     if not ok_d:
         return False, {}, f"提取 Git Diff 失败：{err_d}"
 
@@ -500,22 +708,27 @@ def create_offline_export_bundle(
     if export_mode == "squash_patch":
         patch_files.append(("evolution-squashed.patch", diff_text.encode("utf-8")))
     else:
-        if machine is None:
+        if eff_machine is None:
             with tempfile.TemporaryDirectory() as tmpd:
                 tmp_p = Path(tmpd)
                 b_path = tmp_p / "evolution.bundle"
                 p_dir = tmp_p / "patches"
                 p_dir.mkdir()
-                # Ensure branch ref exists for clean `git fetch bundle <branch>`
+                bundle_spec = bundle_ref if is_root_export else f"{base_sha}..{bundle_ref}"
                 subprocess.run(
-                    ["git", "-C", repo_path, "bundle", "create", str(b_path), f"{base_sha}..{bundle_ref}"],
+                    ["git", "-C", eff_repo_path, "bundle", "create", str(b_path), bundle_spec],
                     check=True,
                     capture_output=True,
                     text=True,
                     timeout=60,
                 )
+                fp_cmd = (
+                    ["git", "-C", eff_repo_path, "format-patch", "--root", "-o", str(p_dir), head_sha]
+                    if is_root_export
+                    else ["git", "-C", eff_repo_path, "format-patch", "-o", str(p_dir), f"{base_sha}..{head_sha}"]
+                )
                 subprocess.run(
-                    ["git", "-C", repo_path, "format-patch", "-o", str(p_dir), f"{base_sha}..{head_sha}"],
+                    fp_cmd,
                     check=True,
                     capture_output=True,
                     text=True,
@@ -530,11 +743,11 @@ def create_offline_export_bundle(
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/patches"
-git -C {shlex.quote(repo_path)} bundle create "$TMP/evolution.bundle" {shlex.quote(base_sha + '..' + bundle_ref)} >/dev/null 2>&1
-git -C {shlex.quote(repo_path)} format-patch -o "$TMP/patches" {shlex.quote(base_sha + '..' + head_sha)} >/dev/null 2>&1
+git -C {shlex.quote(eff_repo_path)} bundle create "$TMP/evolution.bundle" {shlex.quote(base_sha + '..' + bundle_ref)} >/dev/null 2>&1
+git -C {shlex.quote(eff_repo_path)} format-patch -o "$TMP/patches" {shlex.quote(base_sha + '..' + head_sha)} >/dev/null 2>&1
 tar -czf - -C "$TMP" evolution.bundle patches
 """
-            cmd, env, berr = build_ssh_command(machine, remote_script)
+            cmd, env, berr = build_ssh_command(eff_machine, remote_script)
             if berr:
                 return False, {}, berr
             proc = subprocess.run(cmd, capture_output=True, timeout=120, env=env)
@@ -614,14 +827,20 @@ def push_evolution_branch_online(
     *,
     export_id: str,
     component: str,
-    repo_path: str,
-    base_commit: str,
-    remote_url: str,
-    target_branch: str,
+    repo_path: str = "",
+    base_commit: str = "",
+    remote_url: str = "",
+    target_branch: str = "",
     machine: dict[str, Any] | None = None,
+    component_version_id: str = "",
 ) -> tuple[bool, dict[str, Any], str]:
     """Run 100% Fail-Closed privacy gate and push local evolution branch directly to an online upstream Git remote."""
-    info = inspect_git_repo(repo_path, machine=machine, base_commit=base_commit)
+    info = inspect_git_repo(
+        repo_path,
+        machine=machine,
+        base_commit=base_commit,
+        component_version_id=component_version_id,
+    )
     if not info.get("ok"):
         return False, {}, info.get("error") or "仓库检查失败"
     if info["commitCount"] == 0:
@@ -631,7 +850,17 @@ def push_evolution_branch_online(
     if not rem:
         return False, {}, "请提供在线推送目标 Git 仓库地址 (remote_url)"
 
-    ok_d, diff_text, err_d = _run_git_cmd(repo_path, f"diff {shlex.quote(info['baseCommit'])}..{shlex.quote(info['headCommit'])}", machine=machine, timeout_s=45)
+    lineage_head_ref = str(info.get("headRef") or "").strip()
+    eff_repo_path = info["repoPath"]
+    eff_machine = None if lineage_head_ref else machine
+    push_src_ref = lineage_head_ref or "HEAD"
+
+    ok_d, diff_text, err_d = _run_git_cmd(
+        eff_repo_path,
+        f"diff {shlex.quote(info['baseCommit'])}..{shlex.quote(info['headCommit'])}",
+        machine=eff_machine,
+        timeout_s=45,
+    )
     if not ok_d:
         return False, {}, f"提取 Git Diff 失败：{err_d}"
 
@@ -649,13 +878,13 @@ def push_evolution_branch_online(
         )
 
     ref_branch = (target_branch or info["branch"] or f"xforge/evolve/{export_id}").strip()
-    if ref_branch in ("main", "master", "HEAD"):
+    if ref_branch in ("main", "master", "HEAD", "detached") or ref_branch.startswith("origin/"):
         ref_branch = f"xforge/evolve/{export_id}"
 
     ok_p, out_p, err_p = _run_git_cmd(
-        repo_path,
-        f"push {shlex.quote(rem)} HEAD:refs/heads/{shlex.quote(ref_branch)}",
-        machine=machine,
+        eff_repo_path,
+        f"push {shlex.quote(rem)} {shlex.quote(push_src_ref)}:refs/heads/{shlex.quote(ref_branch)}",
+        machine=eff_machine,
         timeout_s=90,
     )
     if not ok_p:

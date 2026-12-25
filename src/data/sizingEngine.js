@@ -14,6 +14,7 @@ const GPU_SPEC_TABLE = [
   { match: 'l40s', label: 'L40S', vramGb: 48, bwGbps: 864, bf16Tflops: 362, fp8Tflops: 733, interconnect: 'PCIe 4.0' },
   { match: '950pr', label: 'Ascend 950PR', vramGb: 128, bwGbps: 3200, bf16Tflops: 512, fp8Tflops: 1024, interconnect: 'HCCS' },
   { match: '910b', label: 'Ascend 910B', vramGb: 64, bwGbps: 1600, bf16Tflops: 320, fp8Tflops: 320, interconnect: 'HCCS' },
+  { match: 'dcu', label: 'Hygon DCU', vramGb: 64, bwGbps: 1600, bf16Tflops: 240, fp8Tflops: 480, interconnect: 'PCIe / xLink' },
   { match: 'ppu', label: 'PPU (SAIL)', vramGb: 96, bwGbps: 2400, bf16Tflops: 320, fp8Tflops: 640, interconnect: 'High-Speed Fabric' },
 ];
 
@@ -65,22 +66,36 @@ export function extractModelArchitecture(weight) {
   } catch (_) {}
   const cfg = (meta && typeof meta.config === 'object' && meta.config) ? meta.config : meta;
 
-  const numLayers = Number(cfg.num_hidden_layers || cfg.n_layer || 36);
-  const hiddenSize = Number(cfg.hidden_size || cfg.n_embd || 4096);
-  const numHeads = Number(cfg.num_attention_heads || cfg.n_head || 32);
-  const numKvHeads = Number(cfg.num_key_value_heads || cfg.num_kv_heads || Math.max(1, Math.floor(numHeads / 4)));
-  const headDim = Number(cfg.head_dim || Math.floor(hiddenSize / Math.max(1, numHeads)));
-  const numExperts = Number(cfg.num_local_experts || cfg.n_routed_experts || 0);
-  const expertsTopK = Number(cfg.num_experts_per_tok || 0);
-  const kvLoraRank = Number(cfg.kv_lora_rank || 0);
-  const qkRopeHeadDim = Number(cfg.qk_rope_head_dim || 0);
-  const modelType = String(cfg.model_type || meta.modelType || '').toLowerCase();
-  const dtypeRaw = String(cfg.torch_dtype || meta.dtype || 'bfloat16').toLowerCase();
+  const numLayers = Number(cfg.numHiddenLayers || cfg.num_hidden_layers || meta.numHiddenLayers || cfg.n_layer || 36);
+  const hiddenSize = Number(cfg.hiddenSize || cfg.hidden_size || meta.hiddenSize || cfg.n_embd || 4096);
+  const numHeads = Number(cfg.numAttentionHeads || cfg.num_attention_heads || meta.numAttentionHeads || cfg.n_head || 32);
+  const numKvHeads = Number(
+    cfg.numKeyValueHeads || cfg.num_key_value_heads || meta.numKeyValueHeads || cfg.num_kv_heads
+    || Math.max(1, Math.floor(numHeads / 4)),
+  );
+  const headDim = Number(cfg.headDim || cfg.head_dim || meta.headDim || Math.floor(hiddenSize / Math.max(1, numHeads)));
+  const numExperts = Number(cfg.numExperts || cfg.num_local_experts || cfg.n_routed_experts || meta.numExperts || 0);
+  const expertsTopK = Number(cfg.expertsPerTok || cfg.num_experts_per_tok || meta.expertsPerTok || 0);
+  const rawKvLoraRank = Number(cfg.kvLoraRank || cfg.kv_lora_rank || meta.kvLoraRank || 0);
+  const hasMlaFlag = Boolean(cfg.hasMla || meta.hasMla);
+  const kvLoraRank = rawKvLoraRank > 0 ? rawKvLoraRank : (hasMlaFlag ? 512 : 0);
+  const qkRopeHeadDim = Number(cfg.qkRopeHeadDim || cfg.qk_rope_head_dim || meta.qkRopeHeadDim || 0);
+  const modelType = String(cfg.textModelType || meta.textModelType || cfg.modelType || cfg.model_type || meta.modelType || '').toLowerCase();
+  const quantMethod = String(
+    cfg.quantMethod || cfg.quant_method || meta.quantMethod
+    || cfg.quantConfig?.quant_method || cfg.quantization_config?.quant_method || '',
+  ).toLowerCase();
+  const torchDtypeRaw = String(cfg.torchDtype || cfg.torch_dtype || meta.torchDtype || meta.dtype || 'bfloat16').toLowerCase();
+  const dtypeRaw = quantMethod ? `${torchDtypeRaw}/${quantMethod}` : torchDtypeRaw;
 
   const isMoe = numExperts > 1 && expertsTopK > 0;
-  const isMla = kvLoraRank > 0;
-  const isHybrid = /(qwen3_5|jamba|mamba|hybrid|minimax|bamba)/.test(modelType) || Boolean(cfg.layer_types);
-  const isMultimodal = Boolean(cfg.vision_config || cfg.audio_config || modelType.includes('vl'));
+  const isMla = kvLoraRank > 0 || hasMlaFlag;
+  const rawLayerTypes = cfg.layerTypes || cfg.layer_types || meta.layerTypes;
+  const hasLayerTypes = Array.isArray(rawLayerTypes) ? rawLayerTypes.length > 0 : Boolean(rawLayerTypes);
+  const isHybrid = /(qwen3_5|jamba|mamba|hybrid|minimax|bamba)/.test(modelType)
+    || Boolean(cfg.hasLinearAttention || meta.hasLinearAttention)
+    || hasLayerTypes;
+  const isMultimodal = Boolean(cfg.hasVision || meta.hasVision || cfg.vision_config || cfg.audio_config || modelType.includes('vl'));
 
   const archKind = isMla && isMoe
     ? 'MoE + MLA'
@@ -91,9 +106,10 @@ export function extractModelArchitecture(weight) {
     ? totalBytes / (1024 ** 3)
     : Number(meta.totalWeightGiB || meta.total_size_gb || 0);
 
-  const detectedBpp = /fp4|int4|awq|gptq|nvfp4/.test(`${dtypeRaw} ${weight?.name || ''}`.toLowerCase())
+  const quantHay = `${torchDtypeRaw} ${quantMethod} ${weight?.name || ''}`.toLowerCase();
+  const detectedBpp = /fp4|int4|awq|gptq|nvfp4/.test(quantHay)
     ? 0.55
-    : /fp8|float8|int8/.test(`${dtypeRaw} ${weight?.name || ''}`.toLowerCase())
+    : /fp8|float8|int8/.test(quantHay)
       ? 1.0
       : 2.0;
 
@@ -117,6 +133,7 @@ export function extractModelArchitecture(weight) {
     baseWeightGb: Number(baseWeightGb.toFixed(1)),
     detectedBpp,
     dtypeRaw,
+    quantMethod,
     numLayers,
     hiddenSize,
     numHeads,
@@ -130,7 +147,7 @@ export function extractModelArchitecture(weight) {
     qkRopeHeadDim,
     isHybrid,
     isMultimodal,
-    hasInspected: Boolean(totalBytes || cfg.num_hidden_layers),
+    hasInspected: Boolean(totalBytes || meta.totalWeightGiB || cfg.numHiddenLayers || cfg.num_hidden_layers || meta.numHiddenLayers),
   };
 }
 
@@ -280,22 +297,34 @@ export function computeLiveSizing(machine, weight, form, storageProbe = null) {
     if (status === 'ok') status = 'warn';
     risks.push(`TP=${tp} 大于模型 KV Heads (${arch.numKvHeads})，将触发 KV Head 复制开销。`);
   }
-  if (oc.cpu_ram?.enabled && storageProbe?.memAvailableGiB != null && cpuQuotaGb > storageProbe.memAvailableGiB) {
-    status = 'error';
-    risks.push(`CPU 内存配额 (${cpuQuotaGb}GB) 超出本机可用内存 (${storageProbe.memAvailableGiB}GiB)。`);
+  if (oc.cpu_ram?.enabled && storageProbe?.memAvailableGiB != null) {
+    const cpuHardLimit = Math.max(0, storageProbe.memAvailableGiB - 16);
+    if (cpuQuotaGb > cpuHardLimit) {
+      status = 'error';
+      risks.push(`CPU 内存配额 (${cpuQuotaGb}GB) 超出可用内存扣除 16GiB 系统保底上限 (${cpuHardLimit}GiB)。`);
+    } else if (storageProbe.safeDramQuotaGiB != null && cpuQuotaGb > storageProbe.safeDramQuotaGiB) {
+      if (status === 'ok') status = 'warn';
+      risks.push(`CPU 内存配额 (${cpuQuotaGb}GB) 超出 70% 安全预警线 (${storageProbe.safeDramQuotaGiB}GiB)。`);
+    }
   }
   if (oc.local_disk?.enabled && diskQuotaGb > 0) {
     const dm = findMount(oc.local_disk.path);
-    if (dm && diskQuotaGb > dm.availGiB) {
+    if (dm && diskQuotaGb > dm.availGiB * 0.95) {
       status = 'error';
-      risks.push(`本地磁盘配额 (${diskQuotaGb}GB) 超出 ${dm.mountpoint} 剩余空间 (${dm.availGiB}GB)。`);
+      risks.push(`本地磁盘配额 (${diskQuotaGb}GB) 超出 ${dm.mountpoint} 剩余空间 95% 硬上限 (${Number((dm.availGiB * 0.95).toFixed(1))}GB)。`);
+    } else if (dm && dm.safeQuotaGiB != null && diskQuotaGb > dm.safeQuotaGiB) {
+      if (status === 'ok') status = 'warn';
+      risks.push(`本地磁盘配额 (${diskQuotaGb}GB) 超出 ${dm.mountpoint} 85% 安全预警线 (${dm.safeQuotaGiB}GB)。`);
     }
   }
   if (oc.shared_storage?.enabled && sharedQuotaGb > 0) {
     const sm = findMount(oc.shared_storage.path);
-    if (sm && sharedQuotaGb > sm.availGiB) {
+    if (sm && sharedQuotaGb > sm.availGiB * 0.95) {
       status = 'error';
-      risks.push(`共享存储配额 (${sharedQuotaGb}GB) 超出 ${sm.mountpoint} 剩余空间 (${sm.availGiB}GB)。`);
+      risks.push(`共享存储配额 (${sharedQuotaGb}GB) 超出 ${sm.mountpoint} 剩余空间 95% 硬上限 (${Number((sm.availGiB * 0.95).toFixed(1))}GB)。`);
+    } else if (sm && sm.safeQuotaGiB != null && sharedQuotaGb > sm.safeQuotaGiB) {
+      if (status === 'ok') status = 'warn';
+      risks.push(`共享存储配额 (${sharedQuotaGb}GB) 超出 ${sm.mountpoint} 85% 安全预警线 (${sm.safeQuotaGiB}GB)。`);
     }
   }
   if (!hasExternal && apcHit >= 0.5 && totalActiveKvGb > kvHeadroomPerGpu * tp * 0.8) {

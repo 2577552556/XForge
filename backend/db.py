@@ -254,6 +254,7 @@ def init_db() -> None:
                 machine_id TEXT NOT NULL,
                 receipt_id TEXT NOT NULL,
                 task_id TEXT NOT NULL DEFAULT '',
+                campaign_id TEXT NOT NULL DEFAULT '',
                 base_image_uri TEXT NOT NULL DEFAULT '',
                 registry TEXT NOT NULL DEFAULT '',
                 image_ref TEXT NOT NULL DEFAULT '',
@@ -303,6 +304,7 @@ def init_db() -> None:
                 name TEXT NOT NULL,
                 component TEXT NOT NULL DEFAULT 'xengine',
                 component_version_id TEXT NOT NULL DEFAULT '',
+                campaign_id TEXT NOT NULL DEFAULT '',
                 machine_id TEXT NOT NULL DEFAULT '',
                 repo_path TEXT NOT NULL,
                 base_commit TEXT NOT NULL DEFAULT '',
@@ -338,6 +340,7 @@ def init_db() -> None:
                 xengine_version_id TEXT DEFAULT '',
                 evalith_version_id TEXT DEFAULT '',
                 evolith_version_id TEXT DEFAULT '',
+                default_suite_id TEXT NOT NULL DEFAULT '',
                 target_gpu_count INTEGER NOT NULL DEFAULT 1,
                 gpu_indices TEXT NOT NULL DEFAULT '0',
                 parallel_strategy TEXT NOT NULL DEFAULT 'TP',
@@ -589,6 +592,16 @@ def init_db() -> None:
             conn.execute("ALTER TABLE optimization_campaigns ADD COLUMN offload_config_json TEXT NOT NULL DEFAULT '{}'")
         if "sizing_config_json" not in camp_cols:
             conn.execute("ALTER TABLE optimization_campaigns ADD COLUMN sizing_config_json TEXT NOT NULL DEFAULT '{}'")
+        if "default_suite_id" not in camp_cols:
+            conn.execute("ALTER TABLE optimization_campaigns ADD COLUMN default_suite_id TEXT NOT NULL DEFAULT ''")
+
+        rel_cols = {r[1] for r in conn.execute("PRAGMA table_info(releases)").fetchall()}
+        if "campaign_id" not in rel_cols:
+            conn.execute("ALTER TABLE releases ADD COLUMN campaign_id TEXT NOT NULL DEFAULT ''")
+
+        evo_cols = {r[1] for r in conn.execute("PRAGMA table_info(evolution_exports)").fetchall()}
+        if "campaign_id" not in evo_cols:
+            conn.execute("ALTER TABLE evolution_exports ADD COLUMN campaign_id TEXT NOT NULL DEFAULT ''")
 
         now = utc_now()
         # Seed fixed Agent role slots (with NULL models until user configures real AI models)

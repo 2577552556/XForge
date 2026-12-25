@@ -27,6 +27,7 @@ from typing import Any
 
 from .agent_events import (
     emit_event,
+    pop_steer_messages,
     register_run_control,
     unregister_run_control,
 )
@@ -57,6 +58,14 @@ def _truncate(text: str, limit: int = 3000) -> str:
     if len(text) <= limit:
         return text
     return text[: int(limit * 0.65)] + f"\n... [truncated {len(text) - limit} chars] ...\n" + text[-int(limit * 0.35) :]
+
+
+def _has_pending_steer(steer_queue: Any) -> bool:
+    if steer_queue is None:
+        return False
+    if hasattr(steer_queue, "empty"):
+        return not steer_queue.empty()
+    return bool(steer_queue)
 
 
 def run_opencode_day0_agent(
@@ -195,7 +204,7 @@ def run_opencode_day0_agent(
             f"---\n{user_prompt}"
         )
 
-    cmd = [
+    base_cmd = [
         oc_info["path"],
         "run",
         "--format", "json",
@@ -204,11 +213,8 @@ def run_opencode_day0_agent(
         "--pure",
         "-m", f"xforge/{mid}",
     ]
-    if is_resume:
-        cmd.extend(["-s", prev_session_id])
     if effort in ("low", "medium", "high", "max"):
-        cmd.extend(["--variant", effort])
-    cmd.append(prompt_text)
+        base_cmd.extend(["--variant", effort])
 
     env = os.environ.copy()
     env["OPENCODE_CONFIG"] = str(cfg_file)
@@ -221,6 +227,8 @@ def run_opencode_day0_agent(
     steps_in_session = 0
     tokens_est = int((resume_state or {}).get("total_tokens_est") or 0)
     session_id = prev_session_id
+    cur_session_id = prev_session_id if is_resume else ""
+    cur_prompt = prompt_text
     last_text = ""
     final_status = "completed"
     final_err = ""
@@ -254,131 +262,196 @@ def run_opencode_day0_agent(
         except Exception:
             pass
 
-    def _watch_control(p: subprocess.Popen[str]) -> None:
-        while p.poll() is None:
-            if ctrl.pause_event.is_set() or ctrl.cancel_event.is_set():
+    try:
+        while True:
+            cmd = list(base_cmd)
+            if cur_session_id:
+                cmd.extend(["-s", cur_session_id])
+            cmd.append(cur_prompt)
+
+            stderr_lines.clear()
+            steered_interrupt = False
+
+            def _watch_control(p: subprocess.Popen[str]) -> None:
+                nonlocal steered_interrupt
+                while p.poll() is None:
+                    if ctrl.pause_event.is_set() or ctrl.cancel_event.is_set():
+                        try:
+                            p.terminate()
+                        except Exception:
+                            pass
+                        break
+                    if session_id and _has_pending_steer(ctrl.steer_queue):
+                        steered_interrupt = True
+                        try:
+                            p.terminate()
+                        except Exception:
+                            pass
+                        break
+                    time.sleep(0.2)
+
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(run_tmp),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            t_err = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
+            t_err.start()
+            t_ctl = threading.Thread(target=_watch_control, args=(proc,), daemon=True)
+            t_ctl.start()
+
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line or not line.startswith("{"):
+                    continue
                 try:
-                    p.terminate()
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+
+                if ev.get("sessionID"):
+                    session_id = str(ev["sessionID"])
+                    if (
+                        not steered_interrupt
+                        and not ctrl.pause_event.is_set()
+                        and not ctrl.cancel_event.is_set()
+                        and _has_pending_steer(ctrl.steer_queue)
+                    ):
+                        steered_interrupt = True
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        break
+
+                ev_type = str(ev.get("type") or "")
+                part = ev.get("part") or {}
+
+                if ev_type == "step_start":
+                    step_no += 1
+                    steps_in_session += 1
+                    if max_steps > 0 and steps_in_session > max_steps:
+                        pause_reason = f"已完成本轮设定的 {max_steps} 步预算（累计第 {step_no - 1} 步），已自动暂停"
+                        ctrl.pause_event.set()
+                        try:
+                            proc.terminate()
+                        except Exception:
+                            pass
+                        break
+                elif ev_type in ("reasoning", "thinking"):
+                    txt = str(part.get("text") or ev.get("text") or "").strip()
+                    if txt:
+                        emit_event(
+                            run_id, task_id, step_no, "thinking",
+                            f"Step {step_no} OpenCode 思考推理（{len(txt)} 字）",
+                            {"text": _truncate(txt, 3000)},
+                        )
+                elif ev_type == "text":
+                    txt = str(part.get("text") or ev.get("text") or "").strip()
+                    if txt:
+                        last_text = txt
+                        emit_event(
+                            run_id, task_id, step_no, "assistant_text",
+                            f"Step {step_no} OpenCode 工程师说明",
+                            {"text": _truncate(txt, 2500)},
+                        )
+                elif ev_type == "tool_use":
+                    tname = str(part.get("tool") or part.get("name") or "tool")
+                    state = part.get("state") or {}
+                    tstatus = str(state.get("status") or "")
+                    tinput = state.get("input") or {}
+                    toutput = str(state.get("output") or state.get("error") or "")
+                    if tstatus in ("pending", "running") or not toutput:
+                        emit_event(
+                            run_id, task_id, step_no, "tool_call",
+                            f"OpenCode 调用工具 {tname}",
+                            {"tool": tname, "args": tinput},
+                        )
+                        _log(f"[Step {step_no}] OpenCode 调用 {tname}")
+                    if toutput:
+                        ok_t = tstatus != "error"
+                        emit_event(
+                            run_id, task_id, step_no, "tool_result",
+                            f"{tname} {'成功' if ok_t else '失败'}",
+                            {"tool": tname, "ok": ok_t, "output": _truncate(toutput, 3000)},
+                        )
+                elif ev_type == "step_finish":
+                    toks = part.get("tokens") or {}
+                    if toks.get("total"):
+                        tokens_est = int(toks["total"])
+                    trace.append({
+                        "agent": f"opencode_s{step_no}",
+                        "title": f"Step {step_no} · OpenCode",
+                        "model": model_label,
+                        "status": "completed",
+                        "elapsed_s": 0.0,
+                        "summary": f"tokens={tokens_est:,} · reason={part.get('reason') or 'step'}",
+                    })
+                    # Persist lightweight checkpoint each step
+                    conn_cp = get_conn()
+                    try:
+                        conn_cp.execute(
+                            "UPDATE day0_runs SET current_step = ?, total_tokens_est = ?, updated_at = ? WHERE id = ?",
+                            (step_no, tokens_est, utc_now(), run_id),
+                        )
+                        conn_cp.commit()
+                    finally:
+                        conn_cp.close()
+
+            try:
+                rc = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
                 except Exception:
                     pass
+                rc = proc.wait(timeout=5)
+
+            if ctrl.cancel_event.is_set():
+                final_status = "cancelled"
+                final_err = "用户手动中止了 OpenCode 执行"
                 break
-            time.sleep(0.25)
+            if ctrl.pause_event.is_set():
+                final_status = "paused"
+                if not pause_reason:
+                    pause_reason = f"已在第 {step_no} 步手动暂停 OpenCode（会话 {session_id[:16]}…），输入新指令即可无缝续跑"
+                break
 
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(run_tmp),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
-        t_err = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
-        t_err.start()
-        t_ctl = threading.Thread(target=_watch_control, args=(proc,), daemon=True)
-        t_ctl.start()
-
-        assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            line = raw_line.strip()
-            if not line or not line.startswith("{"):
-                continue
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-
-            if ev.get("sessionID"):
-                session_id = str(ev["sessionID"])
-            ev_type = str(ev.get("type") or "")
-            part = ev.get("part") or {}
-
-            if ev_type == "step_start":
-                step_no += 1
-                steps_in_session += 1
-                if max_steps > 0 and steps_in_session > max_steps:
-                    pause_reason = f"已完成本轮设定的 {max_steps} 步预算（累计第 {step_no - 1} 步），已自动暂停"
-                    ctrl.pause_event.set()
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    break
-            elif ev_type in ("reasoning", "thinking"):
-                txt = str(part.get("text") or ev.get("text") or "").strip()
-                if txt:
+            if session_id and (steered_interrupt or _has_pending_steer(ctrl.steer_queue)):
+                steer_msgs = pop_steer_messages(ctrl)
+                if steer_msgs:
+                    joined_steer = "\n".join(f"- {m}" if len(steer_msgs) > 1 else m for m in steer_msgs)
                     emit_event(
-                        run_id, task_id, step_no, "thinking",
-                        f"Step {step_no} OpenCode 思考推理（{len(txt)} 字）",
-                        {"text": _truncate(txt, 3000)},
+                        run_id,
+                        task_id,
+                        step_no,
+                        "status",
+                        "已热注入人工实时纠偏指令，无缝接续 OpenCode 会话",
+                        {"session_id": session_id, "steer_messages": steer_msgs, "hot_steered": True},
                     )
-            elif ev_type == "text":
-                txt = str(part.get("text") or ev.get("text") or "").strip()
-                if txt:
-                    last_text = txt
-                    emit_event(
-                        run_id, task_id, step_no, "assistant_text",
-                        f"Step {step_no} OpenCode 工程师说明",
-                        {"text": _truncate(txt, 2500)},
+                    _log(f"[Step {step_no}] 已热注入人工实时纠偏指令，无缝接续 OpenCode 会话 ({session_id[:16]}…)")
+                    cur_session_id = session_id
+                    cur_prompt = (
+                        "【人工实时纠偏指令 — 请立即在下一步采纳并继续完成验证】\n"
+                        f"{joined_steer}"
                     )
-            elif ev_type == "tool_use":
-                tname = str(part.get("tool") or part.get("name") or "tool")
-                state = part.get("state") or {}
-                tstatus = str(state.get("status") or "")
-                tinput = state.get("input") or {}
-                toutput = str(state.get("output") or state.get("error") or "")
-                if tstatus in ("pending", "running") or not toutput:
-                    emit_event(
-                        run_id, task_id, step_no, "tool_call",
-                        f"OpenCode 调用工具 {tname}",
-                        {"tool": tname, "args": tinput},
-                    )
-                    _log(f"[Step {step_no}] OpenCode 调用 {tname}")
-                if toutput:
-                    ok_t = tstatus != "error"
-                    emit_event(
-                        run_id, task_id, step_no, "tool_result",
-                        f"{tname} {'成功' if ok_t else '失败'}",
-                        {"tool": tname, "ok": ok_t, "output": _truncate(toutput, 3000)},
-                    )
-            elif ev_type == "step_finish":
-                toks = part.get("tokens") or {}
-                if toks.get("total"):
-                    tokens_est = int(toks["total"])
-                trace.append({
-                    "agent": f"opencode_s{step_no}",
-                    "title": f"Step {step_no} · OpenCode",
-                    "model": model_label,
-                    "status": "completed",
-                    "elapsed_s": 0.0,
-                    "summary": f"tokens={tokens_est:,} · reason={part.get('reason') or 'step'}",
-                })
-                # Persist lightweight checkpoint each step
-                conn_cp = get_conn()
-                try:
-                    conn_cp.execute(
-                        "UPDATE day0_runs SET current_step = ?, total_tokens_est = ?, updated_at = ? WHERE id = ?",
-                        (step_no, tokens_est, utc_now(), run_id),
-                    )
-                    conn_cp.commit()
-                finally:
-                    conn_cp.close()
+                    continue
 
-        rc = proc.wait(timeout=15)
-        if ctrl.cancel_event.is_set():
-            final_status = "cancelled"
-            final_err = "用户手动中止了 OpenCode 执行"
-        elif ctrl.pause_event.is_set():
-            final_status = "paused"
-            if not pause_reason:
-                pause_reason = f"已在第 {step_no} 步手动暂停 OpenCode（会话 {session_id[:16]}…），输入新指令即可无缝续跑"
-        elif rc != 0:
-            err_tail = "\n".join(stderr_lines[-8:]) or f"OpenCode 退出码 {rc}"
-            final_status = "paused" if session_id else "failed"
-            final_err = err_tail[:400]
-            if final_status == "paused":
-                pause_reason = f"OpenCode 执行异常中断（{final_err[:120]}），已保留会话检查点，可输入指令续跑"
+            if rc != 0:
+                err_tail = "\n".join(stderr_lines[-8:]) or f"OpenCode 退出码 {rc}"
+                final_status = "paused" if session_id else "failed"
+                final_err = err_tail[:400]
+                if final_status == "paused":
+                    pause_reason = f"OpenCode 执行异常中断（{final_err[:120]}），已保留会话检查点，可输入指令续跑"
+            else:
+                final_status = "completed"
+                final_err = ""
+            break
     except Exception as exc:
         final_status = "failed"
         final_err = f"启动 OpenCode 失败：{exc}"
@@ -445,3 +518,6 @@ def run_opencode_day0_agent(
         "total_tokens_est": tokens_est,
         "runtime_config": cfg,
     }
+
+
+run_opencode_agent_loop = run_opencode_day0_agent

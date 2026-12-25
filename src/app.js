@@ -10,15 +10,21 @@ import {
 } from './components/overlays.js';
 import { codeBlock, escapeHtml } from './components/primitives.js';
 import { api } from './data/api.js';
+import { computeLiveSizing } from './data/sizingEngine.js';
 import { initIssueSubpageForm, renderAgent } from './pages/agent.js';
 import { initAiModelSubpage, initProviderSubpage, renderAiModels } from './pages/aiModels.js';
 import { initCompSubpage, renderComponents } from './pages/components.js';
 import { renderDashboard } from './pages/dashboard.js';
 import { renderDesignSystem } from './pages/designSystem.js';
 import { initMachineForm, renderMachines } from './pages/machines.js';
-import { initEvoExportSubpage, initReleaseImageSubpage, renderReleases } from './pages/releases.js';
+import {
+  applyReceiptToReleaseSubpage,
+  initEvoExportSubpage,
+  initReleaseImageSubpage,
+  renderReleases,
+} from './pages/releases.js';
 import { initReportEditSubpage, initReportImportSubpage, renderReports } from './pages/reports.js';
-import { PRESET_PROMPTS, renderReview } from './pages/review.js';
+import { PRESET_PROMPTS, renderReview, resolveReviewSandbox } from './pages/review.js';
 import {
   buildSuiteScenarioTitle,
   buildSuiteSpecPayload,
@@ -187,6 +193,7 @@ const ctx = {
     readinessResults: {},
     releaseTab: 'evolution',
     releaseSubpage: null,
+    releaseContext: null,
     taskView: 'campaigns',
     campaignTab: 'rounds',
     activeCampaignId: null,
@@ -444,9 +451,16 @@ function applyHashToState(rawHash = window.location.hash) {
     } else {
       const viewParam = params.get('view');
       ctx.ui.taskView = ['campaigns', 'tasks', 'sandboxes', 'suites'].includes(viewParam) ? viewParam : 'campaigns';
+      ctx.ui.campaignForm = null;
     }
   } else if (route === 'review') {
-    if (params.get('id')) ctx.ui.reviewSelectedId = params.get('id');
+    if (params.get('id')) {
+      ctx.ui.reviewSelectedId = params.get('id');
+      const target = (ctx.data.receipts || []).find((r) => r.id === ctx.ui.reviewSelectedId);
+      if (!params.get('filter') && target && target.signoff?.status !== 'pending') {
+        ctx.ui.reviewFilter = 'all';
+      }
+    }
     if (params.get('tab')) ctx.ui.reviewRightTab = params.get('tab');
     if (params.get('filter')) ctx.ui.reviewFilter = params.get('filter');
   } else if (route === 'reports') {
@@ -1255,6 +1269,7 @@ function closeActiveSubpageImmediate() {
   else if (r === 'ai-models') ctx.ui.aiSubpage = null;
   else if (r === 'tasks') {
     stopDay0EventStream();
+    if (ctx.ui.taskView === 'campaign-form') ctx.ui.campaignForm = null;
     if (ctx.ui.taskView === 'sandbox-form') ctx.ui.taskView = 'sandboxes';
     else if (ctx.ui.taskView === 'suite-form') ctx.ui.taskView = ctx.ui.suiteForm?.returnToTask ? 'create' : 'suites';
     else if (ctx.ui.taskView === 'day0-prompt') ctx.ui.taskView = ctx.ui.day0PromptForm?.returnView || 'campaigns';
@@ -1281,6 +1296,7 @@ function navigate(routeId, afterSwitchFn = null) {
       ctx.ui.reportSubpage = null;
       ctx.ui.issueSubpageForm = null;
       ctx.ui.releaseSubpage = null;
+      ctx.ui.campaignForm = null;
       if (routeId === 'tasks' && TASK_SUBPAGE_VIEWS.has(ctx.ui.taskView)) {
         ctx.ui.taskView = 'campaigns';
       }
@@ -1409,7 +1425,27 @@ async function dispatchClickAction(el) {
       const field = ds.spPick.slice(p1 + 1, p2);
       const val = ds.spPick.slice(p2 + 1);
       if (ctx.ui[spKey]) {
-        ctx.ui[spKey][field] = field === 'context_length' ? Number(val) : val;
+        if (spKey === 'releaseSubpage' && field === 'receipt_id') {
+          applyReceiptToReleaseSubpage(ctx, ctx.ui.releaseSubpage, val);
+        } else if (spKey === 'releaseSubpage' && field === 'component') {
+          ctx.ui.releaseSubpage.component = val;
+          applyReceiptToReleaseSubpage(ctx, ctx.ui.releaseSubpage, ctx.ui.releaseSubpage.receipt_id);
+        } else if (spKey === 'releaseSubpage' && field === 'component_version_id') {
+          ctx.ui.releaseSubpage.component_version_id = val;
+          ctx.ui.releaseSubpage.inspected = null;
+          if (val) {
+            const cv = (ctx.data.componentVersions || []).find((v) => v.id === val);
+            if (cv) {
+              if (cv.artifact_machine_id) ctx.ui.releaseSubpage.machine_id = cv.artifact_machine_id;
+              const isArch = /\.(tar\.gz|tgz|zip|tar)$/i.test(cv.artifact_path || '');
+              ctx.ui.releaseSubpage.repo_path = !isArch ? (cv.artifact_path || '') : '';
+              if (cv.git_branch) ctx.ui.releaseSubpage.target_branch = cv.git_branch;
+              if (cv.base_commit) ctx.ui.releaseSubpage.base_commit = cv.base_commit;
+            }
+          }
+        } else {
+          ctx.ui[spKey][field] = field === 'context_length' ? Number(val) : val;
+        }
         ctx.ui.formDirty = true;
         closeTransientMenus();
         renderWithPreservation(() => renderPage());
@@ -2390,6 +2426,7 @@ async function dispatchClickAction(el) {
       ctx.ui.formDirty = false;
       closeTransientMenus();
       if (ctx.ui.taskView === 'task-detail' && nextView !== 'task-detail') stopDay0EventStream();
+      if (ctx.ui.taskView === 'campaign-form' && nextView !== 'campaign-form') ctx.ui.campaignForm = null;
       ctx.ui.taskView = nextView;
       if (nextView === 'create' && !ctx.ui.taskForm) ctx.ui.taskForm = initTaskForm(ctx);
       renderAll();
@@ -2534,7 +2571,9 @@ async function dispatchClickAction(el) {
       }
       if (formKey === 'campaign' && field === 'machine_id') {
         const mw = (ctx.data.weights || []).filter((w) => w.machine_id === val);
-        if (mw.length && !mw.some((w) => w.id === target.weight_id)) {
+        if (mw.length === 0) {
+          target.weight_id = '';
+        } else if (!mw.some((w) => w.id === target.weight_id)) {
           target.weight_id = mw[0].id;
           if (target.editId === 'new') target.name = `${mw[0].name} 性能优化`;
         }
@@ -2551,8 +2590,10 @@ async function dispatchClickAction(el) {
     const f = ctx.ui.campaignForm;
     if (!f?.name?.trim() || !f?.machine_id || !f?.weight_id) { showToast('请填写项目名称、算力机器与模型权重', 'warning'); return true; }
     const selM = (ctx.data.machines || []).find((m) => m.id === f.machine_id);
+    const selW = (ctx.data.weights || []).find((w) => w.id === f.weight_id && w.machine_id === f.machine_id);
+    if (!selW) { showToast('所选模型权重不属于目标算力机器，请重新选择或先登记本地权重', 'error'); return true; }
     const totalGpus = (selM?.last_probe?.gpus || []).length;
-    if (totalGpus > 0 && Number(f.target_gpu_count) > totalGpus) {
+    if (totalGpus > 0 && f.target_gpu_count != null && f.target_gpu_count !== '' && Number(f.target_gpu_count) > totalGpus) {
       showToast(`部署卡数 (${f.target_gpu_count}) 超出机器 ${selM.name} 物理总卡数 (${totalGpus} 卡)`, 'error');
       return true;
     }
@@ -2610,6 +2651,11 @@ async function dispatchClickAction(el) {
       ? cleanOffload.shared_storage.path
       : (cleanOffload.local_disk.enabled ? cleanOffload.local_disk.path : '');
 
+    const explicitGpuCount = numOrNull(f.target_gpu_count);
+    const resolvedGpuCount = (ds.submitCampaign === 'new' && explicitGpuCount == null)
+      ? (computeLiveSizing(selM, selW, f, st).recommendation?.recGpu || 1)
+      : explicitGpuCount;
+
     const payload = {
       name: f.name.trim(),
       trigger_source: f.trigger_source || 'initial_onboarding',
@@ -2619,7 +2665,8 @@ async function dispatchClickAction(el) {
       xengine_version_id: f.xengine_version_id || '',
       evalith_version_id: f.evalith_version_id || '',
       evolith_version_id: f.evolith_version_id || '',
-      target_gpu_count: numOrNull(f.target_gpu_count),
+      default_suite_id: f.default_suite_id || '',
+      target_gpu_count: resolvedGpuCount,
       gpu_indices: '',
       parallel_strategy: f.parallel_strategy || null,
       target_context_len: numOrNull(f.target_context_len),
@@ -2910,15 +2957,33 @@ async function dispatchClickAction(el) {
     f[field] = numFields.has(field) && f[field] === parsed ? null : parsed;
     if (field === 'machine_id') {
       const mw = (ctx.data.weights || []).filter((w) => w.machine_id === val);
-      if (mw.length && !mw.some((w) => w.id === f.weight_id)) f.weight_id = mw[0].id;
+      f.weight_id = mw.length ? (mw.some((w) => w.id === f.weight_id) ? f.weight_id : mw[0].id) : '';
+      if (f.sandbox_id) {
+        const curSbx = (ctx.data.sandboxes || []).find((s) => s.id === f.sandbox_id);
+        if (!curSbx || curSbx.machine_id !== val || (f.weight_id && curSbx.weight_id !== f.weight_id)) {
+          f.sandbox_id = '';
+        }
+      }
       const m = (ctx.data.machines || []).find((x) => x.id === val);
       const freeGpu = (m?.last_probe?.gpus || []).find((g) => (g.memUsedMiB || 0) < 4096);
       if (freeGpu) f.gpu_indices = String(freeGpu.index);
     }
-    if (field === 'weight_id' && !f.nameTouched) {
+    if (field === 'weight_id') {
       const w = (ctx.data.weights || []).find((x) => x.id === val);
-      const mc = MODE_CARDS.find((c) => c.id === f.task_mode);
-      if (w && mc) f.name = `${w.name} · ${mc.defaultNameSuffix}`;
+      if (!f.nameTouched) {
+        const mc = MODE_CARDS.find((c) => c.id === f.task_mode);
+        if (w && mc) f.name = `${w.name} · ${mc.defaultNameSuffix}`;
+      }
+      if (f.sandbox_id) {
+        const curSbx = (ctx.data.sandboxes || []).find((s) => s.id === f.sandbox_id);
+        if (!curSbx || (val && curSbx.weight_id !== val)) f.sandbox_id = '';
+      }
+      if (!f.campaign_id && f.baseline_receipt_id && w?.name) {
+        const curBase = (ctx.data.receipts || []).find((r) => r.id === f.baseline_receipt_id);
+        if (curBase && curBase.model !== w.name) {
+          f.baseline_receipt_id = (ctx.data.receipts || []).find((r) => r.isAgentBaseline && r.model === w.name)?.id || '';
+        }
+      }
     }
     renderWithPreservation(() => renderPage());
     return true;
@@ -2963,12 +3028,14 @@ async function dispatchClickAction(el) {
       keep_sandbox_for_review: Boolean(f.keep_sandbox_for_review),
       enable_logprob_probe: Boolean(f.enable_logprob_probe),
       enable_greedy_probe: Boolean(f.enable_greedy_probe),
+      sizing_config: f.sizing_config || {},
       launch_config: {
         max_model_len: Number(f.max_model_len) || 32768,
         max_seqs: Number(f.max_seqs) || 16,
         kv_cache_dtype: f.kv_cache_dtype || 'auto',
         external_cache_type: f.external_cache_type || 'none',
         external_cache_path: (f.external_cache_path || '').trim(),
+        sizing_config: f.sizing_config || {},
         auto_stop_hours: Number(f.auto_stop_hours) || 4,
         extra_args: (f.extra_args || '').trim(),
         enable_coding_agent: Boolean(f.enable_coding_agent && f.task_mode !== 'onboarding_baseline' && !f.only_preflight),
@@ -2999,9 +3066,14 @@ async function dispatchClickAction(el) {
     closeTransientMenus();
     const t = (ctx.data.tasks || []).find((x) => x.id === ds.retryTask);
     if (t) {
+      const lc = t.launch_config || {};
       ctx.ui.formDirty = false;
       ctx.ui.taskForm = initTaskForm(ctx, {
         campaign_id: t.campaign_id || '',
+        round_id: t.round_id || '',
+        round_title: t.round_title || '',
+        round_hypothesis: t.round_hypothesis || '',
+        round_ladder_level: t.round_ladder_level || '',
         task_mode: t.task_mode || 'onboarding_baseline',
         machine_id: t.machine_id || '',
         gpu_indices: t.gpu_indices || '0',
@@ -3013,11 +3085,25 @@ async function dispatchClickAction(el) {
         suite_id: t.suite_id || 'quick_smoke',
         baseline_receipt_id: t.baseline_receipt_id || '',
         only_preflight: Boolean(t.only_preflight),
+        keep_sandbox_for_review: t.keep_sandbox_for_review !== undefined
+          ? Boolean(t.keep_sandbox_for_review)
+          : (lc.keep_sandbox_for_review !== undefined ? Boolean(lc.keep_sandbox_for_review) : undefined),
+        enable_greedy_probe: Boolean(t.enable_greedy_probe),
+        enable_logprob_probe: Boolean(t.enable_logprob_probe),
+        max_model_len: lc.max_model_len || t.max_model_len,
+        max_seqs: lc.max_seqs || t.max_seqs,
+        kv_cache_dtype: lc.kv_cache_dtype || t.kv_cache_dtype,
+        external_cache_type: lc.external_cache_type || t.external_cache_type,
+        external_cache_path: lc.external_cache_path ?? t.external_cache_path,
+        sizing_config: lc.sizing_config || t.sizing_config,
+        extra_args: lc.extra_args || '',
+        enable_coding_agent: lc.enable_coding_agent !== undefined ? Boolean(lc.enable_coding_agent) : undefined,
+        agent_instruction: lc.agent_instruction || '',
       });
       ctx.ui.taskView = 'create';
       ctx.ui.route = 'tasks';
       renderAll();
-      showToast('已克隆原任务参数，可调整后重新启动', 'info');
+      showToast('已克隆原任务参数与所属轮次，可调整后重新启动', 'info');
     }
     return true;
   }
@@ -3611,19 +3697,32 @@ async function dispatchClickAction(el) {
     }
     const isEdit = f.editId && f.editId !== 'new';
     const saved = isEdit ? await api.updateSuite(f.editId, payload) : await api.createSuite(payload);
+    if (f.campaign_id) {
+      try {
+        await api.updateCampaign(f.campaign_id, { default_suite_id: saved.id });
+      } catch { /* ignore if campaign missing */ }
+    }
     const goTask = ds.submitSuite === 'save_and_task' || f.returnToTask;
+    const boundCampId = f.campaign_id || ctx.ui.activeCampaignId || '';
+    const wasReturnToTask = Boolean(f.returnToTask);
     ctx.ui.formDirty = false;
     ctx.ui.suiteForm = null;
     await reloadBootstrap(true);
     if (goTask) {
-      ctx.ui.taskForm = ctx.ui.taskForm || initTaskForm(ctx, { suite_id: saved.id });
-      ctx.ui.taskForm.suite_id = saved.id;
+      if (wasReturnToTask && ctx.ui.taskForm) {
+        ctx.ui.taskForm.suite_id = saved.id;
+        if (!ctx.ui.taskForm.campaign_id && boundCampId) {
+          ctx.ui.taskForm = initTaskForm(ctx, { suite_id: saved.id, campaign_id: boundCampId });
+        }
+      } else {
+        ctx.ui.taskForm = initTaskForm(ctx, { suite_id: saved.id, campaign_id: boundCampId });
+      }
       ctx.ui.taskView = 'create';
     } else {
       ctx.ui.taskView = 'suites';
     }
     renderAll();
-    showToast(isEdit ? `自定义评测套件 ${saved.id} 已更新` : `评测套件 ${saved.id} 已创建`, 'success');
+    showToast(isEdit ? `自定义评测套件 ${saved.id} 已更新` : `评测套件 ${saved.id} 已创建${f.campaign_id ? '并设为项目默认套件' : ''}`, 'success');
     return true;
   }
   if (ds.useSuiteForTask) {
@@ -3636,9 +3735,26 @@ async function dispatchClickAction(el) {
   }
 
   // 9. Human Review Workbench (#review) & Verification Reports (#reports)
+  if (ds.gotoRelease !== undefined) {
+    closeTransientMenus();
+    ctx.ui.drawer = null;
+    const raw = String(ds.gotoRelease || '');
+    const sep = raw.indexOf(':');
+    const campId = sep >= 0 ? raw.slice(0, sep) : raw;
+    const rcpId = sep >= 0 ? raw.slice(sep + 1) : '';
+    ctx.ui.releaseContext = { campaignId: campId, receiptId: rcpId };
+    if (campId) ctx.ui.activeCampaignId = campId;
+    navigate('releases');
+    return true;
+  }
   if (ds.gotoReview) {
     closeTransientMenus();
     ctx.ui.drawer = null;
+    const target = (ctx.data.receipts || []).find((r) => r.id === ds.gotoReview);
+    if (target && target.signoff?.status !== 'pending') {
+      ctx.ui.reviewFilter = 'all';
+    }
+    ctx.ui.reviewQuery = '';
     ctx.ui.reviewSelectedId = ds.gotoReview;
     ctx.ui.reviewSandboxId = undefined;
     navigate('review');
@@ -3651,6 +3767,11 @@ async function dispatchClickAction(el) {
   if (ds.selectReview) { ctx.ui.reviewSelectedId = ds.selectReview; ctx.ui.reviewSandboxId = undefined; renderWithPreservation(() => renderPage()); return true; }
   if (ds.signoffApprove) {
     const id = ds.signoffApprove;
+    const targetRcp = (ctx.data.receipts || []).find((r) => r.id === id);
+    if (targetRcp && targetRcp.gatesPassed !== true) {
+      showToast('门控未通过，请退回建档或重跑验证', 'error');
+      return true;
+    }
     const note = String((ctx.ui.reviewNotes && ctx.ui.reviewNotes[id] !== undefined)
       ? ctx.ui.reviewNotes[id]
       : (document.getElementById('review-signoff-note')?.value || '')).trim();
@@ -3687,7 +3808,15 @@ async function dispatchClickAction(el) {
       const snippet = hist.slice(-4).map((m) => `[${m.role === 'user' ? '人工提问' : '沙箱输出'}] ${(m.content || m.text || '').slice(0, 320)}${m.meta ? ` (${m.meta})` : ''}`).join('\n');
       fullSummary += `\n\n---\n### 附带沙箱真机试测记录\n${snippet}`;
     }
+    const linkedTask = r?.taskId ? (ctx.data.tasks || []).find((t) => t.id === r.taskId) : null;
+    const linkedCamp = r?.campaignId
+      ? (ctx.data.campaigns || []).find((c) => c.id === r.campaignId)
+      : (ctx.data.campaigns || []).find((c) => c.baseline_receipt_id === id || c.best_receipt_id === id || (c.rounds || []).some((rd) => rd.receipt_id === id));
+    const machineId = linkedTask?.machine_id || linkedCamp?.machine_id || '';
+    const linkedMachine = (ctx.data.machines || []).find((m) => m.id === machineId);
     const keep30m = Boolean(ctx.ui.reviewKeepSandbox30m);
+    const issueTitle = `[验收退回] ${r ? `${r.model} (${r.id})` : id}: ${note.slice(0, 52)}`;
+    const issueTags = [r?.engine || 'xengine', 'human-review', 'evalith'].filter(Boolean);
     const signRes = await api.signoffReceipt(id, {
       status: 'rejected',
       reviewer: '验收工程师',
@@ -3695,36 +3824,33 @@ async function dispatchClickAction(el) {
       bind_baseline: false,
       stop_sandbox: !keep30m,
       keep_sandbox_30m: keep30m,
-    });
-    const created = await api.createIssue({
-      title: `[验收退回] ${r ? `${r.model} (${r.id})` : id}: ${note.slice(0, 52)}`,
-      status: 'open',
-      stage: 'stage-review',
-      server: r?.hardware || '',
-      receipt_id: id,
-      tags: [r?.engine || 'xengine', 'human-review', 'evalith'].filter(Boolean),
-      summary: fullSummary,
+      create_issue: true,
+      issue_title: issueTitle,
+      issue_summary: fullSummary,
+      issue_server: linkedMachine?.name || r?.hardware || '',
+      issue_stage: 'stage-review',
+      issue_tags: issueTags,
     });
     ctx.ui.reviewKeepSandbox30m = false;
     await reloadBootstrap(true);
     navigate('agent');
+    const createdIssueId = signRes?.issue?.id || signRes?.createdIssue?.id || signRes?.issueId || signRes?.issue_id || '';
     const sbxMsg = keep30m ? '（受管沙箱已保留 30 分钟供排障）' : (signRes?.stoppedSandbox ? `（已自动释放沙箱 ${signRes.stoppedSandbox}）` : '');
-    showToast(`已退回并建档问题单 ${created.id}${sbxMsg}`, 'success');
+    showToast(`已退回并建档问题单${createdIssueId ? ` ${createdIssueId}` : ''}${sbxMsg}`, 'success');
     return true;
   }
   if (ds.sendRealChat || ds.sendPreset) {
     const isPreset = Boolean(ds.sendPreset);
     const rid = isPreset ? (ds.reviewId || ctx.ui.reviewSelectedId) : ds.sendRealChat;
     const preset = isPreset ? PRESET_PROMPTS.find((p) => p.key === ds.sendPreset) : null;
-    const runningSbxs = (ctx.data.sandboxes || []).filter((s) => s.status === 'running');
-    const sbxId = ctx.ui.reviewSandboxId || runningSbxs[0]?.id || '';
-    const sbx = runningSbxs.find((s) => s.id === sbxId);
     const rcp = (ctx.data.receipts || []).find((x) => x.id === rid);
+    const sbx = resolveReviewSandbox(ctx, rcp);
+    const sbxId = sbx?.id || '';
     const model = sbx?.served_model_name || rcp?.model || '';
     const prompt = isPreset
       ? (preset?.prompt || '')
       : String((ctx.ui.reviewChats && ctx.ui.reviewChats[rid]) || '').trim();
-    if (!sbxId) { showToast('当前无运行中的受管沙箱，请先在优化项目或受管沙箱页拉起', 'warning'); return true; }
+    if (!sbxId) { showToast('当前无匹配该报告模型的运行中受管沙箱，请先拉起或显式选择目标沙箱', 'warning'); return true; }
     if (!prompt) { showToast('请输入测试 Prompt', 'warning'); return true; }
     if (!ctx.ui.chatHistory[rid]) ctx.ui.chatHistory[rid] = [];
     ctx.ui.chatHistory[rid].push({ role: 'user', content: isPreset ? `[预设探针 · ${preset.label}]\n${prompt}` : prompt });
@@ -3976,13 +4102,18 @@ async function dispatchClickAction(el) {
   }
   if (ds.execInspectEvoRepo && ctx.ui.releaseSubpage?.mode === 'evo-export') {
     const f = ctx.ui.releaseSubpage;
-    if (!f.repo_path?.trim()) { showToast('请先填写演化 Git 仓库绝对路径', 'warning'); return true; }
+    if (!f.repo_path?.trim() && !f.component_version_id) {
+      showToast('请先选择绑定演化组件版本，或填写演化 Git 仓库绝对路径', 'warning');
+      return true;
+    }
     ctx.ui.busyKey = 'inspect-evo-repo';
     renderWithPreservation(() => renderPage());
     const info = await api.inspectEvolutionRepo({
-      repo_path: f.repo_path.trim(),
+      repo_path: (f.repo_path || '').trim(),
       machine_id: f.machine_id || '',
       base_commit: (f.base_commit || '').trim(),
+      campaign_id: f.campaign_id || '',
+      component_version_id: f.component_version_id || '',
     });
     ctx.ui.busyKey = null;
     if (ctx.ui.releaseSubpage?.mode === 'evo-export') {
@@ -3997,15 +4128,21 @@ async function dispatchClickAction(el) {
   if (ds.submitEvoExport && ctx.ui.releaseSubpage?.mode === 'evo-export') {
     const f = ctx.ui.releaseSubpage;
     if (!f.receipt_id) { showToast('必须绑定已人工签核通过的验证报告', 'warning'); return true; }
-    if (!f.name?.trim() || !f.repo_path?.trim()) { showToast('请填写成果名称与演化 Git 仓库绝对路径', 'warning'); return true; }
+    if (!f.name?.trim()) { showToast('请填写演化成果名称', 'warning'); return true; }
+    if (!f.repo_path?.trim() && !f.component_version_id) {
+      showToast('请选择绑定演化组件版本，或填写演化 Git 仓库绝对路径', 'warning');
+      return true;
+    }
     ctx.ui.busyKey = 'submit-evo-export';
     renderWithPreservation(() => renderPage());
     // Fail-Closed: mandatory approved ReceiptV1 binding without privacy bypass
     const created = await api.createEvolutionExport({
       name: f.name.trim(),
       component: f.component || 'xengine',
+      campaign_id: f.campaign_id || '',
+      component_version_id: f.component_version_id || '',
       machine_id: f.machine_id || '',
-      repo_path: f.repo_path.trim(),
+      repo_path: (f.repo_path || '').trim(),
       base_commit: (f.base_commit || '').trim(),
       export_mode: f.export_mode || 'offline_bundle',
       receipt_id: f.receipt_id,
@@ -4047,6 +4184,7 @@ async function dispatchClickAction(el) {
     const created = await api.createRelease({
       tag: f.tag.trim(),
       name: (f.name || '').trim(),
+      campaign_id: f.campaign_id || '',
       receipt_id: f.receipt_id,
       machine_id: f.machine_id,
       registry: (f.registry || '').trim(),
@@ -4129,7 +4267,12 @@ async function dispatchClickAction(el) {
     else if (kind === 'component') await api.deleteComponent(id);
     else if (kind === 'image') await api.deleteImage(id);
     else if (kind === 'offline_env') await api.deleteOfflineEnv(id);
-    else if (kind === 'campaign') await api.deleteCampaign(id);
+    else if (kind === 'campaign') {
+      await api.deleteCampaign(id);
+      if (ctx.ui.activeCampaignId === id) ctx.ui.activeCampaignId = null;
+      if (ctx.ui.campaignForm?.editId === id) ctx.ui.campaignForm = null;
+      if (ctx.ui.releaseContext?.campaignId === id) ctx.ui.releaseContext = null;
+    }
     else if (kind === 'competitor') {
       const [cid, compId] = String(id).split(':');
       await api.deleteCampaignCompetitor(cid, compId);

@@ -15,6 +15,7 @@ import {
 export function renderDashboard(ctx) {
   const campaigns = ctx.data.campaigns || [];
   const tasks = ctx.data.tasks || [];
+  const day0Runs = ctx.data.day0Runs || [];
   const sandboxes = ctx.data.sandboxes || [];
   const receipts = ctx.data.receipts || [];
   const issues = ctx.data.issues || [];
@@ -90,18 +91,63 @@ export function renderDashboard(ctx) {
               const rounds = c.rounds || [];
               const cTasks = tasks.filter((t) => t.campaign_id === c.id);
               const liveTask = cTasks.find((t) => ['queued', 'running'].includes(t.status));
-              const pendingRcp = receipts.find((r) => (r.campaignId === c.id || r.id === c.best_receipt_id) && (!r.signoff || r.signoff.status === 'pending'));
+              const campD0Runs = day0Runs
+                .filter((dr) => dr.campaign_id === c.id || cTasks.some((t) => t.id === dr.task_id))
+                .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+              const activeD0 = campD0Runs.find((dr) => ['queued', 'running', 'paused'].includes(dr.status)) || null;
+              const latestD0 = campD0Runs[0] || null;
+              const d0Running = Boolean(activeD0 && ['queued', 'running'].includes(activeD0.status));
+              const d0Paused = Boolean(activeD0 && activeD0.status === 'paused');
+              const d0Ready = Boolean(!activeD0 && latestD0 && latestD0.status === 'completed' && latestD0.validation_ok === true);
+              const failedBaselineTask = !c.baseline_receipt_id
+                ? cTasks.find((t) => t.status === 'failed' || (latestD0 && t.id === latestD0.task_id))
+                : null;
+              const d0TargetTaskId = activeD0?.task_id || latestD0?.task_id || failedBaselineTask?.id || cTasks[0]?.id || '';
+              const existingBaselineRound = rounds.find((rd) => rd.round_type === 'onboarding_baseline' || rd.ladder_level === 'Baseline');
+
+              const campReceipts = receipts.filter((r) => r.campaignId === c.id || r.id === c.baseline_receipt_id || r.id === c.best_receipt_id);
+              const pendingReviewRcp = campReceipts.find(
+                (r) => r.signoff?.status === 'pending' && !['baseline', 'smoke'].includes(r.phaseTag) && r.id !== c.baseline_receipt_id,
+              );
+              const signedRcp = campReceipts.find(
+                (r) => r.signoff?.status === 'approved' && r.gatesPassed === true && r.phaseTag !== 'baseline' && r.id !== c.baseline_receipt_id,
+              );
+              const hasDelivered = Boolean(c.has_delivered)
+                || (ctx.data.releases || []).some((rel) => rel.status === 'published' && (rel.campaign_id === c.id || (signedRcp && rel.receipt_id === signedRcp.id)))
+                || (ctx.data.evolutionExports || []).some((ex) => ['ready', 'pushed'].includes(ex.status) && (ex.campaign_id === c.id || (signedRcp && ex.receipt_id === signedRcp.id)));
+
               const constraintText = [
                 `${c.target_gpu_count || 1}卡 ${c.parallel_strategy || 'TP'}`,
                 c.target_context_len ? `${Math.round(c.target_context_len / 1024)}K` : '',
                 c.target_concurrency ? `C=${c.target_concurrency}` : '',
               ].filter(Boolean).join(' · ');
 
+              let primaryRowActionHtml = '';
+              if (activeD0 && d0TargetTaskId) {
+                primaryRowActionHtml = `<button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(d0TargetTaskId)}">${d0Paused ? '待续跑 · 工作台' : 'AI 编码中 · 工作台'}</button>`;
+              } else if (liveTask) {
+                primaryRowActionHtml = `<button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(liveTask.id)}">实时工作台</button>`;
+              } else if (pendingReviewRcp) {
+                primaryRowActionHtml = `<button type="button" class="btn btn-sm" data-goto-review="${escapeHtml(pendingReviewRcp.id)}">去验收台</button>`;
+              } else if (!c.baseline_receipt_id) {
+                if (d0Ready && latestD0?.apply_dir) {
+                  primaryRowActionHtml = `<button type="button" class="btn btn-sm" data-promote-day0-run="${escapeHtml(latestD0.id)}">部署立基线</button>`;
+                } else if (failedBaselineTask) {
+                  primaryRowActionHtml = `<button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(failedBaselineTask.id)}">排障工作台</button>`;
+                } else {
+                  primaryRowActionHtml = `<button type="button" class="btn btn-sm" data-launch-campaign-task="${escapeHtml(c.id)}" ${existingBaselineRound ? `data-launch-round="${escapeHtml(existingBaselineRound.id)}"` : ''} data-launch-mode="onboarding_baseline">建立基线</button>`;
+                }
+              } else if (signedRcp && !hasDelivered) {
+                primaryRowActionHtml = `<button type="button" class="btn btn-sm" data-goto-release="${escapeHtml(c.id)}:${escapeHtml(signedRcp.id)}">去交付</button>`;
+              } else {
+                primaryRowActionHtml = `<button type="button" class="btn btn-sm" data-open-round-form="${escapeHtml(c.id)}">+ 第 ${rounds.length + 1} 轮</button>`;
+              }
+
               return `
                 <tr>
                   <td>
                     <button type="button" class="cell-primary-link fw-600" data-select-campaign="${escapeHtml(c.id)}" data-nav="tasks">${escapeHtml(c.name)}</button>
-                    <div class="cell-sub font-mono">${escapeHtml(c.id)} · ${c.status === 'milestone_signed' ? '已达里程碑签核' : '演进中'}</div>
+                    <div class="cell-sub font-mono">${escapeHtml(c.id)} · ${hasDelivered ? '已完成交付' : signedRcp ? '已达里程碑签核' : '演进中'}</div>
                   </td>
                   <td>
                     <div class="text-sm fw-500">${escapeHtml(c.weight_name || c.weight_id)}</div>
@@ -111,9 +157,12 @@ export function renderDashboard(ctx) {
                   <td>
                     <div class="flex-row flex-wrap" style="gap:5px;">
                       ${neutralTag(`共 ${rounds.length} 轮`)}
-                      ${liveTask ? statusTag('任务执行中', 'navy', true) : ''}
-                      ${pendingRcp ? statusTag('待人工验收', 'warning', true) : ''}
-                      ${!c.baseline_receipt_id && !liveTask ? statusTag('待立基线', 'neutral', false) : ''}
+                      ${d0Running ? statusTag('AI 编码中', 'navy', true) : ''}
+                      ${d0Paused ? statusTag('待续跑', 'warning', true) : ''}
+                      ${!activeD0 && liveTask ? statusTag('任务执行中', 'navy', true) : ''}
+                      ${pendingReviewRcp ? statusTag('待人工验收', 'warning', true) : ''}
+                      ${!pendingReviewRcp && hasDelivered ? statusTag('已完成交付', 'success', false) : (!pendingReviewRcp && signedRcp ? statusTag('已签核待交付', 'success', false) : '')}
+                      ${!c.baseline_receipt_id && !liveTask && !activeD0 ? (d0Ready ? statusTag('Runner 已就绪', 'success', false) : failedBaselineTask ? statusTag('基线待排障', 'warning', false) : statusTag('待立基线', 'neutral', false)) : ''}
                     </div>
                   </td>
                   <td class="col-num font-mono text-xs">
@@ -122,13 +171,7 @@ export function renderDashboard(ctx) {
                   </td>
                   <td class="col-actions">
                     <div class="row-actions">
-                      ${liveTask
-                        ? `<button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(liveTask.id)}">实时工作台</button>`
-                        : pendingRcp
-                          ? `<button type="button" class="btn btn-sm" data-goto-review="${escapeHtml(pendingRcp.id)}">去验收台</button>`
-                          : !c.baseline_receipt_id
-                            ? `<button type="button" class="btn btn-sm" data-launch-campaign-task="${escapeHtml(c.id)}" data-launch-mode="onboarding_baseline">建立基线</button>`
-                            : `<button type="button" class="btn btn-sm" data-open-round-form="${escapeHtml(c.id)}">+ 第 ${rounds.length + 1} 轮</button>`}
+                      ${primaryRowActionHtml}
                       <button type="button" class="btn btn-sm" data-select-campaign="${escapeHtml(c.id)}" data-nav="tasks">进入项目</button>
                     </div>
                   </td>

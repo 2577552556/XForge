@@ -83,7 +83,7 @@ def sanitize_slug(text: str, fallback: str = "model") -> str:
 
 
 def get_work_root(machine: dict[str, Any]) -> str:
-    root = (machine.get("work_root") or "/data/xforge-work").strip().rstrip("/")
+    root = (machine.get("work_root") or machine.get("work_dir") or "/data/xforge-work").strip().rstrip("/")
     return root or "/data/xforge-work"
 
 
@@ -748,6 +748,7 @@ def start_managed_sandbox(
         return False, {}, err_port
 
     cfg = launch_config or {}
+    sizing_cfg = cfg.get("sizing_config") if isinstance(cfg.get("sizing_config"), dict) else {}
     if selected_gpus:
         req_idxs = [str(g["index"]) for g in selected_gpus]
     else:
@@ -761,7 +762,12 @@ def start_managed_sandbox(
     max_seqs = int(cfg.get("max_seqs") or 16)
     num_kv_pages = cfg.get("num_kv_pages")
     kv_cache_dtype = (cfg.get("kv_cache_dtype") or "auto").strip()
-    enable_prefix_caching = cfg.get("enable_prefix_caching", True)
+    if sizing_cfg.get("enable_prefix_caching") is False or cfg.get("enable_prefix_caching") is False:
+        enable_prefix_caching = False
+    elif sizing_cfg.get("enable_prefix_caching") is True:
+        enable_prefix_caching = True
+    else:
+        enable_prefix_caching = bool(cfg.get("enable_prefix_caching", True))
     extra_args_str = (cfg.get("extra_args") or "").strip()
 
     docker_parts = [
@@ -780,6 +786,8 @@ def start_managed_sandbox(
         "-e", "TORCH_EXTENSIONS_DIR=/root/.cache/torch_extensions",
         "-e", "FLASHINFER_WORKSPACE_BASE=/root/.cache/flashinfer",
     ]
+    if sizing_cfg.get("enable_cuda_graph") is False:
+        docker_parts += ["-e", "XENGINE_DISABLE_CUDA_GRAPH=1"]
 
     offload_cfg = cfg.get("offload_config") if isinstance(cfg.get("offload_config"), dict) else {}
     mounted_paths: set[str] = set()
@@ -848,6 +856,16 @@ def start_managed_sandbox(
         serve_args += ["--num-kv-pages", str(int(num_kv_pages))]
     if kv_cache_dtype and kv_cache_dtype != "auto":
         serve_args += ["--kv-cache-dtype", kv_cache_dtype]
+    if sizing_cfg.get("max_num_batched_tokens") and "--max-step-tokens" not in extra_args_str:
+        try:
+            mbt = max(max_seqs, int(sizing_cfg["max_num_batched_tokens"]))
+            serve_args += ["--max-step-tokens", str(mbt)]
+        except (TypeError, ValueError):
+            pass
+    if sizing_cfg.get("kv_block_size") in (16, 32, 64, 128) and "--page-block-tokens" not in extra_args_str:
+        serve_args += ["--page-block-tokens", str(int(sizing_cfg["kv_block_size"]))]
+    if sizing_cfg.get("dp_size") in (2, 4) and "--attention-dp-width" not in extra_args_str:
+        serve_args += ["--attention-dp-width", str(int(sizing_cfg["dp_size"]))]
     if enable_prefix_caching:
         serve_args.append("--enable-prefix-caching")
     else:
@@ -1124,12 +1142,18 @@ def reap_expired_sandboxes() -> int:
                 "auth_status": d["auth_status"],
                 "work_root": d["work_root"],
             }
-            stop_managed_sandbox(machine, d)
-            conn.execute(
-                "UPDATE sandboxes SET status = 'stopped', health_ok = 0, stopped_at = ?, error_message = '超过空闲超时自动回收释放 GPU', updated_at = ? WHERE id = ?",
-                (now, now, d["id"]),
-            )
-            reaped += 1
+            ok_stop, err_stop = stop_managed_sandbox(machine, d)
+            if ok_stop:
+                conn.execute(
+                    "UPDATE sandboxes SET status = 'stopped', health_ok = 0, stopped_at = ?, error_message = '超过空闲超时自动回收释放 GPU', updated_at = ? WHERE id = ?",
+                    (now, now, d["id"]),
+                )
+                reaped += 1
+            else:
+                conn.execute(
+                    "UPDATE sandboxes SET error_message = ?, updated_at = ? WHERE id = ?",
+                    (f"超时自动回收重试中（{(err_stop or 'SSH 暂不可达')[:200]}）", now, d["id"]),
+                )
         conn.commit()
     finally:
         conn.close()

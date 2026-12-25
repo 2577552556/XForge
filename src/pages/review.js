@@ -52,9 +52,45 @@ function pickMetric(pm, ...keys) {
   return null;
 }
 
+export function resolveReviewSandbox(ctx, active) {
+  const sandboxes = ctx.data.sandboxes || [];
+  const runningSandboxes = sandboxes.filter((s) => s.status === 'running');
+  if (!runningSandboxes.length) return null;
+
+  if (ctx.ui.reviewSandboxId) {
+    const explicit = runningSandboxes.find((s) => s.id === ctx.ui.reviewSandboxId);
+    if (explicit) return explicit;
+  }
+  if (!active) return null;
+
+  if (active.sandboxId) {
+    const byId = runningSandboxes.find((s) => s.id === active.sandboxId);
+    if (byId) return byId;
+  }
+
+  const tasks = ctx.data.tasks || [];
+  const campaigns = ctx.data.campaigns || [];
+  const weights = ctx.data.weights || [];
+  const linkedTask = (active.taskId ? tasks.find((t) => t.id === active.taskId) : null)
+    || tasks.find((t) => t.result_receipt_id === active.id);
+  const linkedCamp = active.campaignId
+    ? campaigns.find((c) => c.id === active.campaignId)
+    : campaigns.find((c) => c.baseline_receipt_id === active.id || c.best_receipt_id === active.id || (c.rounds || []).some((rd) => rd.receipt_id === active.id));
+  const activeWeightId = active.weightId || active.weight_id || linkedTask?.weight_id || linkedCamp?.weight_id || '';
+
+  return runningSandboxes.find((s) => {
+    if (activeWeightId && s.weight_id && s.weight_id === activeWeightId) return true;
+    if (active.model) {
+      if (s.served_model_name === active.model || s.weight_name === active.model) return true;
+      const sw = s.weight_id ? weights.find((w) => w.id === s.weight_id) : null;
+      if (sw && sw.name === active.model) return true;
+    }
+    return false;
+  }) || null;
+}
+
 export function renderReview(ctx) {
   const receipts = ctx.data.receipts || [];
-  const machines = ctx.data.machines || [];
   const sandboxes = ctx.data.sandboxes || [];
   const campaigns = ctx.data.campaigns || [];
   const runningSandboxes = sandboxes.filter((s) => s.status === 'running');
@@ -62,7 +98,14 @@ export function renderReview(ctx) {
   const filterMode = ctx.ui.reviewFilter || 'pending';
   const rightTab = ctx.ui.reviewRightTab || 'metrics';
 
-  const approvedCount = receipts.filter((r) => r.signoff?.status === 'approved').length;
+  const approvedReceipts = receipts.filter((r) => r.signoff?.status === 'approved');
+  const approvedCount = approvedReceipts.length;
+  const latestApproved = approvedReceipts.find((r) => r.gatesPassed === true) || approvedReceipts[0] || null;
+  const latestApprovedCamp = latestApproved
+    ? (latestApproved.campaignId
+      ? campaigns.find((c) => c.id === latestApproved.campaignId)
+      : campaigns.find((c) => c.best_receipt_id === latestApproved.id || (c.rounds || []).some((rd) => rd.receipt_id === latestApproved.id)))
+    : null;
   const pendingCount = receipts.filter((r) => !r.signoff || r.signoff.status === 'pending').length;
 
   const baseList = filterMode === 'pending'
@@ -88,14 +131,8 @@ export function renderReview(ctx) {
       ? receipts.find((r) => r.id === linkedCamp.baseline_receipt_id)
       : receipts.find((r) => r.id !== active?.id && r.isAgentBaseline && r.model === active?.model));
 
-  const linkedSandbox = active?.sandboxId
-    ? sandboxes.find((s) => s.id === active.sandboxId)
-    : runningSandboxes.find((s) => s.served_model_name === active?.model);
-
-  const selectedSbxId = ctx.ui.reviewSandboxId !== undefined
-    ? ctx.ui.reviewSandboxId
-    : (linkedSandbox?.status === 'running' ? linkedSandbox.id : (runningSandboxes[0]?.id || ''));
-  const selectedSbx = runningSandboxes.find((s) => s.id === selectedSbxId);
+      const selectedSbx = resolveReviewSandbox(ctx, active);
+  const selectedSbxId = selectedSbx?.id || '';
 
   const chatHistory = (active && ctx.ui.chatHistory[active.id]) || [];
   const noteDraft = active
@@ -171,7 +208,7 @@ export function renderReview(ctx) {
         actionHtml: q
           ? `<button type="button" class="btn btn-primary" data-review-clear-search="1">清除搜索</button>`
           : filterMode === 'pending' && receipts.length > 0
-            ? `<div class="flex-row" style="justify-content:center;gap:8px;"><button type="button" class="btn btn-primary" data-nav="releases">去镜像交付中心</button><button type="button" class="btn" data-review-filter="all">查看全部 (${receipts.length})</button></div>`
+            ? `<div class="flex-row" style="justify-content:center;gap:8px;"><button type="button" class="btn btn-primary" data-goto-release="${escapeHtml(latestApprovedCamp?.id || latestApproved?.campaignId || '')}:${escapeHtml(latestApproved?.id || '')}">去镜像交付中心</button><button type="button" class="btn" data-review-filter="all">查看全部 (${receipts.length})</button></div>`
             : `<button type="button" class="btn btn-primary" data-nav="tasks">${icon('play', 14)} 前往优化项目</button>`,
       }) : `
         <div class="grid-split-workbench" style="align-items:start;">
@@ -298,7 +335,7 @@ export function renderReview(ctx) {
 
                     <div class="flex-row flex-wrap" style="gap:6px;align-items:center;">
                       <span class="text-xs text-muted">快速试测探针：</span>
-                      ${PRESET_PROMPTS.map((p) => `<button type="button" class="btn btn-sm" ${ctx.ui.busyKey === 'sandbox' ? 'disabled' : ''} data-send-preset="${p.key}" data-review-id="${escapeHtml(active.id)}">${escapeHtml(p.label)}</button>`).join('')}
+                      ${PRESET_PROMPTS.map((p) => `<button type="button" class="btn btn-sm" ${!selectedSbx || ctx.ui.busyKey === 'sandbox' ? 'disabled' : ''} data-send-preset="${p.key}" data-review-id="${escapeHtml(active.id)}">${escapeHtml(p.label)}</button>`).join('')}
                     </div>
 
                     <div style="min-height:170px;max-height:240px;overflow:auto;border:1px solid var(--c-border-light);border-radius:var(--r-lg);padding:10px;background:var(--c-surface-tray);" data-scroll-key="review-chat:${escapeHtml(active.id)}">
@@ -316,8 +353,8 @@ export function renderReview(ctx) {
                     </div>
 
                     <div class="flex-row" style="gap:8px;">
-                      <input id="review-chat-input" class="input-field" style="flex:1;height:36px;" type="text" value="${escapeHtml(chatDraft)}" placeholder="${selectedSbx ? `向 ${selectedSbx.name} 发送真机试测 Prompt…` : '当前无运行中沙箱，请先在优化项目或受管沙箱拉起'}" data-focus-key="review:chat" data-review-chat-input="${escapeHtml(active.id)}" />
-                      <button type="button" class="btn btn-sm" data-send-real-chat="${escapeHtml(active.id)}" ${(!selectedSbx && !machines.length) || ctx.ui.busyKey === 'sandbox' ? 'disabled' : ''}>${icon('send', 13)} ${ctx.ui.busyKey === 'sandbox' ? '试测中…' : '发送实测'}</button>
+                      <input id="review-chat-input" class="input-field" style="flex:1;height:36px;" type="text" value="${escapeHtml(chatDraft)}" placeholder="${selectedSbx ? `向 ${selectedSbx.name} 发送真机试测 Prompt…` : '当前无同模型运行中沙箱，请先拉起或显式选择目标沙箱'}" data-focus-key="review:chat" data-review-chat-input="${escapeHtml(active.id)}" />
+                      <button type="button" class="btn btn-sm" data-send-real-chat="${escapeHtml(active.id)}" ${!selectedSbx || ctx.ui.busyKey === 'sandbox' ? 'disabled' : ''}>${icon('send', 13)} ${ctx.ui.busyKey === 'sandbox' ? '试测中…' : '发送实测'}</button>
                     </div>
                   </div>
                 `}
@@ -334,8 +371,8 @@ export function renderReview(ctx) {
                 </label>
               </div>
               <div class="flex-between flex-wrap" style="gap:8px;">
-                <div class="flex-row flex-wrap" style="gap:8px;">
-                  <button type="button" class="btn btn-sm btn-primary" data-signoff-approve="${escapeHtml(active.id)}">
+                <div class="flex-row flex-wrap" style="gap:8px;align-items:center;">
+                  <button type="button" class="btn btn-sm btn-primary" ${active.gatesPassed !== true ? 'disabled title="门控未通过，请退回建档或重跑验证"' : ''} data-signoff-approve="${escapeHtml(active.id)}">
                     ${icon('checkCircle', 13)} 签核通过（自动释卡）
                   </button>
                   <button type="button" class="btn btn-sm btn-danger-soft" data-record-issue="${escapeHtml(active.id)}">
@@ -344,10 +381,11 @@ export function renderReview(ctx) {
                   ${active.signoff && active.signoff.status !== 'pending' ? `
                     <button type="button" class="btn btn-sm" data-signoff-reset="${escapeHtml(active.id)}">撤销签核（重设待验收）</button>
                   ` : ''}
+                  ${active.gatesPassed !== true ? `<span class="text-xs" style="color:var(--c-error-ink);">门控未通过，请退回建档或重跑验证</span>` : ''}
                 </div>
                 <div class="flex-row flex-wrap" style="gap:6px;">
                   ${linkedCamp ? `<button type="button" class="btn btn-sm" data-open-round-form="${escapeHtml(linkedCamp.id)}">${icon('plus', 13)} 开启第 ${(linkedCamp.rounds || []).length + 1} 轮</button>` : ''}
-                  ${active.signoff?.status === 'approved' ? `<button type="button" class="btn btn-sm" data-nav="releases">${icon('releases', 13)} 去镜像交付中心</button>` : ''}
+                  ${active.signoff?.status === 'approved' ? `<button type="button" class="btn btn-sm" data-goto-release="${escapeHtml(linkedCamp?.id || active?.campaignId || '')}:${escapeHtml(active.id)}">${icon('releases', 13)} 去镜像交付中心</button>` : ''}
                 </div>
               </div>
             </div>

@@ -44,6 +44,7 @@ export function humanSignoffTag(signoff) {
   if (!signoff) return statusTag('待验收', 'warning', true);
   if (signoff.status === 'approved') return statusTag('签核通过', 'success', true);
   if (signoff.status === 'rejected') return statusTag('已退回', 'error', true);
+  if (signoff.status === 'auto_archived') return statusTag('已自动归档', 'info', false);
   return statusTag('待验收', 'warning', true);
 }
 

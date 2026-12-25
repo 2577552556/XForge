@@ -289,11 +289,15 @@ result = {
     "hiddenSize": (text_cfg or {}).get("hidden_size"),
     "numAttentionHeads": (text_cfg or {}).get("num_attention_heads"),
     "numKeyValueHeads": (text_cfg or {}).get("num_key_value_heads"),
+    "headDim": (text_cfg or {}).get("head_dim") if (text_cfg or {}).get("head_dim") is not None else ((cfg or {}).get("head_dim") if isinstance(cfg, dict) else None),
     "intermediateSize": (text_cfg or {}).get("intermediate_size"),
     "vocabSize": (text_cfg or {}).get("vocab_size"),
     "maxPositionEmbeddings": (text_cfg or {}).get("max_position_embeddings"),
     "numExperts": num_experts,
     "expertsPerTok": experts_per_tok,
+    "kvLoraRank": (text_cfg or {}).get("kv_lora_rank") or ((cfg or {}).get("kv_lora_rank") if isinstance(cfg, dict) else 0) or 0,
+    "qkRopeHeadDim": (text_cfg or {}).get("qk_rope_head_dim") or ((cfg or {}).get("qk_rope_head_dim") if isinstance(cfg, dict) else 0) or 0,
+    "layerTypes": bool((text_cfg or {}).get("layer_types") or ((cfg or {}).get("layer_types") if isinstance(cfg, dict) else False)),
     "hasVision": has_vision,
     "hasLinearAttention": has_linear_attn,
     "hasMla": has_mla,
@@ -493,13 +497,20 @@ try:
         if fs_low in skip_fs or mp.startswith(("/boot", "/snap", "/run", "/sys", "/proc", "/dev")):
             continue
         try:
-            tot_b, avail_b = int(tot_s), int(avail_s)
+            tot_b, used_b, avail_b = int(tot_s), int(used_s), int(avail_s)
         except Exception:
             continue
         if tot_b < 5 * (1024 ** 3):
             continue
-        tot_gib = round(tot_b / (1024 ** 3), 1)
+        total_gib = round(tot_b / (1024 ** 3), 1)
+        used_gib = round(used_b / (1024 ** 3), 1)
         avail_gib = round(avail_b / (1024 ** 3), 1)
+        safe_by_total = max(0.0, total_gib * 0.85 - used_gib)
+        safe_quota_gib = round(min(avail_gib * 0.85, safe_by_total), 1)
+        if total_gib > 0 and (used_gib + safe_quota_gib) / total_gib > 0.85:
+            safe_quota_gib = round(max(0.0, safe_quota_gib - 0.1), 1)
+        if avail_gib >= 0 and safe_quota_gib > avail_gib * 0.95:
+            safe_quota_gib = round(max(0.0, safe_quota_gib - 0.1), 1)
         is_yr = ("yrfs" in fs_low) or ("yrcloud" in mp.lower()) or ("yanrong" in mp.lower()) or ("yrfs" in dev.lower())
         is_net = is_yr or (fs_low in net_fs) or (":" in dev and not dev.startswith("/dev/"))
         is_nvme = "nvme" in dev.lower()
@@ -507,9 +518,10 @@ try:
             "mountpoint": mp,
             "fstype": fstype,
             "device": dev,
-            "totalGiB": tot_gib,
+            "totalGiB": total_gib,
+            "usedGiB": used_gib,
             "availGiB": avail_gib,
-            "safeQuotaGiB": round(avail_gib * 0.85, 1),
+            "safeQuotaGiB": safe_quota_gib,
             "usedPct": pct_s,
             "isYanrong": is_yr,
             "isNetworkFs": is_net,

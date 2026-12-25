@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+import inspect
 import json
 import queue
 import re
@@ -30,7 +31,7 @@ from .agent_events import (
 from .agent_runtime import DEFAULT_RUNTIME_CONFIG, merge_runtime_config
 from .opencode_executor import detect_opencode_binary
 from .ai_tester import BUILTIN_PROVIDER_PRESETS, discover_provider_models, test_ai_model, test_ai_provider
-from .campaigns import compute_roofline, parse_tester_report_text
+from .campaigns import compute_roofline, extract_receipt_metrics, parse_tester_report_text
 from .day0_agent import (
     DEFAULT_DAY0_SYSTEM_PROMPT,
     DEFAULT_DAY0_USER_PROMPT_TEMPLATE,
@@ -76,7 +77,13 @@ from .offline import (
 )
 from .prober import inspect_weight, probe_machine, probe_machine_storage, scan_weights_on_machine
 from .release import map_publish_backend, start_release_job
-from .runner import _canonical_mode, cancel_pipeline_task, continue_pipeline_after_day0, start_pipeline_task
+from .runner import (
+    _canonical_mode,
+    cancel_pipeline_task,
+    continue_pipeline_after_day0,
+    normalize_receipt_scenarios_and_metrics,
+    start_pipeline_task,
+)
 from .sandbox import (
     BUILTIN_EVALITH_SUITES,
     SANDBOX_PREFIX,
@@ -141,12 +148,70 @@ def _is_preflight_only_task(task_mode: str | None, only_preflight: bool | int | 
     return bool(only_preflight) or ((task_mode or "").strip() in ("deploy_preflight", "preflight_only"))
 
 
+def _table_has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    return column in cols
+
+
+def _call_evolution_fn(fn, *args, component_version_id: str = "", **kwargs):
+    try:
+        sig = inspect.signature(fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if "component_version_id" in sig.parameters or has_var_kw:
+            return fn(*args, component_version_id=component_version_id, **kwargs)
+    except Exception:
+        pass
+    return fn(*args, **kwargs)
+
+
+def _assert_weight_on_machine(weight: dict[str, Any] | sqlite3.Row, machine: dict[str, Any] | sqlite3.Row) -> None:
+    if weight["machine_id"] != machine["id"]:
+        m_name = machine["name"] or machine["id"]
+        raise HTTPException(
+            status_code=409,
+            detail=_three_part_msg(
+                f"模型权重「{weight['name']}」跨算力节点绑定被拦截",
+                f"该权重登记在节点「{weight['machine_id']}」（路径 {weight['path']}），与当前所选目标节点「{m_name} ({machine['id']})」不一致",
+                "请选择登记在同一目标算力节点上的模型权重，或先在目标节点上扫描/登记该模型权重路径。",
+            ),
+        )
+
+
+def _recompute_campaign_roofline_in_tx(conn: sqlite3.Connection, campaign_id: str, now: str) -> None:
+    camp_row = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
+    if not camp_row:
+        return
+    camp = dict(camp_row)
+    camp["offload_config"] = json.loads(camp.get("offload_config_json") or "{}")
+    camp["sizing_config"] = json.loads(camp.get("sizing_config_json") or "{}")
+    m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (camp["machine_id"],)).fetchone()
+    w_row = conn.execute("SELECT * FROM model_weights WHERE id = ?", (camp["weight_id"],)).fetchone()
+    b_id = (camp.get("baseline_receipt_id") or "").strip()
+    best_id = (camp.get("best_receipt_id") or "").strip()
+    b_row = conn.execute("SELECT * FROM receipts WHERE id = ?", (b_id,)).fetchone() if b_id else None
+    best_row = conn.execute("SELECT * FROM receipts WHERE id = ?", (best_id,)).fetchone() if best_id else None
+    comps = json.loads(camp.get("competitor_baselines_json") or "[]")
+    roofline = compute_roofline(
+        dict(m_row) if m_row else None,
+        dict(w_row) if w_row else None,
+        camp,
+        best_receipt=dict(best_row) if best_row else None,
+        baseline_receipt=dict(b_row) if b_row else None,
+        competitors=comps,
+    )
+    conn.execute(
+        "UPDATE optimization_campaigns SET roofline_json = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(roofline, ensure_ascii=False), now, campaign_id),
+    )
+
+
 def _check_l1_gpu_slot_conflict(
     conn: sqlite3.Connection,
     machine: dict[str, Any],
     gpu_indices: str,
     *,
     exempt_sandbox_id: str = "",
+    exempt_task_id: str = "",
 ) -> None:
     """L1 transactional GPU/NPU slot conflict lock across active sandboxes and active pipeline_tasks."""
     total_gpus = infer_machine_gpu_count(machine)
@@ -191,6 +256,8 @@ def _check_l1_gpu_slot_conflict(
         (mid,),
     ).fetchall()
     for tk in task_rows:
+        if exempt_task_id and tk["id"] == exempt_task_id:
+            continue
         if _is_preflight_only_task(tk["task_mode"], tk["only_preflight"]):
             continue
         tk_sb = (tk["sandbox_id"] or "").strip()
@@ -408,7 +475,7 @@ def _validate_external_kv_cache_guardrail(
 
 
 def reconcile_orphan_jobs_on_startup(conn: sqlite3.Connection | None = None) -> dict[str, int]:
-    """L3 Startup Reconciliation: heal orphaned runs/tasks/releases/exports/sandboxes left by controller restart."""
+    """L3 Startup Reconciliation: heal orphaned runs/tasks/releases/exports/sandboxes/rounds left by controller restart."""
     close_after = conn is None
     if conn is None:
         conn = get_conn()
@@ -419,6 +486,9 @@ def reconcile_orphan_jobs_on_startup(conn: sqlite3.Connection | None = None) -> 
         "failed_releases": 0,
         "failed_exports": 0,
         "stopped_sandboxes": 0,
+        "deferred_sandboxes": 0,
+        "reconciled_rounds": 0,
+        "auto_archived_receipts": 0,
     }
     try:
         now = utc_now()
@@ -455,33 +525,70 @@ def reconcile_orphan_jobs_on_startup(conn: sqlite3.Connection | None = None) -> 
                 )
                 stats["failed_day0_runs"] += 1
 
-        # 2. Reconcile orphaned pipeline_tasks ('queued' / 'running') & any temporary sandboxes they created
+        # 2. Collect orphaned sandboxes ('starting' or temporary task sandboxes) & physically `docker rm -f`
         orphan_tasks = conn.execute(
             "SELECT id, sandbox_id, round_id FROM pipeline_tasks WHERE status IN ('queued', 'running')"
         ).fetchall()
+        orphan_sb_map: dict[str, dict[str, Any]] = {}
         for tk in orphan_tasks:
             sb_id = (tk["sandbox_id"] or "").strip()
-            if sb_id:
-                sb_row = conn.execute("SELECT id, work_dir, status FROM sandboxes WHERE id = ?", (sb_id,)).fetchone()
+            if sb_id and sb_id not in orphan_sb_map:
+                sb_row = conn.execute("SELECT * FROM sandboxes WHERE id = ?", (sb_id,)).fetchone()
                 if sb_row and sb_row["status"] in ("starting", "running"):
                     wdir = (sb_row["work_dir"] or "").rstrip("/")
                     if sb_row["status"] == "starting" or wdir.endswith(f"/runs/{tk['id']}"):
-                        conn.execute(
-                            """
-                            UPDATE sandboxes
-                            SET status = 'stopped', health_ok = 0, stopped_at = ?,
-                                error_message = '因控制面服务重启中断，关联任务未完成，已自动释放临时沙箱卡槽锁',
-                                updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (now, now, sb_id),
-                        )
-                        stats["stopped_sandboxes"] += 1
-            if (tk["round_id"] or "").strip():
+                        orphan_sb_map[sb_id] = dict(sb_row)
+
+        for sb_row in conn.execute("SELECT * FROM sandboxes WHERE status = 'starting'").fetchall():
+            if sb_row["id"] not in orphan_sb_map:
+                orphan_sb_map[sb_row["id"]] = dict(sb_row)
+
+        for sb_id, sb_d in orphan_sb_map.items():
+            m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (sb_d["machine_id"],)).fetchone()
+            physically_stopped = False
+            stop_err = ""
+            if m_row is None:
+                physically_stopped = True
+            else:
+                ok_stop, stop_err = stop_managed_sandbox(dict(m_row), sb_d)
+                physically_stopped = bool(ok_stop)
+
+            if physically_stopped:
                 conn.execute(
-                    "UPDATE campaign_rounds SET decision = 'rejected', updated_at = ? WHERE id = ? AND decision = 'running'",
-                    (now, tk["round_id"]),
+                    """
+                    UPDATE sandboxes
+                    SET status = 'stopped',
+                        health_ok = 0,
+                        stopped_at = ?,
+                        error_message = '因控制面服务重启中断，已执行远端容器销毁并释放卡槽锁',
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, now, sb_id),
                 )
+                stats["stopped_sandboxes"] += 1
+            else:
+                # SSH temporarily unreachable at startup: never mark fake 'stopped'; expire immediately so reaper retries
+                conn.execute(
+                    """
+                    UPDATE sandboxes
+                    SET status = 'running',
+                        health_ok = 0,
+                        expires_at = ?,
+                        error_message = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        now,
+                        f"服务重启回收暂未连通目标节点（{(stop_err or 'SSH 不可达')[:180]}），已置立即过期由后台回收器持续重试销毁",
+                        now,
+                        sb_id,
+                    ),
+                )
+                stats["deferred_sandboxes"] += 1
+
+        # 3. Reconcile orphaned pipeline_tasks ('queued' / 'running')
         if orphan_tasks:
             cur_t = conn.execute(
                 """
@@ -497,7 +604,7 @@ def reconcile_orphan_jobs_on_startup(conn: sqlite3.Connection | None = None) -> 
             )
             stats["failed_tasks"] = int(cur_t.rowcount or 0)
 
-        # 3. Reconcile orphaned releases ('queued' / 'running' / 'building')
+        # 4. Reconcile orphaned releases ('queued' / 'running' / 'building')
         cur_rel = conn.execute(
             """
             UPDATE releases
@@ -511,7 +618,7 @@ def reconcile_orphan_jobs_on_startup(conn: sqlite3.Connection | None = None) -> 
         )
         stats["failed_releases"] = int(cur_rel.rowcount or 0)
 
-        # 4. Reconcile orphaned evolution_exports ('queued' / 'running' / 'building')
+        # 5. Reconcile orphaned evolution_exports ('queued' / 'running' / 'building')
         cur_exp = conn.execute(
             """
             UPDATE evolution_exports
@@ -524,20 +631,46 @@ def reconcile_orphan_jobs_on_startup(conn: sqlite3.Connection | None = None) -> 
         )
         stats["failed_exports"] = int(cur_exp.rowcount or 0)
 
-        # 5. Reconcile orphaned unready sandboxes ('starting') -> 'stopped' so 0 zombie slot locks remain
-        cur_sb = conn.execute(
+        # 6. Converge any orphan campaign_rounds stuck in 'running' with no queued/running tasks or day0_runs
+        orphan_rounds = conn.execute(
             """
-            UPDATE sandboxes
-            SET status = 'stopped',
-                health_ok = 0,
-                stopped_at = ?,
-                error_message = '因控制面服务重启中断，启动中未就绪沙箱已自动收敛停止并释放卡槽锁',
-                updated_at = ?
-            WHERE status = 'starting'
-            """,
-            (now, now),
+            SELECT cr.id, cr.receipt_id, cr.task_id
+            FROM campaign_rounds cr
+            WHERE cr.decision = 'running'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pipeline_tasks pt
+                  WHERE (pt.round_id = cr.id OR (cr.task_id != '' AND pt.id = cr.task_id))
+                    AND pt.status IN ('queued', 'running')
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM day0_runs dr
+                  LEFT JOIN pipeline_tasks pt ON pt.id = dr.task_id
+                  WHERE (pt.round_id = cr.id OR (cr.task_id != '' AND dr.task_id = cr.task_id))
+                    AND dr.status IN ('queued', 'running')
+              )
+            """
+        ).fetchall()
+        for ornd in orphan_rounds:
+            rcp_ref = (ornd["receipt_id"] or "").strip()
+            has_rcp = bool(
+                rcp_ref
+                and conn.execute("SELECT 1 FROM receipts WHERE id = ?", (rcp_ref,)).fetchone()
+            )
+            conn.execute(
+                "UPDATE campaign_rounds SET decision = ?, updated_at = ? WHERE id = ?",
+                ("kept" if has_rcp else "rejected", now, ornd["id"]),
+            )
+            stats["reconciled_rounds"] += 1
+
+        # 7. Smoothly migrate legacy baseline/smoke receipts stuck in 'pending' signoff to 'auto_archived'
+        cur_rcp_mig = conn.execute(
+            """
+            UPDATE receipts
+            SET signoff_status = 'auto_archived'
+            WHERE phase_tag IN ('baseline', 'smoke') AND signoff_status = 'pending'
+            """
         )
-        stats["stopped_sandboxes"] += int(cur_sb.rowcount or 0)
+        stats["auto_archived_receipts"] = int(cur_rcp_mig.rowcount or 0)
 
         conn.commit()
         return stats
@@ -715,6 +848,8 @@ def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _load_campaigns(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    has_rel_camp_col = _table_has_column(conn, "releases", "campaign_id")
+    has_exp_camp_col = _table_has_column(conn, "evolution_exports", "campaign_id")
     rows = conn.execute(
         """
         SELECT c.*, m.name AS machine_name, m.backend AS machine_backend,
@@ -728,16 +863,24 @@ def _load_campaigns(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for r in rows:
         d = dict(r)
+        d["default_suite_id"] = d.get("default_suite_id") or ""
         competitors = json.loads(d.pop("competitor_baselines_json", "[]") or "[]")
         d["competitor_baselines"] = competitors
         d["offload_config"] = json.loads(d.pop("offload_config_json", "{}") or "{}")
         d["sizing_config"] = json.loads(d.pop("sizing_config_json", "{}") or "{}")
+        camp_receipt_ids: set[str] = set()
+        if (d.get("baseline_receipt_id") or "").strip():
+            camp_receipt_ids.add(str(d["baseline_receipt_id"]).strip())
+        if (d.get("best_receipt_id") or "").strip():
+            camp_receipt_ids.add(str(d["best_receipt_id"]).strip())
         rounds = []
         for rr in conn.execute(
             "SELECT * FROM campaign_rounds WHERE campaign_id = ? ORDER BY round_no ASC, created_at ASC",
             (d["id"],),
         ).fetchall():
             rd = dict(rr)
+            if (rd.get("receipt_id") or "").strip():
+                camp_receipt_ids.add(str(rd["receipt_id"]).strip())
             rd["metrics_snapshot"] = json.loads(rd.pop("metrics_snapshot_json", "{}") or "{}")
             # 1:N aggregation of all pipeline_tasks belonging to this round
             rt_rows = conn.execute(
@@ -751,9 +894,85 @@ def _load_campaigns(conn: sqlite3.Connection) -> list[dict[str, Any]]:
                 (rd["id"], rd.get("task_id") or "", rd.get("task_id") or ""),
             ).fetchall()
             rd["tasks"] = [dict(x) for x in rt_rows]
+            for tk_item in rd["tasks"]:
+                if (tk_item.get("result_receipt_id") or "").strip():
+                    camp_receipt_ids.add(str(tk_item["result_receipt_id"]).strip())
             rd["tasks_count"] = len(rd["tasks"])
             rounds.append(rd)
         d["rounds"] = rounds
+
+        for rcp_r in conn.execute("SELECT id FROM receipts WHERE campaign_id = ?", (d["id"],)).fetchall():
+            camp_receipt_ids.add(str(rcp_r["id"]).strip())
+        for tk_r in conn.execute(
+            "SELECT result_receipt_id FROM pipeline_tasks WHERE campaign_id = ? AND result_receipt_id != ''",
+            (d["id"],),
+        ).fetchall():
+            camp_receipt_ids.add(str(tk_r["result_receipt_id"]).strip())
+        camp_receipt_ids.discard("")
+
+        rcp_list = sorted(camp_receipt_ids)
+        # Count published releases & ready/pushed evolution exports belonging to this campaign
+        if rcp_list:
+            rph = ",".join("?" for _ in rcp_list)
+            if has_rel_camp_col:
+                rel_cnt = int(
+                    conn.execute(
+                        f"SELECT COUNT(DISTINCT id) FROM releases WHERE status = 'published' AND (campaign_id = ? OR receipt_id IN ({rph}))",
+                        (d["id"], *rcp_list),
+                    ).fetchone()[0]
+                    or 0
+                )
+            else:
+                rel_cnt = int(
+                    conn.execute(
+                        f"SELECT COUNT(DISTINCT id) FROM releases WHERE status = 'published' AND receipt_id IN ({rph})",
+                        rcp_list,
+                    ).fetchone()[0]
+                    or 0
+                )
+            if has_exp_camp_col:
+                exp_cnt = int(
+                    conn.execute(
+                        f"SELECT COUNT(DISTINCT id) FROM evolution_exports WHERE status IN ('ready', 'pushed') AND (campaign_id = ? OR receipt_id IN ({rph}))",
+                        (d["id"], *rcp_list),
+                    ).fetchone()[0]
+                    or 0
+                )
+            else:
+                exp_cnt = int(
+                    conn.execute(
+                        f"SELECT COUNT(DISTINCT id) FROM evolution_exports WHERE status IN ('ready', 'pushed') AND receipt_id IN ({rph})",
+                        rcp_list,
+                    ).fetchone()[0]
+                    or 0
+                )
+        else:
+            rel_cnt = (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT id) FROM releases WHERE status = 'published' AND campaign_id = ?",
+                        (d["id"],),
+                    ).fetchone()[0]
+                    or 0
+                )
+                if has_rel_camp_col
+                else 0
+            )
+            exp_cnt = (
+                int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT id) FROM evolution_exports WHERE status IN ('ready', 'pushed') AND campaign_id = ?",
+                        (d["id"],),
+                    ).fetchone()[0]
+                    or 0
+                )
+                if has_exp_camp_col
+                else 0
+            )
+
+        d["delivered_releases_count"] = rel_cnt
+        d["delivered_exports_count"] = exp_cnt
+        d["has_delivered"] = bool((rel_cnt + exp_cnt) > 0)
 
         # Recompute live roofline so hardware/weight/receipt changes are always reflected accurately
         m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (d["machine_id"],)).fetchone()
@@ -782,6 +1001,7 @@ def _row_to_sandbox(row: sqlite3.Row) -> dict[str, Any]:
 
 def _row_to_release(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
+    d["campaign_id"] = d.get("campaign_id") or ""
     d["locked_versions"] = json.loads(d.pop("locked_versions_json", None) or "{}")
     d["manifest"] = json.loads(d.pop("manifest_json", None) or "{}")
     d["dry_run_only"] = bool(d.get("dry_run_only", 1))
@@ -797,6 +1017,7 @@ def _row_to_offline_env(row: sqlite3.Row) -> dict[str, Any]:
 
 def _row_to_evolution_export(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
+    d["campaign_id"] = d.get("campaign_id") or ""
     d["commits"] = json.loads(d.pop("commits_json", None) or "[]")
     d["privacy_ok"] = None if d.get("privacy_ok") is None else bool(d["privacy_ok"])
     return d
@@ -916,13 +1137,21 @@ class RoleResetRequest(BaseModel):
     keep_models: bool = False
 
 
-class SignoffRequest(BaseModel):
+class ReceiptSignoffRequest(BaseModel):
     status: str = Field(..., pattern="^(pending|approved|rejected)$")
     reviewer: str = Field(..., min_length=1, max_length=64)
     note: str = ""
     bind_baseline: bool = False
     stop_sandbox: bool = True
     keep_sandbox_30m: bool = False
+    create_issue: bool = False
+    issue_title: str = ""
+    issue_summary: str = ""
+    issue_server: str = ""
+    issue_tags: list[str] = Field(default_factory=list)
+
+
+SignoffRequest = ReceiptSignoffRequest
 
 
 class BaselineToggle(BaseModel):
@@ -988,6 +1217,8 @@ class ReleaseCreate(BaseModel):
     name: str = ""
     receipt_id: str = Field(..., min_length=1)
     machine_id: str = Field(..., min_length=1)
+    campaign_id: str = ""
+    component_version_id: str = ""
     registry: str = Field("ghcr.io/eeroeternal", min_length=1, max_length=200)
     base_image_uri: str = ""
     backend: str = ""
@@ -1098,7 +1329,9 @@ class DeployOfflineEnvRequest(BaseModel):
 
 
 class InspectRepoRequest(BaseModel):
-    repo_path: str = Field(..., min_length=1)
+    repo_path: str = ""
+    component_version_id: str = ""
+    campaign_id: str = ""
     machine_id: str = ""
     base_commit: str = ""
 
@@ -1115,8 +1348,9 @@ class EvolutionExportCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=140)
     component: str = Field("xengine", pattern="^(xengine|evolith|evalith)$")
     component_version_id: str = ""
+    campaign_id: str = ""
     machine_id: str = ""
-    repo_path: str = Field(..., min_length=1)
+    repo_path: str = ""
     base_commit: str = ""
     export_mode: str = Field("offline_bundle", pattern="^(offline_bundle|squash_patch|online_push)$")
     receipt_id: str = ""
@@ -1164,6 +1398,7 @@ class CampaignCreate(BaseModel):
     xengine_version_id: str = ""
     evalith_version_id: str = ""
     evolith_version_id: str = ""
+    default_suite_id: str = ""
     target_gpu_count: int | None = Field(None, ge=1, le=64)
     gpu_indices: str = ""
     parallel_strategy: str | None = Field(None, pattern="^(TP|DP\\+TP|EP|PP\\+TP)$")
@@ -1194,6 +1429,11 @@ class CampaignCreate(BaseModel):
 class CampaignUpdate(BaseModel):
     name: str | None = None
     status: str | None = Field(None, pattern="^(active|milestone_signed|archived)$")
+    base_image_id: str | None = None
+    xengine_version_id: str | None = None
+    evalith_version_id: str | None = None
+    evolith_version_id: str | None = None
+    default_suite_id: str | None = None
     target_gpu_count: int | None = None
     gpu_indices: str | None = None
     parallel_strategy: str | None = None
@@ -2457,23 +2697,13 @@ def import_receipt(body: ReceiptImportRequest) -> dict[str, Any]:
     rid = str(raw.get("run_id") or Path(body.filename).stem)
     fp = raw.get("fingerprint") if isinstance(raw.get("fingerprint"), dict) else {}
     gates = raw.get("gates") if isinstance(raw.get("gates"), dict) else {}
-    raw_scenarios = raw.get("scenarios") or []
-    if isinstance(raw_scenarios, dict):
-        scenarios = [
-            {"scenario_id": str(k), **(v if isinstance(v, dict) else {})}
-            for k, v in raw_scenarios.items()
-        ]
-    elif isinstance(raw_scenarios, list):
-        scenarios = [s for s in raw_scenarios if isinstance(s, dict)]
-    else:
-        scenarios = []
-    b1 = next((s for s in scenarios if s.get("scenario_id") == "b1_128_256"), scenarios[0] if scenarios else None)
+    norm_scenarios, primary_metrics, agent_trace = normalize_receipt_scenarios_and_metrics(raw)
 
     gp_val = gates.get("passed") if "passed" in gates else (gates.get("all_passed") if "all_passed" in gates else raw.get("gates_passed"))
-    normalized = {
+    normalized: dict[str, Any] = {
         "id": rid,
         "schema": schema,
-        "suiteId": raw.get("suite_id"),
+        "suiteId": raw.get("suite_id") or raw.get("suiteId"),
         "receiptKind": raw.get("receipt_kind") or "imported",
         "createdAt": raw.get("created_at_utc") or utc_now(),
         "engine": fp.get("engine") or raw.get("engine") or "unknown",
@@ -2496,27 +2726,12 @@ def import_receipt(body: ReceiptImportRequest) -> dict[str, Any]:
             for c in (gates.get("cases") or [])
         ],
         "certificationBlockReasons": raw.get("certification_block_reasons") or [],
-        "primaryMetrics": {
-            "scenarioId": b1.get("scenario_id") if b1 else None,
-            "ttftMeanMs": b1.get("ttft_mean_ms") if b1 else None,
-            "tpotMeanMs": b1.get("tpot_mean_ms") if b1 else None,
-            "outputTps": b1.get("output_tps") if b1 else None,
-            "itlP99Ms": b1.get("itl_p99_ms") if b1 else None,
-        },
-        "scenarios": [
-            {
-                "scenarioId": s.get("scenario_id"),
-                "title": s.get("title"),
-                "ttftMeanMs": s.get("ttft_mean_ms"),
-                "tpotMeanMs": s.get("tpot_mean_ms"),
-                "itlP99Ms": s.get("itl_p99_ms"),
-                "outputTps": s.get("output_tps"),
-                "completionRate": s.get("completion_rate"),
-            }
-            for s in scenarios
-        ],
+        "primaryMetrics": primary_metrics,
+        "scenarios": norm_scenarios,
         "sourceFile": f"uploaded:{body.filename}",
     }
+    if agent_trace:
+        normalized["agentTrace"] = agent_trace
 
     now = utc_now()
     gp = None if normalized["gatesPassed"] is None else (1 if normalized["gatesPassed"] else 0)
@@ -2566,16 +2781,64 @@ def download_raw_receipt(receipt_id: str) -> PlainTextResponse:
 
 
 @app.post("/api/receipts/{receipt_id}/signoff")
-def signoff_receipt(receipt_id: str, body: SignoffRequest) -> dict[str, Any]:
+def signoff_receipt(receipt_id: str, body: ReceiptSignoffRequest) -> dict[str, Any]:
     now = utc_now()
     stopped_sandbox_name = ""
     kept_sandbox_expires_at = ""
+    created_issue_obj: dict[str, Any] | None = None
     conn = get_conn()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="未找到目标验证报告")
-        baseline_val = 1 if body.bind_baseline else existing["is_agent_baseline"]
+
+        if body.status == "approved" and existing["gates_passed"] != 1:
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"拒绝将未通过门控的验证报告 {receipt_id} 签核为「批准 (approved)」",
+                    f"该报告 Evalith 正确性门控结果为 gates_passed={existing['gates_passed']}（通过 {existing['gate_passed_count']}/{existing['gate_case_count']} 项），未通过门控的报告严禁批准放行",
+                    "请将签核结论调整为「退回 (rejected)」并创建问题单，待修复代码重新跑通全部门控后再批准签核。",
+                ),
+            )
+
+        if body.status in ("pending", "rejected"):
+            rel_refs = conn.execute(
+                "SELECT id, tag, status FROM releases WHERE receipt_id = ? AND status != 'failed'",
+                (receipt_id,),
+            ).fetchall()
+            exp_refs = conn.execute(
+                "SELECT id, name, status FROM evolution_exports WHERE receipt_id = ? AND status != 'failed'",
+                (receipt_id,),
+            ).fetchall()
+            if rel_refs or exp_refs:
+                ref_items: list[str] = []
+                for rr in rel_refs:
+                    ref_items.append(f"镜像发布 Tag「{rr['tag']}」（状态={rr['status']}）")
+                for er in exp_refs:
+                    ref_items.append(f"代码演化导出「{er['name']}」({er['id']}，状态={er['status']})")
+                raise HTTPException(
+                    status_code=409,
+                    detail=_three_part_msg(
+                        f"拒绝撤销或退回已被交付产物引用的验证报告 ({receipt_id})",
+                        f"该报告已作为正式交付审计凭据被锁定：{'；'.join(ref_items[:4])}",
+                        "请先在「镜像与成果交付」中删除关联的镜像发布记录或代码成果导出记录后再执行撤销或退回。",
+                    ),
+                )
+
+        camp_id = (existing["campaign_id"] or "").strip()
+        camp_row = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (camp_id,)).fetchone() if camp_id else None
+        camp_base_rid = (camp_row["baseline_receipt_id"] or "").strip() if camp_row else ""
+
+        if body.status == "approved":
+            baseline_val = 1 if body.bind_baseline else int(existing["is_agent_baseline"] or 0)
+        else:
+            if camp_base_rid and existing["id"] == camp_base_rid:
+                baseline_val = int(existing["is_agent_baseline"] or 0)
+            else:
+                baseline_val = 0
+
         conn.execute(
             """
             UPDATE receipts
@@ -2584,6 +2847,46 @@ def signoff_receipt(receipt_id: str, body: SignoffRequest) -> dict[str, Any]:
             """,
             (body.status, body.reviewer.strip(), body.note.strip(), now, baseline_val, receipt_id),
         )
+
+        if body.status == "rejected" and body.create_issue:
+            date_part = now[:10]
+            cnt = int(conn.execute("SELECT COUNT(*) FROM issues WHERE date = ?", (date_part,)).fetchone()[0] or 0) + 1
+            iid = f"{date_part}-{cnt:03d}"
+            while conn.execute("SELECT 1 FROM issues WHERE id = ?", (iid,)).fetchone():
+                cnt += 1
+                iid = f"{date_part}-{cnt:03d}"
+            eff_title = (
+                body.issue_title.strip()
+                or f"[{existing['model'] or receipt_id}] 验收退回：{body.note.strip()[:80] or '待复核修复'}"
+            )
+            eff_summary = body.issue_summary.strip() or body.note.strip() or f"人工验收台退回报告 {receipt_id}"
+            eff_server = body.issue_server.strip() or (existing["hardware"] or "").split(" ")[0].strip()
+            merged_tags = list(
+                dict.fromkeys(
+                    [t.strip() for t in (body.issue_tags or []) if str(t).strip()]
+                    + ([camp_id] if camp_id else [])
+                )
+            )
+            conn.execute(
+                """
+                INSERT INTO issues
+                (id, title, date, status, stage, server, receipt_id, tags_json, summary, source_file, created_at, updated_at)
+                VALUES (?, ?, ?, 'open', 'stage-review', ?, ?, ?, ?, 'xforge_signoff', ?, ?)
+                """,
+                (
+                    iid,
+                    eff_title,
+                    date_part,
+                    eff_server,
+                    receipt_id,
+                    json.dumps(merged_tags, ensure_ascii=False),
+                    eff_summary,
+                    now,
+                    now,
+                ),
+            )
+            created_issue_obj = _row_to_issue(conn.execute("SELECT * FROM issues WHERE id = ?", (iid,)).fetchone())
+
         if existing["task_id"]:
             new_task_status = "completed" if body.status == "approved" else "failed" if body.status == "rejected" else "awaiting_review"
             new_step = "人工签核通过" if body.status == "approved" else "人工验收退回" if body.status == "rejected" else "待人工确认"
@@ -2591,17 +2894,91 @@ def signoff_receipt(receipt_id: str, body: SignoffRequest) -> dict[str, Any]:
                 "UPDATE pipeline_tasks SET status = ?, current_step = ?, updated_at = ? WHERE id = ?",
                 (new_task_status, new_step, now, existing["task_id"]),
             )
+
         if existing["round_id"]:
-            rd_dec = "promoted" if body.status == "approved" else ("rejected" if body.status == "rejected" else "awaiting_review")
-            conn.execute(
-                "UPDATE campaign_rounds SET decision = ?, dead_end_reason = CASE WHEN ? = 'rejected' AND ? != '' THEN ? ELSE dead_end_reason END, updated_at = ? WHERE id = ?",
-                (rd_dec, rd_dec, body.note.strip(), body.note.strip(), now, existing["round_id"]),
+            if body.status == "approved":
+                conn.execute(
+                    "UPDATE campaign_rounds SET decision = 'promoted', dead_end_reason = '', updated_at = ? WHERE id = ?",
+                    (now, existing["round_id"]),
+                )
+            elif body.status == "rejected":
+                conn.execute(
+                    "UPDATE campaign_rounds SET decision = 'rejected', dead_end_reason = CASE WHEN ? != '' THEN ? ELSE dead_end_reason END, updated_at = ? WHERE id = ?",
+                    (body.note.strip(), body.note.strip(), now, existing["round_id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE campaign_rounds SET decision = 'awaiting_review', updated_at = ? WHERE id = ?",
+                    (now, existing["round_id"]),
+                )
+
+        if camp_row:
+            camp_best_rid = (camp_row["best_receipt_id"] or "").strip()
+            new_best_rid = camp_best_rid
+            new_camp_status = camp_row["status"]
+            is_baseline_rcp = bool(
+                (camp_base_rid and existing["id"] == camp_base_rid)
+                or (existing["phase_tag"] or "") == "baseline"
             )
-        if existing["campaign_id"] and body.status == "approved":
+            if body.status == "approved":
+                if not is_baseline_rcp:
+                    new_camp_status = "milestone_signed"
+                    if not camp_best_rid or camp_best_rid == camp_base_rid or camp_best_rid == receipt_id:
+                        new_best_rid = receipt_id
+                    else:
+                        old_best_r = conn.execute("SELECT * FROM receipts WHERE id = ?", (camp_best_rid,)).fetchone()
+                        if not old_best_r or (old_best_r["signoff_status"] or "") != "approved":
+                            new_best_rid = receipt_id
+                        else:
+                            cur_m = extract_receipt_metrics(dict(existing))
+                            old_m = extract_receipt_metrics(dict(old_best_r))
+                            not_worse = (
+                                (cur_m.get("tpotMs") is not None and old_m.get("tpotMs") is not None and cur_m["tpotMs"] <= old_m["tpotMs"])
+                                or (cur_m.get("throughputTps") is not None and old_m.get("throughputTps") is not None and cur_m["throughputTps"] >= old_m["throughputTps"])
+                                or (cur_m.get("tpotMs") is None and cur_m.get("throughputTps") is None)
+                            )
+                            if not_worse:
+                                new_best_rid = receipt_id
+                elif not camp_best_rid:
+                    new_best_rid = receipt_id
+            else:
+                rem_approved = conn.execute(
+                    """
+                    SELECT * FROM receipts
+                    WHERE campaign_id = ?
+                      AND id != ?
+                      AND signoff_status = 'approved'
+                      AND gates_passed = 1
+                      AND COALESCE(phase_tag, '') != 'baseline'
+                      AND id != ?
+                    ORDER BY signoff_at DESC, imported_at DESC
+                    """,
+                    (camp_id, receipt_id, camp_base_rid),
+                ).fetchall()
+                if rem_approved:
+                    best_cand = rem_approved[0]
+                    best_cand_m = extract_receipt_metrics(dict(best_cand))
+                    for cand_r in rem_approved[1:]:
+                        cm = extract_receipt_metrics(dict(cand_r))
+                        if (
+                            (cm.get("throughputTps") and best_cand_m.get("throughputTps") and cm["throughputTps"] > best_cand_m["throughputTps"])
+                            or (cm.get("tpotMs") and best_cand_m.get("tpotMs") and cm["tpotMs"] < best_cand_m["tpotMs"])
+                        ):
+                            best_cand = cand_r
+                            best_cand_m = cm
+                    new_best_rid = best_cand["id"]
+                    if new_camp_status != "archived":
+                        new_camp_status = "milestone_signed"
+                else:
+                    new_best_rid = camp_base_rid
+                    if new_camp_status == "milestone_signed":
+                        new_camp_status = "active"
+
             conn.execute(
-                "UPDATE optimization_campaigns SET best_receipt_id = ?, status = 'milestone_signed', updated_at = ? WHERE id = ?",
-                (receipt_id, now, existing["campaign_id"]),
+                "UPDATE optimization_campaigns SET best_receipt_id = ?, status = ?, updated_at = ? WHERE id = ?",
+                (new_best_rid, new_camp_status, now, camp_id),
             )
+            _recompute_campaign_roofline_in_tx(conn, camp_id, now)
 
         sb_row = None
         machine_row = None
@@ -2624,23 +3001,30 @@ def signoff_receipt(receipt_id: str, body: SignoffRequest) -> dict[str, Any]:
                     m = conn.execute("SELECT * FROM machines WHERE id = ?", (sb["machine_id"],)).fetchone()
                     machine_row = dict(m) if m else None
         conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
 
     if sb_row:
         if machine_row:
-            stop_managed_sandbox(machine_row, sb_row)
-        stopped_sandbox_name = sb_row["container_name"]
-        stop_ts = utc_now()
-        conn = get_conn()
-        try:
-            conn.execute(
-                "UPDATE sandboxes SET status = 'stopped', health_ok = 0, stopped_at = ?, updated_at = ? WHERE id = ?",
-                (stop_ts, stop_ts, sb_row["id"]),
-            )
-            conn.commit()
-        finally:
-            conn.close()
+            ok_st, _ = stop_managed_sandbox(machine_row, sb_row)
+        else:
+            ok_st = True
+        if ok_st:
+            stopped_sandbox_name = sb_row["container_name"]
+            stop_ts = utc_now()
+            conn = get_conn()
+            try:
+                conn.execute(
+                    "UPDATE sandboxes SET status = 'stopped', health_ok = 0, stopped_at = ?, updated_at = ? WHERE id = ?",
+                    (stop_ts, stop_ts, sb_row["id"]),
+                )
+                conn.commit()
+            finally:
+                conn.close()
 
     conn = get_conn()
     try:
@@ -2649,6 +3033,8 @@ def signoff_receipt(receipt_id: str, body: SignoffRequest) -> dict[str, Any]:
         res["stoppedSandbox"] = stopped_sandbox_name
         if kept_sandbox_expires_at:
             res["sandboxExpiresAt"] = kept_sandbox_expires_at
+        if created_issue_obj is not None:
+            res["createdIssue"] = created_issue_obj
         return res
     finally:
         conn.close()
@@ -2656,17 +3042,45 @@ def signoff_receipt(receipt_id: str, body: SignoffRequest) -> dict[str, Any]:
 
 @app.post("/api/receipts/{receipt_id}/baseline")
 def toggle_receipt_baseline(receipt_id: str, body: BaselineToggle) -> dict[str, Any]:
+    now = utc_now()
     conn = get_conn()
     try:
-        cur = conn.execute(
-            "UPDATE receipts SET is_agent_baseline = ? WHERE id = ?",
-            (1 if body.is_agent_baseline else 0, receipt_id),
-        )
-        conn.commit()
-        if cur.rowcount == 0:
+        conn.execute("BEGIN IMMEDIATE")
+        ex = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+        if not ex:
             raise HTTPException(status_code=404, detail="未找到目标验证报告")
+        new_flag = 1 if body.is_agent_baseline else 0
+        conn.execute("UPDATE receipts SET is_agent_baseline = ? WHERE id = ?", (new_flag, receipt_id))
+        cid = (ex["campaign_id"] or "").strip()
+        if cid:
+            camp_r = conn.execute("SELECT baseline_receipt_id, best_receipt_id FROM optimization_campaigns WHERE id = ?", (cid,)).fetchone()
+            if camp_r:
+                c_base = (camp_r["baseline_receipt_id"] or "").strip()
+                c_best = (camp_r["best_receipt_id"] or "").strip()
+                if new_flag == 1:
+                    c_base = receipt_id
+                    if not c_best:
+                        c_best = receipt_id
+                elif c_base == receipt_id:
+                    fb = conn.execute(
+                        "SELECT id FROM receipts WHERE campaign_id = ? AND id != ? AND is_agent_baseline = 1 ORDER BY imported_at DESC LIMIT 1",
+                        (cid, receipt_id),
+                    ).fetchone()
+                    c_base = fb["id"] if fb else ""
+                    if c_best == receipt_id and (ex["signoff_status"] or "") != "approved":
+                        c_best = c_base
+                conn.execute(
+                    "UPDATE optimization_campaigns SET baseline_receipt_id = ?, best_receipt_id = ?, updated_at = ? WHERE id = ?",
+                    (c_base, c_best, now, cid),
+                )
+                _recompute_campaign_roofline_in_tx(conn, cid, now)
+        conn.commit()
         row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
         return _row_to_receipt(row)
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -2810,12 +3224,127 @@ def update_receipt(receipt_id: str, body: ReceiptUpdate) -> dict[str, Any]:
         elif "note" in raw_updates and raw_updates["note"] is not None:
             db_updates["signoff_note"] = str(raw_updates["note"]).strip()
 
-        if db_updates:
-            cols = ", ".join(f"{k} = ?" for k in db_updates.keys())
-            conn.execute(f"UPDATE receipts SET {cols} WHERE id = ?", (*db_updates.values(), receipt_id))
-            conn.commit()
+        now = utc_now()
+        conn.execute("BEGIN IMMEDIATE")
+        old_camp_id = (ex["campaign_id"] or "").strip()
+        old_round_id = (ex["round_id"] or "").strip()
+        old_is_base = int(ex["is_agent_baseline"] or 0)
+
+        if "campaign_id" in db_updates and db_updates["campaign_id"] != old_camp_id and "round_id" not in db_updates:
+            db_updates["round_id"] = ""
+
+        new_camp_id = db_updates.get("campaign_id", old_camp_id)
+        new_round_id = db_updates.get("round_id", old_round_id)
+        new_is_base = int(db_updates.get("is_agent_baseline", old_is_base))
+
+        if new_round_id:
+            rd_chk = conn.execute("SELECT id, campaign_id FROM campaign_rounds WHERE id = ?", (new_round_id,)).fetchone()
+            if not rd_chk:
+                raise HTTPException(status_code=404, detail=f"未找到目标优化轮次：{new_round_id}")
+            if not new_camp_id:
+                new_camp_id = rd_chk["campaign_id"]
+                db_updates["campaign_id"] = new_camp_id
+            elif rd_chk["campaign_id"] != new_camp_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail=_three_part_msg(
+                        f"验证报告 {receipt_id} 轮次归属冲突",
+                        f"所选轮次 {new_round_id} 属于项目 {rd_chk['campaign_id']}，与指定的目标项目 {new_camp_id} 不一致",
+                        "请选择属于同一优化项目的优化轮次，或清空轮次绑定。",
+                    ),
+                )
+
+        # Normalize & preserve per-scenario P50 / concurrency / inputTokens in payload_json
+        payload_obj = json.loads(ex["payload_json"] or "{}")
+        raw_rcp_str = (ex["raw_receipt_json"] or "").strip()
+        norm_source = json.loads(raw_rcp_str) if raw_rcp_str.startswith("{") else payload_obj
+        norm_sc, norm_pm, norm_at = normalize_receipt_scenarios_and_metrics(norm_source)
+        if norm_sc or norm_at or norm_pm.get("scenarioId"):
+            payload_obj["scenarios"] = norm_sc
+            payload_obj["primaryMetrics"] = norm_pm
+            if norm_at:
+                payload_obj["agentTrace"] = norm_at
+        for col_k, pay_k in (
+            ("phase_tag", "phaseTag"),
+            ("campaign_id", "campaignId"),
+            ("round_id", "roundId"),
+            ("engine", "engine"),
+            ("version", "version"),
+            ("model", "model"),
+            ("hardware", "hardware"),
+            ("tp_size", "tpSize"),
+            ("suite_id", "suiteId"),
+        ):
+            if col_k in db_updates:
+                payload_obj[pay_k] = db_updates[col_k]
+        db_updates["payload_json"] = json.dumps(payload_obj, ensure_ascii=False)
+
+        cols = ", ".join(f"{k} = ?" for k in db_updates.keys())
+        conn.execute(f"UPDATE receipts SET {cols} WHERE id = ?", (*db_updates.values(), receipt_id))
+
+        updated_rcp_row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+        metrics = extract_receipt_metrics(dict(updated_rcp_row)) if updated_rcp_row else {}
+
+        # Atomically sync campaign_rounds
+        if old_round_id and old_round_id != new_round_id:
+            conn.execute(
+                "UPDATE campaign_rounds SET receipt_id = '', metrics_snapshot_json = '{}', updated_at = ? WHERE id = ? AND receipt_id = ?",
+                (now, old_round_id, receipt_id),
+            )
+        if new_round_id:
+            conn.execute(
+                "UPDATE campaign_rounds SET receipt_id = ?, metrics_snapshot_json = ?, updated_at = ? WHERE id = ?",
+                (receipt_id, json.dumps(metrics, ensure_ascii=False), now, new_round_id),
+            )
+
+        # Atomically sync optimization_campaigns baseline / best / roofline
+        if old_camp_id and old_camp_id != new_camp_id:
+            oc_row = conn.execute("SELECT baseline_receipt_id, best_receipt_id FROM optimization_campaigns WHERE id = ?", (old_camp_id,)).fetchone()
+            if oc_row:
+                oc_base = "" if (oc_row["baseline_receipt_id"] or "") == receipt_id else (oc_row["baseline_receipt_id"] or "")
+                oc_best = oc_row["best_receipt_id"] or ""
+                if oc_best == receipt_id:
+                    rem_b = conn.execute(
+                        "SELECT id FROM receipts WHERE campaign_id = ? AND id != ? AND signoff_status = 'approved' AND gates_passed = 1 AND COALESCE(phase_tag, '') != 'baseline' ORDER BY signoff_at DESC LIMIT 1",
+                        (old_camp_id, receipt_id),
+                    ).fetchone()
+                    oc_best = rem_b["id"] if rem_b else oc_base
+                conn.execute(
+                    "UPDATE optimization_campaigns SET baseline_receipt_id = ?, best_receipt_id = ?, updated_at = ? WHERE id = ?",
+                    (oc_base, oc_best, now, old_camp_id),
+                )
+                _recompute_campaign_roofline_in_tx(conn, old_camp_id, now)
+
+        if new_camp_id:
+            nc_row = conn.execute("SELECT baseline_receipt_id, best_receipt_id FROM optimization_campaigns WHERE id = ?", (new_camp_id,)).fetchone()
+            if nc_row:
+                nc_base = (nc_row["baseline_receipt_id"] or "").strip()
+                nc_best = (nc_row["best_receipt_id"] or "").strip()
+                if new_is_base == 1 and ("is_agent_baseline" in raw_updates or "isAgentBaseline" in raw_updates or not nc_base):
+                    nc_base = receipt_id
+                    if not nc_best:
+                        nc_best = receipt_id
+                elif new_is_base == 0 and ("is_agent_baseline" in raw_updates or "isAgentBaseline" in raw_updates) and nc_base == receipt_id:
+                    fb_b = conn.execute(
+                        "SELECT id FROM receipts WHERE campaign_id = ? AND id != ? AND is_agent_baseline = 1 ORDER BY imported_at DESC LIMIT 1",
+                        (new_camp_id, receipt_id),
+                    ).fetchone()
+                    nc_base = fb_b["id"] if fb_b else ""
+                    if nc_best == receipt_id and (updated_rcp_row["signoff_status"] or "") != "approved":
+                        nc_best = nc_base
+                conn.execute(
+                    "UPDATE optimization_campaigns SET baseline_receipt_id = ?, best_receipt_id = ?, updated_at = ? WHERE id = ?",
+                    (nc_base, nc_best, now, new_camp_id),
+                )
+                _recompute_campaign_roofline_in_tx(conn, new_camp_id, now)
+
+        conn.commit()
         row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
         return _row_to_receipt(row)
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -3499,7 +4028,26 @@ def create_release_api(body: ReleaseCreate) -> dict[str, Any]:
             )
 
         payload = json.loads(rcp["payload_json"] or "{}")
-        locked = payload.get("lockedVersions") or {}
+        locked = dict(payload.get("lockedVersions") or {})
+        if body.component_version_id.strip():
+            cv_rel = conn.execute(
+                "SELECT * FROM component_versions WHERE id = ?",
+                (body.component_version_id.strip(),),
+            ).fetchone()
+            if cv_rel:
+                comp_k = cv_rel["component"]
+                if not isinstance(locked.get(comp_k), dict) or not locked[comp_k].get("id"):
+                    locked[comp_k] = {
+                        "id": cv_rel["id"],
+                        "name": cv_rel["name"],
+                        "source_type": cv_rel["source_type"] or "git",
+                        "artifact_path": cv_rel["artifact_path"] or "",
+                        "ref": cv_rel["git_branch"] or cv_rel["git_ref"] or "",
+                        "sha": cv_rel["git_head_sha"] or cv_rel["resolved_sha"] or "",
+                    }
+        eff_camp_id = (body.campaign_id or "").strip() or (
+            rcp["campaign_id"] if "campaign_id" in rcp.keys() and rcp["campaign_id"] else ""
+        ).strip()
         pub_backend = map_publish_backend(body.backend or m["backend"])
         base_uri = body.base_image_uri.strip()
         if not base_uri and pub_backend in ("sm120", "ascend"):
@@ -3510,20 +4058,36 @@ def create_release_api(body: ReleaseCreate) -> dict[str, Any]:
             if bi:
                 base_uri = bi["image_uri"]
 
-        conn.execute(
-            """
-            INSERT INTO releases
-            (id, tag, name, backend, machine_id, receipt_id, task_id, base_image_uri, registry,
-             locked_versions_json, dry_run_only, privacy_ok, privacy_report, status, published_by, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '提交前隐私脱敏门禁预检通过', 'queued', ?, ?, ?)
-            """,
-            (
-                rel_id, body.tag.strip(), (body.name or f"{rcp['model']} · {body.tag}").strip(),
-                pub_backend, body.machine_id, rid, rcp["task_id"] or "",
-                base_uri, body.registry.strip(), json.dumps(locked, ensure_ascii=False),
-                0 if body.push_now else 1, body.published_by.strip(), now, now,
-            ),
-        )
+        if _table_has_column(conn, "releases", "campaign_id"):
+            conn.execute(
+                """
+                INSERT INTO releases
+                (id, tag, name, backend, machine_id, receipt_id, task_id, campaign_id, base_image_uri, registry,
+                 locked_versions_json, dry_run_only, privacy_ok, privacy_report, status, published_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '提交前隐私脱敏门禁预检通过', 'queued', ?, ?, ?)
+                """,
+                (
+                    rel_id, body.tag.strip(), (body.name or f"{rcp['model']} · {body.tag}").strip(),
+                    pub_backend, body.machine_id, rid, rcp["task_id"] or "", eff_camp_id,
+                    base_uri, body.registry.strip(), json.dumps(locked, ensure_ascii=False),
+                    0 if body.push_now else 1, body.published_by.strip(), now, now,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO releases
+                (id, tag, name, backend, machine_id, receipt_id, task_id, base_image_uri, registry,
+                 locked_versions_json, dry_run_only, privacy_ok, privacy_report, status, published_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '提交前隐私脱敏门禁预检通过', 'queued', ?, ?, ?)
+                """,
+                (
+                    rel_id, body.tag.strip(), (body.name or f"{rcp['model']} · {body.tag}").strip(),
+                    pub_backend, body.machine_id, rid, rcp["task_id"] or "",
+                    base_uri, body.registry.strip(), json.dumps(locked, ensure_ascii=False),
+                    0 if body.push_now else 1, body.published_by.strip(), now, now,
+                ),
+            )
         conn.commit()
     except sqlite3.IntegrityError as exc:
         raise HTTPException(
@@ -4581,18 +5145,48 @@ def api_machine_offline_readiness(machine_id: str) -> dict[str, Any]:
 
 @app.post("/api/evolution/inspect-repo")
 def api_inspect_evolution_repo(body: InspectRepoRequest) -> dict[str, Any]:
+    req_repo = (body.repo_path or "").strip()
+    req_cv_id = (body.component_version_id or "").strip()
+    if not req_repo and not req_cv_id:
+        raise HTTPException(
+            status_code=400,
+            detail=_three_part_msg(
+                "无法检查演化 Git 仓库",
+                "请求中既未提供 repo_path，也未选择已入库的组件版本 component_version_id",
+                "请选择一个组件演化版本或填写本地/远端 Git 仓库路径后重试。",
+            ),
+        )
     m_dict = None
-    if body.machine_id.strip():
-        conn = get_conn()
-        try:
-            m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id.strip(),)).fetchone()
+    eff_repo = req_repo
+    eff_base = (body.base_commit or "").strip()
+    conn = get_conn()
+    try:
+        eff_mid = (body.machine_id or "").strip()
+        if req_cv_id:
+            cv = conn.execute("SELECT * FROM component_versions WHERE id = ?", (req_cv_id,)).fetchone()
+            if not cv:
+                raise HTTPException(status_code=404, detail=f"未找到组件版本：{req_cv_id}")
+            if not eff_repo and "component_version_id" not in inspect.signature(inspect_git_repo).parameters:
+                eff_repo = (cv["artifact_path"] or "").strip()
+                if not eff_mid and (cv["artifact_machine_id"] or "").strip():
+                    eff_mid = cv["artifact_machine_id"].strip()
+                if not eff_base and (cv["base_commit"] or "").strip():
+                    eff_base = cv["base_commit"].strip()
+        if eff_mid:
+            m = conn.execute("SELECT * FROM machines WHERE id = ?", (eff_mid,)).fetchone()
             if not m:
                 raise HTTPException(status_code=404, detail="目标算力机不存在")
             _assert_machine_not_forbidden(m, "演化 Git 仓库检查")
             m_dict = dict(m)
-        finally:
-            conn.close()
-    res = inspect_git_repo(body.repo_path, machine=m_dict, base_commit=body.base_commit)
+    finally:
+        conn.close()
+    res = _call_evolution_fn(
+        inspect_git_repo,
+        eff_repo,
+        machine=m_dict,
+        base_commit=eff_base,
+        component_version_id=req_cv_id,
+    )
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error") or "仓库检查失败")
     return res
@@ -4696,12 +5290,37 @@ def api_create_evolution_export(body: EvolutionExportCreate) -> dict[str, Any]:
                 "请先完成评测验证并在「人工验收台」签核批准后，绑定该验证报告再执行代码导出或推送。",
             ),
         )
+    req_repo = (body.repo_path or "").strip()
+    req_cv_id = (body.component_version_id or "").strip()
+    if not req_repo and not req_cv_id:
+        raise HTTPException(
+            status_code=400,
+            detail=_three_part_msg(
+                "拒绝导出演化代码成果",
+                "未提供演化仓库路径（repo_path）且未选择组件演化版本（component_version_id）",
+                "请选择已固化的组件演化版本或填写演化工作区 Git 仓库路径后再执行导出。",
+            ),
+        )
 
+    eff_repo = req_repo
+    eff_mid = (body.machine_id or "").strip()
+    eff_base = (body.base_commit or "").strip()
     conn = get_conn()
     try:
         m_dict = None
-        if body.machine_id.strip():
-            m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id.strip(),)).fetchone()
+        if req_cv_id:
+            cv = conn.execute("SELECT * FROM component_versions WHERE id = ?", (req_cv_id,)).fetchone()
+            if not cv:
+                raise HTTPException(status_code=404, detail=f"未找到组件版本：{req_cv_id}")
+            target_fn = push_evolution_branch_online if body.export_mode == "online_push" else create_offline_export_bundle
+            if not eff_repo and "component_version_id" not in inspect.signature(target_fn).parameters:
+                eff_repo = (cv["artifact_path"] or "").strip()
+                if not eff_mid and (cv["artifact_machine_id"] or "").strip():
+                    eff_mid = cv["artifact_machine_id"].strip()
+                if not eff_base and (cv["base_commit"] or "").strip():
+                    eff_base = cv["base_commit"].strip()
+        if eff_mid:
+            m = conn.execute("SELECT * FROM machines WHERE id = ?", (eff_mid,)).fetchone()
             if not m:
                 raise HTTPException(status_code=404, detail="目标算力机不存在")
             _assert_machine_not_forbidden(m, "演化代码成果导出")
@@ -4740,24 +5359,28 @@ def api_create_evolution_export(body: EvolutionExportCreate) -> dict[str, Any]:
 
     ex_id = _new_id("exp")
     if body.export_mode == "online_push":
-        ok, res, err = push_evolution_branch_online(
+        ok, res, err = _call_evolution_fn(
+            push_evolution_branch_online,
             export_id=ex_id,
             component=body.component,
-            repo_path=body.repo_path,
-            base_commit=body.base_commit,
+            repo_path=eff_repo,
+            base_commit=eff_base,
             remote_url=body.remote_url,
             target_branch=body.target_branch,
             machine=m_dict,
+            component_version_id=req_cv_id,
         )
     else:
-        ok, res, err = create_offline_export_bundle(
+        ok, res, err = _call_evolution_fn(
+            create_offline_export_bundle,
             export_id=ex_id,
             component=body.component,
-            repo_path=body.repo_path,
-            base_commit=body.base_commit,
+            repo_path=eff_repo,
+            base_commit=eff_base,
             export_mode=body.export_mode,
             machine=m_dict,
             receipt_row=rcp_dict,
+            component_version_id=req_cv_id,
         )
 
     if not ok or not res.get("privacy_ok"):
@@ -4775,31 +5398,58 @@ def api_create_evolution_export(body: EvolutionExportCreate) -> dict[str, Any]:
 
     now = utc_now()
     status = "pushed" if body.export_mode == "online_push" else "ready"
+    eff_camp_id = (body.campaign_id or "").strip() or (rcp_dict.get("campaign_id") or "").strip()
+    persisted_repo_path = str(res.get("repoPath") or eff_repo or f"version:{req_cv_id}")
     conn = get_conn()
     try:
-        conn.execute(
-            """
-            INSERT INTO evolution_exports
-            (id, name, component, component_version_id, machine_id, repo_path,
-             base_commit, head_commit, branch_name, commit_count, export_mode,
-             receipt_id, privacy_ok, privacy_report, bundle_path, bundle_size_bytes,
-             bundle_sha256, remote_url, pushed_ref, status, diff_stat, commits_json,
-             merge_guide, created_by, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                ex_id, body.name.strip(), body.component, body.component_version_id.strip(),
-                body.machine_id.strip(), body.repo_path.strip(),
-                res.get("baseCommit") or "", res.get("headCommit") or "", res.get("branch") or "",
-                int(res.get("commitCount") or 0), body.export_mode,
-                body.receipt_id.strip(), 1 if res.get("privacy_ok") else 0, res.get("privacy_report") or "",
-                res.get("bundle_path") or "", int(res.get("bundle_size_bytes") or 0),
-                res.get("bundle_sha256") or "", res.get("remote_url") or body.remote_url.strip(),
-                res.get("pushed_ref") or "", status, res.get("diffStat") or "",
-                json.dumps(res.get("commits") or [], ensure_ascii=False),
-                res.get("merge_guide") or "", body.created_by.strip(), now, now,
-            ),
-        )
+        if _table_has_column(conn, "evolution_exports", "campaign_id"):
+            conn.execute(
+                """
+                INSERT INTO evolution_exports
+                (id, name, component, component_version_id, campaign_id, machine_id, repo_path,
+                 base_commit, head_commit, branch_name, commit_count, export_mode,
+                 receipt_id, privacy_ok, privacy_report, bundle_path, bundle_size_bytes,
+                 bundle_sha256, remote_url, pushed_ref, status, diff_stat, commits_json,
+                 merge_guide, created_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ex_id, body.name.strip(), body.component, req_cv_id, eff_camp_id,
+                    eff_mid, persisted_repo_path,
+                    res.get("baseCommit") or "", res.get("headCommit") or "", res.get("branch") or "",
+                    int(res.get("commitCount") or 0), body.export_mode,
+                    rid, 1 if res.get("privacy_ok") else 0, res.get("privacy_report") or "",
+                    res.get("bundle_path") or "", int(res.get("bundle_size_bytes") or 0),
+                    res.get("bundle_sha256") or "", res.get("remote_url") or body.remote_url.strip(),
+                    res.get("pushed_ref") or "", status, res.get("diffStat") or "",
+                    json.dumps(res.get("commits") or [], ensure_ascii=False),
+                    res.get("merge_guide") or "", body.created_by.strip(), now, now,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO evolution_exports
+                (id, name, component, component_version_id, machine_id, repo_path,
+                 base_commit, head_commit, branch_name, commit_count, export_mode,
+                 receipt_id, privacy_ok, privacy_report, bundle_path, bundle_size_bytes,
+                 bundle_sha256, remote_url, pushed_ref, status, diff_stat, commits_json,
+                 merge_guide, created_by, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ex_id, body.name.strip(), body.component, req_cv_id,
+                    eff_mid, persisted_repo_path,
+                    res.get("baseCommit") or "", res.get("headCommit") or "", res.get("branch") or "",
+                    int(res.get("commitCount") or 0), body.export_mode,
+                    rid, 1 if res.get("privacy_ok") else 0, res.get("privacy_report") or "",
+                    res.get("bundle_path") or "", int(res.get("bundle_size_bytes") or 0),
+                    res.get("bundle_sha256") or "", res.get("remote_url") or body.remote_url.strip(),
+                    res.get("pushed_ref") or "", status, res.get("diffStat") or "",
+                    json.dumps(res.get("commits") or [], ensure_ascii=False),
+                    res.get("merge_guide") or "", body.created_by.strip(), now, now,
+                ),
+            )
         conn.commit()
         row = conn.execute(
             """
@@ -4898,6 +5548,7 @@ def create_campaign(body: CampaignCreate) -> dict[str, Any]:
         w = conn.execute("SELECT * FROM model_weights WHERE id = ?", (body.weight_id,)).fetchone()
         if not w:
             raise HTTPException(status_code=404, detail="目标模型权重不存在")
+        _assert_weight_on_machine(w, m)
         _validate_external_kv_cache_guardrail(
             m,
             external_cache_type=body.external_cache_type,
@@ -4905,33 +5556,65 @@ def create_campaign(body: CampaignCreate) -> dict[str, Any]:
             external_cache_gb=body.external_cache_gb,
             offload_config=body.offload_config,
         )
-        conn.execute(
-            """
-            INSERT INTO optimization_campaigns
-            (id, name, status, trigger_source, machine_id, weight_id, base_image_id,
-             xengine_version_id, evalith_version_id, evolith_version_id,
-             target_gpu_count, gpu_indices, parallel_strategy, target_context_len,
-             kv_pool_gb, kv_cache_dtype, external_cache_type, external_cache_path,
-             external_cache_gb, external_cache_bw_gbps, offload_config_json, sizing_config_json, target_concurrency,
-             slo_ttft_ms, slo_tpot_ms, slo_throughput_tps, charter_notes,
-             competitor_baselines_json, evo_repo_path, evo_branch, created_at, updated_at)
-            VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                cid, body.name.strip(), body.trigger_source, body.machine_id, body.weight_id,
-                body.base_image_id.strip(), body.xengine_version_id.strip(),
-                body.evalith_version_id.strip(), body.evolith_version_id.strip(),
-                body.target_gpu_count or 1, body.gpu_indices.strip(), body.parallel_strategy or "TP",
-                body.target_context_len or 32768, body.kv_pool_gb, body.kv_cache_dtype or "auto",
-                body.external_cache_type, body.external_cache_path.strip(),
-                body.external_cache_gb, body.external_cache_bw_gbps,
-                json.dumps(body.offload_config or {}, ensure_ascii=False),
-                json.dumps(body.sizing_config or {}, ensure_ascii=False), body.target_concurrency or 16,
-                body.slo_ttft_ms, body.slo_tpot_ms, body.slo_throughput_tps,
-                body.charter_notes.strip(), json.dumps(competitors, ensure_ascii=False),
-                body.evo_repo_path.strip(), body.evo_branch.strip(), now, now,
-            ),
-        )
+        has_def_suite_col = _table_has_column(conn, "optimization_campaigns", "default_suite_id")
+        eff_gpu_indices = body.gpu_indices.strip() or "0"
+        if has_def_suite_col:
+            conn.execute(
+                """
+                INSERT INTO optimization_campaigns
+                (id, name, status, trigger_source, machine_id, weight_id, base_image_id,
+                 xengine_version_id, evalith_version_id, evolith_version_id, default_suite_id,
+                 target_gpu_count, gpu_indices, parallel_strategy, target_context_len,
+                 kv_pool_gb, kv_cache_dtype, external_cache_type, external_cache_path,
+                 external_cache_gb, external_cache_bw_gbps, offload_config_json, sizing_config_json, target_concurrency,
+                 slo_ttft_ms, slo_tpot_ms, slo_throughput_tps, charter_notes,
+                 competitor_baselines_json, evo_repo_path, evo_branch, created_at, updated_at)
+                VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid, body.name.strip(), body.trigger_source, body.machine_id, body.weight_id,
+                    body.base_image_id.strip(), body.xengine_version_id.strip(),
+                    body.evalith_version_id.strip(), body.evolith_version_id.strip(),
+                    body.default_suite_id.strip(),
+                    body.target_gpu_count or 1, eff_gpu_indices, body.parallel_strategy or "TP",
+                    body.target_context_len or 32768, body.kv_pool_gb, body.kv_cache_dtype or "auto",
+                    body.external_cache_type, body.external_cache_path.strip(),
+                    body.external_cache_gb, body.external_cache_bw_gbps,
+                    json.dumps(body.offload_config or {}, ensure_ascii=False),
+                    json.dumps(body.sizing_config or {}, ensure_ascii=False), body.target_concurrency or 16,
+                    body.slo_ttft_ms, body.slo_tpot_ms, body.slo_throughput_tps,
+                    body.charter_notes.strip(), json.dumps(competitors, ensure_ascii=False),
+                    body.evo_repo_path.strip(), body.evo_branch.strip(), now, now,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO optimization_campaigns
+                (id, name, status, trigger_source, machine_id, weight_id, base_image_id,
+                 xengine_version_id, evalith_version_id, evolith_version_id,
+                 target_gpu_count, gpu_indices, parallel_strategy, target_context_len,
+                 kv_pool_gb, kv_cache_dtype, external_cache_type, external_cache_path,
+                 external_cache_gb, external_cache_bw_gbps, offload_config_json, sizing_config_json, target_concurrency,
+                 slo_ttft_ms, slo_tpot_ms, slo_throughput_tps, charter_notes,
+                 competitor_baselines_json, evo_repo_path, evo_branch, created_at, updated_at)
+                VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid, body.name.strip(), body.trigger_source, body.machine_id, body.weight_id,
+                    body.base_image_id.strip(), body.xengine_version_id.strip(),
+                    body.evalith_version_id.strip(), body.evolith_version_id.strip(),
+                    body.target_gpu_count or 1, eff_gpu_indices, body.parallel_strategy or "TP",
+                    body.target_context_len or 32768, body.kv_pool_gb, body.kv_cache_dtype or "auto",
+                    body.external_cache_type, body.external_cache_path.strip(),
+                    body.external_cache_gb, body.external_cache_bw_gbps,
+                    json.dumps(body.offload_config or {}, ensure_ascii=False),
+                    json.dumps(body.sizing_config or {}, ensure_ascii=False), body.target_concurrency or 16,
+                    body.slo_ttft_ms, body.slo_tpot_ms, body.slo_throughput_tps,
+                    body.charter_notes.strip(), json.dumps(competitors, ensure_ascii=False),
+                    body.evo_repo_path.strip(), body.evo_branch.strip(), now, now,
+                ),
+            )
         conn.commit()
         camps = _load_campaigns(conn)
         return next(c for c in camps if c["id"] == cid)
@@ -4942,7 +5625,7 @@ def create_campaign(body: CampaignCreate) -> dict[str, Any]:
 @app.put("/api/campaigns/{campaign_id}")
 def update_campaign(campaign_id: str, body: CampaignUpdate) -> dict[str, Any]:
     now = utc_now()
-    updates = body.model_dump(exclude_none=True)
+    raw_updates = body.model_dump(exclude_unset=True)
     conn = get_conn()
     try:
         ex = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
@@ -4950,9 +5633,65 @@ def update_campaign(campaign_id: str, body: CampaignUpdate) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="未找到优化项目")
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (ex["machine_id"],)).fetchone()
         if m:
-            eff_ext_type = updates.get("external_cache_type", ex["external_cache_type"])
-            eff_ext_path = updates.get("external_cache_path", ex["external_cache_path"])
-            eff_ext_gb = updates.get("external_cache_gb", ex["external_cache_gb"])
+            _assert_machine_not_forbidden(m, "优化项目配置更新")
+
+        nullable_real_cols = {
+            "slo_ttft_ms",
+            "slo_tpot_ms",
+            "slo_throughput_tps",
+            "kv_pool_gb",
+            "external_cache_gb",
+            "external_cache_bw_gbps",
+        }
+        not_null_defaults: dict[str, Any] = {
+            "name": ex["name"],
+            "status": ex["status"] or "active",
+            "target_gpu_count": ex["target_gpu_count"] or 1,
+            "gpu_indices": ex["gpu_indices"] or "0",
+            "parallel_strategy": ex["parallel_strategy"] or "TP",
+            "target_context_len": ex["target_context_len"] or 32768,
+            "kv_cache_dtype": ex["kv_cache_dtype"] or "auto",
+            "external_cache_type": "none",
+            "external_cache_path": "",
+            "target_concurrency": ex["target_concurrency"] or 16,
+            "charter_notes": "",
+            "baseline_receipt_id": "",
+            "best_receipt_id": "",
+            "evo_repo_path": "",
+            "evo_branch": "",
+            "evo_base_commit": "",
+            "base_image_id": "",
+            "xengine_version_id": "",
+            "evalith_version_id": "",
+            "evolith_version_id": "",
+            "default_suite_id": "",
+        }
+        updates: dict[str, Any] = {}
+        for k, v in raw_updates.items():
+            if k in ("offload_config", "sizing_config"):
+                updates[k] = v if isinstance(v, dict) else {}
+            elif k in nullable_real_cols:
+                updates[k] = float(v) if v is not None else None
+            elif k in ("target_gpu_count", "target_context_len", "target_concurrency"):
+                if v is None or int(v) <= 0:
+                    updates[k] = int(not_null_defaults[k])
+                else:
+                    updates[k] = int(v)
+            elif k in ("parallel_strategy", "kv_cache_dtype", "name", "status"):
+                s_val = str(v).strip() if v is not None else ""
+                updates[k] = s_val if s_val else not_null_defaults[k]
+            elif k == "gpu_indices":
+                s_val = str(v).strip() if v is not None else ""
+                updates[k] = s_val if s_val else (ex["gpu_indices"] or "0")
+            elif k in not_null_defaults:
+                updates[k] = str(v).strip() if v is not None else not_null_defaults[k]
+            else:
+                updates[k] = v
+
+        if m:
+            eff_ext_type = updates["external_cache_type"] if "external_cache_type" in updates else ex["external_cache_type"]
+            eff_ext_path = updates["external_cache_path"] if "external_cache_path" in updates else ex["external_cache_path"]
+            eff_ext_gb = updates["external_cache_gb"] if "external_cache_gb" in updates else ex["external_cache_gb"]
             if "offload_config" in updates:
                 eff_offload = updates["offload_config"] or {}
             else:
@@ -4967,6 +5706,18 @@ def update_campaign(campaign_id: str, body: CampaignUpdate) -> dict[str, Any]:
                 external_cache_gb=eff_ext_gb,
                 offload_config=eff_offload,
             )
+
+        if ex["status"] == "milestone_signed":
+            constraint_changed = any(
+                (ck in updates and updates[ck] != ex[ck])
+                for ck in ("target_gpu_count", "target_context_len", "target_concurrency", "kv_cache_dtype")
+            )
+            if constraint_changed and updates.get("status") != "archived":
+                updates["status"] = "active"
+
+        if "default_suite_id" in updates and not _table_has_column(conn, "optimization_campaigns", "default_suite_id"):
+            updates.pop("default_suite_id", None)
+
         if updates:
             if "offload_config" in updates:
                 updates["offload_config_json"] = json.dumps(updates.pop("offload_config") or {}, ensure_ascii=False)
@@ -4975,6 +5726,7 @@ def update_campaign(campaign_id: str, body: CampaignUpdate) -> dict[str, Any]:
             updates["updated_at"] = now
             cols = ", ".join(f"{k} = ?" for k in updates.keys())
             conn.execute(f"UPDATE optimization_campaigns SET {cols} WHERE id = ?", (*updates.values(), campaign_id))
+            _recompute_campaign_roofline_in_tx(conn, campaign_id, now)
             conn.commit()
         camps = _load_campaigns(conn)
         return next(c for c in camps if c["id"] == campaign_id)
@@ -5001,6 +5753,20 @@ def _cascade_delete_tasks(conn: sqlite3.Connection, task_ids: list[str], *, chec
                     "无法删除包含活跃执行任务的记录",
                     f"存在正在排队或运行中的流水线任务（{'、'.join(running_tasks[:3])}）",
                     "请先中止上述任务并等待其释放资源后再执行删除。",
+                ),
+            )
+        active_d0_rows = conn.execute(
+            f"SELECT id, status FROM day0_runs WHERE task_id IN ({placeholders}) AND status IN ('queued', 'running')",
+            uniq,
+        ).fetchall()
+        if active_d0_rows:
+            d0_desc = "、".join(f"{r['id']} ({r['status']})" for r in active_d0_rows[:3])
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    "无法删除关联活跃 AI 编码 Agent 的任务记录",
+                    f"关联的 Day-0 / 性能优化 Agent 正在排队或运行中（{d0_desc}）",
+                    "请先暂停或中止上述 Agent 运行记录，确认其退出活跃态后再执行删除。",
                 ),
             )
         sbx_ids = [r["sandbox_id"] for r in rows if r["sandbox_id"]]
@@ -5052,8 +5818,13 @@ def delete_campaign(campaign_id: str) -> dict[str, Any]:
             (campaign_id, *round_ids),
         ).fetchall()
         stats = _cascade_delete_tasks(conn, [r["id"] for r in task_rows], check_active=True)
-        # Preserve archived receipts, detach campaign/round reference
+        # Preserve archived receipts & custom suites, detach campaign/round reference
         conn.execute("UPDATE receipts SET campaign_id = '', round_id = '' WHERE campaign_id = ?", (campaign_id,))
+        conn.execute("UPDATE custom_evalith_suites SET campaign_id = '' WHERE campaign_id = ?", (campaign_id,))
+        if _table_has_column(conn, "releases", "campaign_id"):
+            conn.execute("UPDATE releases SET campaign_id = '' WHERE campaign_id = ?", (campaign_id,))
+        if _table_has_column(conn, "evolution_exports", "campaign_id"):
+            conn.execute("UPDATE evolution_exports SET campaign_id = '' WHERE campaign_id = ?", (campaign_id,))
         conn.execute("DELETE FROM optimization_campaigns WHERE id = ?", (campaign_id,))
         conn.commit()
         return {"deleted": True, "id": campaign_id, **stats}
@@ -5287,6 +6058,7 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
         w = conn.execute("SELECT * FROM model_weights WHERE id = ?", (body.weight_id,)).fetchone()
         if not w:
             raise HTTPException(status_code=404, detail="目标模型权重不存在")
+        _assert_weight_on_machine(w, m)
 
         if req_sb_id and not is_preflight:
             sb_ref = conn.execute("SELECT * FROM sandboxes WHERE id = ?", (req_sb_id,)).fetchone()
@@ -5306,6 +6078,15 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                         f"受管沙箱「{sb_ref['name']}」跨节点复用被拦截",
                         f"该沙箱运行在节点 {sb_ref['machine_id']}，与当前任务所选节点 {body.machine_id} 不属于同一同源算力机",
                         "请将任务目标节点与复用沙箱保持一致，或清空沙箱绑定改用自动拉起沙箱。",
+                    ),
+                )
+            if sb_ref["weight_id"] != body.weight_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail=_three_part_msg(
+                        f"受管沙箱「{sb_ref['name']}」跨模型权重复用被拦截",
+                        f"该沙箱加载的模型权重为 {sb_ref['weight_id']}（{sb_ref['served_model_name']}），与本次任务指定的模型权重 {body.weight_id} 不一致，复用将导致评测结果串台",
+                        "请选择挂载相同模型权重的受管沙箱，或清空沙箱绑定由任务自动拉起对应模型沙箱。",
                     ),
                 )
             if sb_ref["status"] != "running":
@@ -5339,6 +6120,28 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                     ocfg = json.loads(camp.get("offload_config_json") or "{}")
                     if ocfg:
                         merged_launch.setdefault("offload_config", ocfg)
+                except Exception:
+                    pass
+                try:
+                    scfg = json.loads(camp.get("sizing_config_json") or "{}")
+                    if isinstance(scfg, dict) and scfg:
+                        if isinstance(merged_launch.get("sizing_config"), dict):
+                            merged_launch["sizing_config"] = {
+                                **scfg,
+                                **{k: v for k, v in merged_launch["sizing_config"].items() if v is not None},
+                            }
+                        else:
+                            merged_launch["sizing_config"] = scfg
+                        if (
+                            scfg.get("enable_prefix_caching") is False
+                            and "enable_prefix_caching" not in (body.launch_config or {})
+                        ):
+                            merged_launch["enable_prefix_caching"] = False
+                        elif (
+                            scfg.get("enable_prefix_caching") is True
+                            and "enable_prefix_caching" not in (body.launch_config or {})
+                        ):
+                            merged_launch["enable_prefix_caching"] = True
                 except Exception:
                     pass
                 if not baseline_id and camp.get("baseline_receipt_id"):
@@ -5740,10 +6543,30 @@ def update_custom_suite(suite_id: str, body: CustomSuiteIn) -> dict[str, Any]:
 def delete_custom_suite(suite_id: str) -> dict[str, Any]:
     conn = get_conn()
     try:
-        cur = conn.execute("DELETE FROM custom_evalith_suites WHERE id = ?", (suite_id,))
-        conn.commit()
-        if cur.rowcount == 0:
+        exists = conn.execute("SELECT id, name FROM custom_evalith_suites WHERE id = ?", (suite_id,)).fetchone()
+        if not exists:
             raise HTTPException(status_code=404, detail=f"未找到自定义评测套件 `{suite_id}`（内置套件不可删除）")
+        active_tasks = conn.execute(
+            "SELECT id, name, status FROM pipeline_tasks WHERE suite_id = ? AND status IN ('queued', 'running')",
+            (suite_id,),
+        ).fetchall()
+        if active_tasks:
+            tk_desc = "、".join(f"「{r['name']}」({r['id']})" for r in active_tasks[:3])
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"无法删除自定义评测套件 `{suite_id}`",
+                    f"当前仍有正在排队或运行中的流水线任务引用该套件：{tk_desc}",
+                    "请先等待相关评测任务执行完成或手动取消任务后再删除该套件。",
+                ),
+            )
+        if _table_has_column(conn, "optimization_campaigns", "default_suite_id"):
+            conn.execute(
+                "UPDATE optimization_campaigns SET default_suite_id = '', updated_at = ? WHERE default_suite_id = ?",
+                (utc_now(), suite_id),
+            )
+        conn.execute("DELETE FROM custom_evalith_suites WHERE id = ?", (suite_id,))
+        conn.commit()
         return {"deleted": True, "id": suite_id}
     finally:
         conn.close()
@@ -5998,6 +6821,33 @@ def api_pause_day0_run(run_id: str) -> dict[str, Any]:
 
 @app.post("/api/day0-runs/{run_id}/resume")
 def api_resume_day0_run(run_id: str, body: Day0ResumeIn) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        r_row = conn.execute("SELECT * FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+        if not r_row:
+            raise HTTPException(status_code=404, detail=f"未找到 Agent 运行记录：{run_id}")
+        if r_row["status"] not in ("queued", "running") and (r_row["task_id"] or "").strip():
+            t_row = conn.execute("SELECT * FROM pipeline_tasks WHERE id = ?", (r_row["task_id"],)).fetchone()
+            if t_row:
+                m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (t_row["machine_id"],)).fetchone()
+                if m_row:
+                    _assert_machine_not_forbidden(m_row, "Day-0 Agent 恢复续跑")
+                    needs_slot = (
+                        not (t_row["result_receipt_id"] or "").strip()
+                        and not _is_preflight_only_task(t_row["task_mode"], t_row["only_preflight"])
+                        and not (t_row["sandbox_endpoint"] or "").strip()
+                    )
+                    if needs_slot:
+                        _check_l1_gpu_slot_conflict(
+                            conn,
+                            dict(m_row),
+                            (t_row["gpu_indices"] or "0").strip() or "0",
+                            exempt_sandbox_id=(t_row["sandbox_id"] or "").strip(),
+                            exempt_task_id=t_row["id"],
+                        )
+    finally:
+        conn.close()
+
     try:
         return resume_day0_run(
             run_id=run_id,
@@ -6138,13 +6988,17 @@ def api_promote_day0_run(run_id: str) -> dict[str, Any]:
     except ValueError as exc:
         msg = str(exc)
         raise HTTPException(status_code=404 if "未找到" in msg else 400, detail=msg) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     ver_row = prom["version"]
     task_d = prom.get("task") or {}
     task_id = (task_d.get("id") or "").strip()
     auto_continued = False
+    slot_busy = False
+    slot_conflict_detail = ""
 
-    if task_id and not (task_d.get("result_receipt_id") or "").strip() and task_d.get("status") not in ("queued", "running"):
+    if task_id and not (task_d.get("result_receipt_id") or "").strip() and task_d.get("status") not in ("queued", "running", "cancelled"):
         mode = _canonical_mode(task_d.get("task_mode") or "onboarding_baseline", int(task_d.get("only_preflight") or 0))
         if mode == "deploy_preflight":
             now = utc_now()
@@ -6163,19 +7017,84 @@ def api_promote_day0_run(run_id: str) -> dict[str, Any]:
                     """,
                     (f"Day-0 适配通过（已更新至 {ver_row['name']}）", now, now, task_id),
                 )
+                if (task_d.get("round_id") or "").strip():
+                    conn.execute(
+                        "UPDATE campaign_rounds SET decision = 'kept', updated_at = ? WHERE id = ? AND decision = 'running'",
+                        (now, task_d["round_id"]),
+                    )
                 conn.commit()
             finally:
                 conn.close()
         else:
-            auto_continued = continue_pipeline_after_day0(task_id, run_id, ver_row)
+            conn = get_conn()
+            try:
+                m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (task_d["machine_id"],)).fetchone()
+                if m_row:
+                    _assert_machine_not_forbidden(m_row, "Day-0 固化后沙箱部署接续")
+                    if not (task_d.get("sandbox_endpoint") or "").strip():
+                        try:
+                            _check_l1_gpu_slot_conflict(
+                                conn,
+                                dict(m_row),
+                                (task_d.get("gpu_indices") or "0").strip() or "0",
+                                exempt_sandbox_id=(task_d.get("sandbox_id") or "").strip(),
+                                exempt_task_id=task_id,
+                            )
+                        except HTTPException as exc_slot:
+                            if exc_slot.status_code == 409:
+                                slot_busy = True
+                                slot_conflict_detail = str(exc_slot.detail)
+                                now_b = utc_now()
+                                conn.execute(
+                                    """
+                                    UPDATE pipeline_tasks
+                                    SET status = 'failed',
+                                        current_step = 'Day-0 适配已通过 · 目标卡槽暂被占用，空闲后点击部署即可立基线',
+                                        error_message = ?,
+                                        xengine_version_id = ?,
+                                        finished_at = ?,
+                                        updated_at = ?
+                                    WHERE id = ?
+                                    """,
+                                    (slot_conflict_detail, ver_row["id"], now_b, now_b, task_id),
+                                )
+                                if (task_d.get("round_id") or "").strip():
+                                    conn.execute(
+                                        "UPDATE campaign_rounds SET decision = 'planned', updated_at = ? WHERE id = ? AND decision NOT IN ('promoted', 'awaiting_review')",
+                                        (now_b, task_d["round_id"]),
+                                    )
+                                conn.commit()
+                            else:
+                                raise
+            finally:
+                conn.close()
 
-    return {
+            if not slot_busy:
+                auto_continued = continue_pipeline_after_day0(task_id, run_id, ver_row)
+                if not auto_continued:
+                    conn_chk = get_conn()
+                    try:
+                        t_chk = conn_chk.execute(
+                            "SELECT current_step, error_message FROM pipeline_tasks WHERE id = ?",
+                            (task_id,),
+                        ).fetchone()
+                        if t_chk and "目标卡槽暂被占用" in (t_chk["current_step"] or ""):
+                            slot_busy = True
+                            slot_conflict_detail = t_chk["error_message"] or ""
+                    finally:
+                        conn_chk.close()
+
+    res_out: dict[str, Any] = {
         "ok": True,
         "version": ver_row,
         "taskId": task_id,
         "autoContinued": auto_continued,
+        "slotBusy": slot_busy,
         "taskPreset": prom["taskPreset"],
     }
+    if slot_conflict_detail:
+        res_out["slotConflictDetail"] = slot_conflict_detail
+    return res_out
 
 
 # ── Static Frontend Hosting (Zero-Build Native ES Modules: enforce ETag revalidation to prevent stale sub-imports) ──

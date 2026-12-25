@@ -22,11 +22,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from .agent_events import cancel_agent_run
 from .day0_agent import trigger_day0_run
 from .db import get_conn, utc_now
 from .local_catalog import load_cached_local_catalog
 from .prober import _run_remote_or_local
 from .sandbox import (
+    check_gpus_available,
     compute_expiry_utc,
     ensure_evalith_python,
     get_work_root,
@@ -131,13 +133,34 @@ def cancel_pipeline_task(task_id: str) -> bool:
         ev.set()
     _append_log(task_id, "收到人工取消指令，正在终止后续步骤…", status="cancelled")
 
-    # Immediately stop any temporary managed sandbox auto-created by this task to guarantee zero leaked GPU locks
+    # Immediately stop any temporary managed sandbox auto-created by this task & cancel active day0_runs
     sb_to_stop: dict[str, Any] | None = None
     machine_to_stop: dict[str, Any] | None = None
+    cancelled_d0_ids: list[str] = []
     with _SANDBOX_MAP_LOCK:
         tracked_sb_id = _TASK_CREATED_SANDBOXES.get(task_id, "")
     conn = get_conn()
     try:
+        now_c = utc_now()
+        d0_rows = conn.execute(
+            "SELECT id FROM day0_runs WHERE task_id = ? AND status IN ('queued', 'running')",
+            (task_id,),
+        ).fetchall()
+        for dr in d0_rows:
+            cancelled_d0_ids.append(dr["id"])
+            cancel_agent_run(dr["id"], task_id=task_id)
+        if cancelled_d0_ids:
+            conn.execute(
+                """
+                UPDATE day0_runs
+                SET status = 'cancelled',
+                    error_message = CASE WHEN error_message = '' THEN '关联流水线任务已被人工取消' ELSE error_message END,
+                    finished_at = COALESCE(finished_at, ?),
+                    updated_at = ?
+                WHERE task_id = ? AND status IN ('queued', 'running')
+                """,
+                (now_c, now_c, task_id),
+            )
         t_row = conn.execute(
             "SELECT id, machine_id, sandbox_id, round_id FROM pipeline_tasks WHERE id = ?",
             (task_id,),
@@ -154,13 +177,19 @@ def cancel_pipeline_task(task_id: str) -> bool:
                         m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (sb_row["machine_id"],)).fetchone()
                         machine_to_stop = dict(m_row) if m_row else None
             if (t_row["round_id"] or "").strip():
+                rd_row = conn.execute("SELECT receipt_id FROM campaign_rounds WHERE id = ?", (t_row["round_id"],)).fetchone()
+                rd_rcp = (rd_row["receipt_id"] or "").strip() if rd_row else ""
+                has_rcp = bool(rd_rcp and conn.execute("SELECT 1 FROM receipts WHERE id = ?", (rd_rcp,)).fetchone())
                 conn.execute(
-                    "UPDATE campaign_rounds SET decision = 'rejected', updated_at = ? WHERE id = ? AND decision = 'running'",
-                    (utc_now(), t_row["round_id"]),
+                    "UPDATE campaign_rounds SET decision = ?, updated_at = ? WHERE id = ? AND decision = 'running'",
+                    ("kept" if has_rcp else "rejected", now_c, t_row["round_id"]),
                 )
-                conn.commit()
+        conn.commit()
     finally:
         conn.close()
+
+    if cancelled_d0_ids:
+        _append_log(task_id, f"已同步取消关联 AI Agent 运行记录：{', '.join(cancelled_d0_ids)}")
 
     if sb_to_stop:
         if machine_to_stop:
@@ -188,16 +217,158 @@ def start_pipeline_task(task_id: str) -> None:
     t.start()
 
 
+def _find_l1_slot_conflicts_for_task(
+    conn,
+    machine: dict[str, Any] | None,
+    task_id: str,
+    gpu_indices: str,
+    exempt_sandbox_id: str = "",
+) -> list[str]:
+    if not machine:
+        return []
+    total_gpus = infer_machine_gpu_count(machine)
+    req_slots = parse_gpu_slot_set(gpu_indices, total_gpus=total_gpus)
+    if not req_slots:
+        return []
+    mid = machine["id"]
+    exempt_sb = (exempt_sandbox_id or "").strip()
+    conflicts: list[str] = []
+
+    for sb in conn.execute(
+        "SELECT id, name, gpu_indices, status FROM sandboxes WHERE machine_id = ? AND status IN ('starting', 'running')",
+        (mid,),
+    ).fetchall():
+        if exempt_sb and sb["id"] == exempt_sb:
+            continue
+        sb_slots = parse_gpu_slot_set(sb["gpu_indices"], total_gpus=total_gpus)
+        if req_slots & sb_slots:
+            conflicts.append(f"受管沙箱「{sb['name']}」({sb['id']}，卡槽 {sb['gpu_indices']})")
+
+    for tk in conn.execute(
+        """
+        SELECT id, name, task_mode, gpu_indices, sandbox_id, only_preflight, status
+        FROM pipeline_tasks
+        WHERE machine_id = ? AND id != ? AND status IN ('queued', 'running')
+        """,
+        (mid, task_id),
+    ).fetchall():
+        if _canonical_mode(tk["task_mode"], int(tk["only_preflight"] or 0)) == "deploy_preflight":
+            continue
+        if exempt_sb and (tk["sandbox_id"] or "").strip() == exempt_sb:
+            continue
+        tk_slots = parse_gpu_slot_set(tk["gpu_indices"], total_gpus=total_gpus)
+        if req_slots & tk_slots:
+            conflicts.append(f"流水线任务「{tk['name']}」({tk['id']}，卡槽 {tk['gpu_indices']})")
+
+    return conflicts
+
+
+def _park_task_on_busy_slot(
+    conn,
+    task_id: str,
+    round_id: str,
+    ver_id: str,
+    conflict_reason: str,
+    now: str,
+) -> None:
+    step_msg = "Day-0 适配已通过 · 目标卡槽暂被占用，空闲后点击部署即可立基线"
+    conn.execute(
+        """
+        UPDATE pipeline_tasks
+        SET status = 'failed',
+            current_step = ?,
+            error_message = ?,
+            xengine_version_id = CASE WHEN ? != '' THEN ? ELSE xengine_version_id END,
+            finished_at = ?,
+            updated_at = ?
+        WHERE id = ?
+        """,
+        (step_msg, conflict_reason, ver_id, ver_id, now, now, task_id),
+    )
+    if round_id:
+        conn.execute(
+            "UPDATE campaign_rounds SET decision = 'planned', updated_at = ? WHERE id = ? AND decision NOT IN ('promoted', 'awaiting_review')",
+            (now, round_id),
+        )
+    conn.commit()
+
+
 def continue_pipeline_after_day0(task_id: str, run_id: str, ver_row: dict[str, Any]) -> bool:
     """Seamlessly resume a preflight-paused pipeline task right after Day-0 Agent passes L0–L2 gates."""
     if not task_id or task_id in _CANCEL_FLAGS:
         return False
+
+    conn = get_conn()
+    try:
+        t_row = conn.execute("SELECT * FROM pipeline_tasks WHERE id = ?", (task_id,)).fetchone()
+        if not t_row:
+            return False
+        if t_row["status"] == "cancelled" or (t_row["result_receipt_id"] or "").strip():
+            return False
+        task_snap = dict(t_row)
+        m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (task_snap["machine_id"],)).fetchone()
+        machine_d = dict(m_row) if m_row else None
+        mode = _canonical_mode(task_snap["task_mode"], int(task_snap.get("only_preflight") or 0))
+        gpu_indices = (task_snap.get("gpu_indices") or "0").strip() or "0"
+        exempt_sb = (task_snap.get("sandbox_id") or "").strip()
+        round_id = (task_snap.get("round_id") or "").strip()
+        needs_slot = mode != "deploy_preflight" and not (task_snap.get("sandbox_endpoint") or "").strip()
+
+        if needs_slot:
+            l1_conflicts = _find_l1_slot_conflicts_for_task(conn, machine_d, task_id, gpu_indices, exempt_sb)
+            if l1_conflicts:
+                reason = (
+                    f"目标卡槽 [{gpu_indices}] 在 Day-0 编码期间已被其他作业占用（{'；'.join(l1_conflicts[:3])}），"
+                    f"已安全固化新版本 {ver_row.get('name') or ver_row.get('id')}，待卡槽空闲后点击部署即可立基线。"
+                )
+                _park_task_on_busy_slot(conn, task_id, round_id, ver_row.get("id") or "", reason, utc_now())
+                conn.close()
+                conn = None
+                _append_log(task_id, f"[Day-0 卡槽保护] {reason}")
+                return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+    # L2 host physical VRAM precheck on SM120 before claiming task execution
+    if (
+        needs_slot
+        and machine_d
+        and not exempt_sb
+        and int(task_snap.get("auto_create_sandbox") if task_snap.get("auto_create_sandbox") is not None else 1)
+        and (machine_d.get("backend") or "sm120") in ("sm120", "")
+        and (machine_d.get("connection_mode") == "local" or bool((machine_d.get("ssh_host") or "").strip()))
+    ):
+        ok_l2, _, err_l2 = check_gpus_available(machine_d, gpu_indices)
+        if not ok_l2:
+            conn2 = get_conn()
+            try:
+                _park_task_on_busy_slot(conn2, task_id, round_id, ver_row.get("id") or "", err_l2, utc_now())
+            finally:
+                conn2.close()
+            _append_log(task_id, f"[Day-0 L2 显存预检拦截] {err_l2}")
+            return False
+
     now = utc_now()
     conn = get_conn()
     try:
-        t_row = conn.execute("SELECT id, round_id, result_receipt_id FROM pipeline_tasks WHERE id = ?", (task_id,)).fetchone()
-        if not t_row or (t_row["result_receipt_id"] or "").strip():
+        conn.execute("BEGIN IMMEDIATE")
+        t_row = conn.execute("SELECT * FROM pipeline_tasks WHERE id = ?", (task_id,)).fetchone()
+        if not t_row or t_row["status"] == "cancelled" or (t_row["result_receipt_id"] or "").strip():
+            conn.rollback()
             return False
+        if needs_slot:
+            l1_conflicts = _find_l1_slot_conflicts_for_task(conn, machine_d, task_id, gpu_indices, exempt_sb)
+            if l1_conflicts:
+                reason = (
+                    f"目标卡槽 [{gpu_indices}] 在 Day-0 编码期间已被其他作业占用（{'；'.join(l1_conflicts[:3])}），"
+                    f"已安全固化新版本 {ver_row.get('name') or ver_row.get('id')}，待卡槽空闲后点击部署即可立基线。"
+                )
+                _park_task_on_busy_slot(conn, task_id, round_id, ver_row.get("id") or "", reason, now)
+                conn.close()
+                conn = None
+                _append_log(task_id, f"[Day-0 卡槽保护] {reason}")
+                return False
         conn.execute(
             """
             UPDATE pipeline_tasks
@@ -216,14 +387,19 @@ def continue_pipeline_after_day0(task_id: str, run_id: str, ver_row: dict[str, A
                 task_id,
             ),
         )
-        if (t_row["round_id"] or "").strip():
+        if round_id:
             conn.execute(
                 "UPDATE campaign_rounds SET decision = 'running', updated_at = ? WHERE id = ?",
-                (now, t_row["round_id"]),
+                (now, round_id),
             )
         conn.commit()
+    except Exception:
+        if conn and conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
     _append_log(
         task_id,
@@ -279,52 +455,86 @@ def _sync_campaign_after_task(
             metrics["verdict"] = verdict_status
 
         if round_id:
-            if failed or (gates_passed is False):
-                decision = "rejected"
-            elif task.get("task_mode") in ("onboarding_baseline", "baseline_capture") and gates_passed is True:
-                decision = "promoted"
-            elif task.get("task_mode") == "iteration_smoke" and gates_passed is True:
-                decision = "kept"
-            elif receipt_id:
-                decision = "awaiting_review"
-            else:
-                decision = "kept"
-            conn.execute(
-                """
-                UPDATE campaign_rounds
-                SET receipt_id = CASE WHEN ? != '' THEN ? ELSE receipt_id END,
-                    decision = ?,
-                    metrics_snapshot_json = CASE WHEN ? != '{}' THEN ? ELSE metrics_snapshot_json END,
-                    updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    receipt_id,
-                    receipt_id,
-                    decision,
-                    json.dumps(metrics, ensure_ascii=False),
-                    json.dumps(metrics, ensure_ascii=False),
-                    now,
-                    round_id,
-                ),
-            )
+            rd_row = conn.execute("SELECT * FROM campaign_rounds WHERE id = ?", (round_id,)).fetchone()
+            preserve_candidate_round = False
+            if (
+                rd_row
+                and task.get("task_mode") == "iteration_smoke"
+                and rd_row["decision"] in ("awaiting_review", "promoted")
+            ):
+                bound_rid = (rd_row["receipt_id"] or "").strip()
+                if bound_rid:
+                    bound_rcp = conn.execute("SELECT phase_tag FROM receipts WHERE id = ?", (bound_rid,)).fetchone()
+                    if bound_rcp and (bound_rcp["phase_tag"] or "") == "candidate":
+                        preserve_candidate_round = True
 
-        # Auto-bind baseline_receipt_id on first passing baseline run
-        new_base_id = camp.get("baseline_receipt_id") or ""
-        new_best_id = camp.get("best_receipt_id") or ""
+            if not preserve_candidate_round:
+                if failed or (gates_passed is False):
+                    if not receipt_id and rd_row and (rd_row["receipt_id"] or "").strip():
+                        ex_rcp = conn.execute("SELECT 1 FROM receipts WHERE id = ?", (rd_row["receipt_id"],)).fetchone()
+                        decision = "kept" if ex_rcp else "rejected"
+                    else:
+                        decision = "rejected"
+                elif task.get("task_mode") in ("onboarding_baseline", "baseline_capture") and gates_passed is True:
+                    decision = "promoted"
+                elif task.get("task_mode") == "iteration_smoke" and gates_passed is True:
+                    decision = "kept"
+                elif receipt_id:
+                    decision = "awaiting_review"
+                else:
+                    decision = "kept"
+                conn.execute(
+                    """
+                    UPDATE campaign_rounds
+                    SET receipt_id = CASE WHEN ? != '' THEN ? ELSE receipt_id END,
+                        decision = ?,
+                        metrics_snapshot_json = CASE WHEN ? != '{}' THEN ? ELSE metrics_snapshot_json END,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        receipt_id,
+                        receipt_id,
+                        decision,
+                        json.dumps(metrics, ensure_ascii=False),
+                        json.dumps(metrics, ensure_ascii=False),
+                        now,
+                        round_id,
+                    ),
+                )
+
+        # Bind/refresh baseline_receipt_id on passing baseline run & promote best_receipt_id only on same suite_id
+        old_base_id = (camp.get("baseline_receipt_id") or "").strip()
+        new_base_id = old_base_id
+        new_best_id = (camp.get("best_receipt_id") or "").strip()
         if receipt_id and gates_passed is True:
-            if not new_base_id and task.get("task_mode") in ("onboarding_baseline", "baseline_capture"):
+            if task.get("task_mode") in ("onboarding_baseline", "baseline_capture"):
                 new_base_id = receipt_id
+                if not new_best_id or new_best_id == old_base_id:
+                    new_best_id = receipt_id
             if not new_best_id:
                 new_best_id = receipt_id
             elif new_best_id != receipt_id:
-                # Promote best if throughput improved or TPOT reduced
                 old_best_r = conn.execute("SELECT * FROM receipts WHERE id = ?", (new_best_id,)).fetchone()
-                old_m = extract_receipt_metrics(dict(old_best_r)) if old_best_r else {}
-                if (metrics.get("tpotMs") and old_m.get("tpotMs") and metrics["tpotMs"] < old_m["tpotMs"]) or (
-                    metrics.get("throughputTps") and old_m.get("throughputTps") and metrics["throughputTps"] > old_m["throughputTps"]
-                ):
+                if not old_best_r:
                     new_best_id = receipt_id
+                else:
+                    cur_suite = ((rcp or {}).get("suite_id") or "").strip()
+                    old_suite = (old_best_r["suite_id"] or "").strip()
+                    same_suite = (cur_suite == old_suite) if (cur_suite and old_suite) else (not old_suite or cur_suite == old_suite)
+                    old_m = extract_receipt_metrics(dict(old_best_r))
+                    tpot_better = bool(
+                        metrics.get("tpotMs") is not None
+                        and old_m.get("tpotMs") is not None
+                        and metrics["tpotMs"] < old_m["tpotMs"]
+                    )
+                    tps_better = bool(
+                        metrics.get("throughputTps") is not None
+                        and old_m.get("throughputTps") is not None
+                        and metrics["throughputTps"] > old_m["throughputTps"]
+                    )
+                    if same_suite and (tpot_better or tps_better):
+                        new_best_id = receipt_id
 
         # Recompute roofline with latest metrics
         m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (camp["machine_id"],)).fetchone()
@@ -383,6 +593,190 @@ def _parse_verdict_from_markdown(md_text: str) -> tuple[str, float | None]:
     return verdict, gain_pct
 
 
+def normalize_receipt_scenarios_and_metrics(
+    raw: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
+    """Normalize per-scenario P50 / concurrency / token counts / throughput and primaryMetrics (with agent_trace fallback)."""
+    raw_scenarios = raw.get("scenarios") or []
+    if isinstance(raw_scenarios, dict):
+        scenarios_in = [
+            {"scenario_id": str(k), **(v if isinstance(v, dict) else {})}
+            for k, v in raw_scenarios.items()
+        ]
+    elif isinstance(raw_scenarios, list):
+        scenarios_in = [s for s in raw_scenarios if isinstance(s, dict)]
+    else:
+        scenarios_in = []
+
+    norm_scenarios: list[dict[str, Any]] = []
+    for s in scenarios_in:
+        sc_id = s.get("scenario_id") if s.get("scenario_id") is not None else s.get("scenarioId")
+        title = s.get("title")
+        in_tok = s.get("input_tokens") if s.get("input_tokens") is not None else s.get("inputTokens")
+        if in_tok is None and s.get("avg_input_tokens") is not None:
+            try:
+                in_tok = int(round(float(s["avg_input_tokens"])))
+            except (TypeError, ValueError):
+                in_tok = None
+        out_tok = s.get("output_tokens") if s.get("output_tokens") is not None else s.get("outputTokens")
+        if out_tok is None and s.get("total_output_tokens") is not None:
+            denom = max(1, int(s.get("completed_requests") or s.get("num_requests") or 1))
+            try:
+                out_tok = int(round(float(s["total_output_tokens"]) / denom))
+            except (TypeError, ValueError):
+                out_tok = None
+        conc = s.get("concurrency") if s.get("concurrency") is not None else s.get("conc")
+        if conc is None:
+            m_c = re.search(r"(?:^|[/_ \-])c(\d+)\b", f"{sc_id or ''} {title or ''}", re.I)
+            if m_c:
+                conc = int(m_c.group(1))
+            elif s.get("num_requests") is not None:
+                try:
+                    conc = int(s["num_requests"])
+                except (TypeError, ValueError):
+                    conc = None
+        hit_ratio = s.get("prefix_hit_ratio") if s.get("prefix_hit_ratio") is not None else s.get("prefixHitRatio")
+        if hit_ratio is None and s.get("avg_cached_tokens") is not None and s.get("avg_input_tokens"):
+            try:
+                avg_in = float(s["avg_input_tokens"])
+                if avg_in > 0:
+                    hit_ratio = round(float(s["avg_cached_tokens"]) / avg_in, 4)
+            except (TypeError, ValueError):
+                hit_ratio = None
+        ttft_p50 = s.get("ttft_p50_ms") if s.get("ttft_p50_ms") is not None else s.get("ttftP50Ms")
+        tpot_p50 = s.get("tpot_p50_ms") if s.get("tpot_p50_ms") is not None else s.get("tpotP50Ms")
+        ttft_mean = s.get("ttft_mean_ms") if s.get("ttft_mean_ms") is not None else s.get("ttftMeanMs")
+        tpot_mean = s.get("tpot_mean_ms") if s.get("tpot_mean_ms") is not None else s.get("tpotMeanMs")
+        if tpot_p50 is None and tpot_mean is not None:
+            tpot_p50 = tpot_mean
+        if ttft_p50 is None and ttft_mean is not None:
+            ttft_p50 = ttft_mean
+        out_tps = s.get("output_tps") if s.get("output_tps") is not None else s.get("outputTps")
+        tput_tps = (
+            s.get("throughput_tps")
+            if s.get("throughput_tps") is not None
+            else (s.get("throughputTps") if s.get("throughputTps") is not None else out_tps)
+        )
+        itl_p99 = s.get("itl_p99_ms") if s.get("itl_p99_ms") is not None else s.get("itlP99Ms")
+        comp_rate = s.get("completion_rate") if s.get("completion_rate") is not None else s.get("completionRate")
+        norm_scenarios.append(
+            {
+                "scenarioId": sc_id,
+                "title": title,
+                "inputTokens": in_tok,
+                "outputTokens": out_tok,
+                "concurrency": conc,
+                "prefixHitRatio": hit_ratio,
+                "ttftP50Ms": ttft_p50,
+                "tpotP50Ms": tpot_p50,
+                "ttftMeanMs": ttft_mean,
+                "tpotMeanMs": tpot_mean,
+                "itlP99Ms": itl_p99,
+                "outputTps": out_tps,
+                "throughputTps": tput_tps,
+                "completionRate": comp_rate,
+            }
+        )
+
+    agent_trace = raw.get("agent_trace") if isinstance(raw.get("agent_trace"), dict) else (
+        raw.get("agentTrace") if isinstance(raw.get("agentTrace"), dict) else None
+    )
+
+    if norm_scenarios:
+        primary = next(
+            (s for s in norm_scenarios if s.get("scenarioId") == "b1_128_256"),
+            next(
+                (
+                    s for s in norm_scenarios
+                    if s.get("concurrency") == 1 or "c1" in str(s.get("scenarioId") or "").lower()
+                ),
+                norm_scenarios[0],
+            ),
+        )
+        c32 = next(
+            (
+                s for s in norm_scenarios
+                if "c32" in str(s.get("scenarioId") or "").lower() or "c16" in str(s.get("scenarioId") or "").lower()
+            ),
+            None,
+        )
+        tps_candidates = [
+            float(v)
+            for s in norm_scenarios
+            for v in (s.get("throughputTps"), s.get("outputTps"))
+            if isinstance(v, (int, float)) and v > 0
+        ]
+        peak_tps = round(max(tps_candidates), 2) if tps_candidates else None
+        hit_candidates = [
+            float(s["prefixHitRatio"])
+            for s in norm_scenarios
+            if isinstance(s.get("prefixHitRatio"), (int, float))
+        ]
+        primary_metrics = {
+            "scenarioId": primary.get("scenarioId"),
+            "ttftP50Ms": primary.get("ttftP50Ms"),
+            "tpotP50Ms": primary.get("tpotP50Ms"),
+            "ttftMeanMs": primary.get("ttftMeanMs"),
+            "tpotMeanMs": primary.get("tpotMeanMs"),
+            "outputTps": primary.get("outputTps"),
+            "throughputTps": peak_tps if peak_tps is not None else primary.get("throughputTps"),
+            "peakOutputTps": peak_tps,
+            "itlP99Ms": primary.get("itlP99Ms"),
+            "c32OutputTps": c32.get("outputTps") if c32 else None,
+            "apcHitRate": max(hit_candidates) if hit_candidates else None,
+        }
+    elif agent_trace:
+        at_ttft = (
+            agent_trace.get("ttft_p50_ms")
+            if agent_trace.get("ttft_p50_ms") is not None
+            else agent_trace.get("ttft_mean_ms")
+        )
+        at_tpot = (
+            agent_trace.get("tpot_p50_ms")
+            if agent_trace.get("tpot_p50_ms") is not None
+            else agent_trace.get("tpot_mean_ms")
+        )
+        at_tps = (
+            agent_trace.get("goodput_output_tps")
+            if agent_trace.get("goodput_output_tps") is not None
+            else (
+                agent_trace.get("output_tps")
+                if agent_trace.get("output_tps") is not None
+                else agent_trace.get("median_user_tps")
+            )
+        )
+        primary_metrics = {
+            "scenarioId": agent_trace.get("suite_id") or "agent_trace",
+            "ttftP50Ms": at_ttft,
+            "tpotP50Ms": at_tpot,
+            "ttftMeanMs": at_ttft,
+            "tpotMeanMs": at_tpot,
+            "outputTps": at_tps,
+            "throughputTps": at_tps,
+            "peakOutputTps": at_tps,
+            "itlP99Ms": agent_trace.get("ttft_p99_ms"),
+            "c32OutputTps": None,
+            "apcHitRate": agent_trace.get("prefix_cache_hit_rate"),
+        }
+    else:
+        existing_pm = raw.get("primaryMetrics") if isinstance(raw.get("primaryMetrics"), dict) else {}
+        primary_metrics = {
+            "scenarioId": existing_pm.get("scenarioId"),
+            "ttftP50Ms": existing_pm.get("ttftP50Ms") if existing_pm.get("ttftP50Ms") is not None else existing_pm.get("ttftMeanMs"),
+            "tpotP50Ms": existing_pm.get("tpotP50Ms") if existing_pm.get("tpotP50Ms") is not None else existing_pm.get("tpotMeanMs"),
+            "ttftMeanMs": existing_pm.get("ttftMeanMs"),
+            "tpotMeanMs": existing_pm.get("tpotMeanMs"),
+            "outputTps": existing_pm.get("outputTps"),
+            "throughputTps": existing_pm.get("throughputTps") if existing_pm.get("throughputTps") is not None else existing_pm.get("outputTps"),
+            "peakOutputTps": existing_pm.get("peakOutputTps") if existing_pm.get("peakOutputTps") is not None else existing_pm.get("outputTps"),
+            "itlP99Ms": existing_pm.get("itlP99Ms"),
+            "c32OutputTps": existing_pm.get("c32OutputTps"),
+            "apcHitRate": existing_pm.get("apcHitRate"),
+        }
+
+    return norm_scenarios, primary_metrics, agent_trace
+
+
 def _normalize_evalith_receipt(
     raw: dict[str, Any],
     *,
@@ -403,13 +797,11 @@ def _normalize_evalith_receipt(
 ) -> dict[str, Any]:
     fp = raw.get("fingerprint") or {}
     gates = raw.get("gates") or {}
-    scenarios = raw.get("scenarios") or []
-    primary = next((s for s in scenarios if s.get("scenario_id") == "b1_128_256"), scenarios[0] if scenarios else None)
-    c32 = next((s for s in scenarios if "c32" in (s.get("scenario_id") or "") or "c16" in (s.get("scenario_id") or "")), None)
+    norm_scenarios, primary_metrics, agent_trace = normalize_receipt_scenarios_and_metrics(raw)
     rid = str(raw.get("run_id") or fallback_id)
     xe_sha = (locked.get("xengine", {}).get("sha") or "")[:7]
     xe_ver = fp.get("version") or f"{locked.get('xengine', {}).get('name', 'xengine')}@{xe_sha or 'unknown'}"
-    return {
+    out: dict[str, Any] = {
         "id": rid,
         "schema": raw.get("schema_version") or "evalith.receipt.v1",
         "suiteId": raw.get("suite_id") or "quick_smoke",
@@ -436,26 +828,8 @@ def _normalize_evalith_receipt(
         ],
         "certificationEligible": raw.get("certification_eligible"),
         "certificationBlockReasons": raw.get("certification_block_reasons") or [],
-        "primaryMetrics": {
-            "scenarioId": primary.get("scenario_id") if primary else None,
-            "ttftMeanMs": primary.get("ttft_mean_ms") if primary else None,
-            "tpotMeanMs": primary.get("tpot_mean_ms") if primary else None,
-            "outputTps": primary.get("output_tps") if primary else None,
-            "itlP99Ms": primary.get("itl_p99_ms") if primary else None,
-            "c32OutputTps": c32.get("output_tps") if c32 else None,
-        },
-        "scenarios": [
-            {
-                "scenarioId": s.get("scenario_id"),
-                "title": s.get("title"),
-                "ttftMeanMs": s.get("ttft_mean_ms"),
-                "tpotMeanMs": s.get("tpot_mean_ms"),
-                "itlP99Ms": s.get("itl_p99_ms"),
-                "outputTps": s.get("output_tps"),
-                "completionRate": s.get("completion_rate"),
-            }
-            for s in scenarios
-        ],
+        "primaryMetrics": primary_metrics,
+        "scenarios": norm_scenarios,
         "lockedVersions": locked,
         "sandboxEndpoint": endpoint_origin,
         "sandboxId": sandbox_id,
@@ -468,6 +842,9 @@ def _normalize_evalith_receipt(
         "extraProbes": extra_probes or {},
         "sourceFile": f"task:{task_id}",
     }
+    if agent_trace:
+        out["agentTrace"] = agent_trace
+    return out
 
 
 def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
@@ -506,6 +883,29 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                     cr = conn.execute("SELECT * FROM component_versions WHERE id = ?", (task[col],)).fetchone()
                     if cr:
                         comp_rows[key] = dict(cr)
+            camp_ctx: dict[str, Any] | None = None
+            round_ctx: dict[str, Any] | None = None
+            if (task.get("campaign_id") or "").strip():
+                c_row = conn.execute(
+                    "SELECT * FROM optimization_campaigns WHERE id = ?",
+                    (task["campaign_id"],),
+                ).fetchone()
+                if c_row:
+                    camp_ctx = dict(c_row)
+            if (task.get("round_id") or "").strip():
+                r_row = conn.execute(
+                    "SELECT * FROM campaign_rounds WHERE id = ?",
+                    (task["round_id"],),
+                ).fetchone()
+                if r_row:
+                    round_ctx = dict(r_row)
+            has_promoted_task_day0 = bool(
+                conn.execute(
+                    "SELECT 1 FROM day0_runs WHERE task_id = ? AND validation_ok = 1 LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                and str(task.get("xengine_version_id") or "").startswith(("ver-day0-", "ver-opt-"))
+            )
             now = utc_now()
             work_root = get_work_root(machine)
             run_dir = f"{work_root}/runs/{task_id}"
@@ -520,6 +920,20 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         mode = _canonical_mode(task["task_mode"], int(task.get("only_preflight") or 0))
         suite_id = (task.get("suite_id") or "quick_smoke").strip()
         launch_cfg = json.loads(task.get("launch_config_json") or "{}")
+        if camp_ctx and camp_ctx.get("sizing_config_json"):
+            try:
+                camp_sc = json.loads(camp_ctx["sizing_config_json"] or "{}")
+                if isinstance(camp_sc, dict) and camp_sc:
+                    cur_sc = launch_cfg.get("sizing_config")
+                    if isinstance(cur_sc, dict):
+                        launch_cfg["sizing_config"] = {
+                            **camp_sc,
+                            **{k: v for k, v in cur_sc.items() if v is not None},
+                        }
+                    else:
+                        launch_cfg["sizing_config"] = camp_sc
+            except Exception:
+                pass
         req_slots = sorted(parse_gpu_slot_set(task.get("gpu_indices") or "0", total_gpus=infer_machine_gpu_count(machine) or 1))
         world_size = max(1, len(req_slots))
         max_ctx_cfg = int(launch_cfg.get("max_model_len") or 32768)
@@ -618,7 +1032,106 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         _append_log(task_id, f"模型权重校验通过：{weight['path']}")
 
         xengine_dir = ""
-        if comp_rows.get("xengine"):
+        synced_from_evo_repo = False
+        evo_repo_path = ((camp_ctx or {}).get("evo_repo_path") or "").strip()
+        if evo_repo_path and not has_promoted_task_day0:
+            ok_evo_dir, out_evo_dir, _ = _run_remote_or_local(
+                machine,
+                f"test -d {shlex.quote(evo_repo_path)} && echo __EVO_DIR_OK__",
+                timeout_s=10,
+            )
+            if ok_evo_dir and "__EVO_DIR_OK__" in out_evo_dir:
+                target_dir = f"{run_dir}/XEngine"
+                round_commit = ((round_ctx or {}).get("git_commit") or "").strip()
+                round_branch = ((round_ctx or {}).get("git_branch") or "").strip()
+                camp_branch = ((camp_ctx or {}).get("evo_branch") or "").strip()
+                checkout_commit = round_commit
+                checkout_branch = round_branch or camp_branch
+                _append_log(
+                    task_id,
+                    f"检测到项目演化工作区 {evo_repo_path}，正在克隆隔离副本至 {target_dir}"
+                    + (f"（目标提交/分支：{checkout_commit or checkout_branch}）" if (checkout_commit or checkout_branch) else "")
+                    + "…",
+                )
+                evo_sync_script = f"""set -e
+SRC={shlex.quote(evo_repo_path)}
+DST={shlex.quote(target_dir)}
+rm -rf "$DST"
+mkdir -p "$DST"
+tar --exclude=__pycache__ --exclude=target -cf - -C "$SRC" . | tar -xf - -C "$DST"
+if [ -d "$DST/.git" ] || [ -f "$DST/.git" ]; then
+  REQ_COMMIT={shlex.quote(checkout_commit)}
+  REQ_BRANCH={shlex.quote(checkout_branch)}
+  if [ -n "$REQ_COMMIT" ]; then
+    git -C "$DST" checkout --detach -f "$REQ_COMMIT" 2>&1
+  elif [ -n "$REQ_BRANCH" ]; then
+    CUR_BR=$(git -C "$DST" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+    if [ "$CUR_BR" != "$REQ_BRANCH" ]; then
+      git -C "$DST" checkout -f "$REQ_BRANCH" 2>&1
+    fi
+  fi
+  HEAD_SHA=$(git -C "$DST" rev-parse HEAD 2>/dev/null || echo "")
+  HEAD_BR=$(git -C "$DST" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+  echo "__EVO_HEAD_SHA__=$HEAD_SHA"
+  echo "__EVO_HEAD_BRANCH__=$HEAD_BR"
+fi
+echo "__EVO_SYNC_OK__"
+"""
+                ok_es, out_es, err_es = _run_remote_or_local(machine, evo_sync_script, timeout_s=120)
+                if not ok_es or "__EVO_SYNC_OK__" not in out_es:
+                    err = f"从演化工作区 {evo_repo_path} 检出隔离副本失败：{(err_es or out_es)[-350:]}"
+                    _append_log(task_id, f"ERROR: {err}")
+                    _finish_task(task_id, "failed", "演化工作区检出失败", err)
+                    return
+                xengine_dir = target_dir
+                synced_from_evo_repo = True
+                evo_sha = ""
+                evo_br = ""
+                for ln in out_es.splitlines():
+                    if ln.startswith("__EVO_HEAD_SHA__="):
+                        evo_sha = ln.split("=", 1)[1].strip()
+                    elif ln.startswith("__EVO_HEAD_BRANCH__="):
+                        evo_br = ln.split("=", 1)[1].strip()
+                locked["xengine"] = {
+                    **(locked.get("xengine") or {}),
+                    "name": (locked.get("xengine") or {}).get("name") or "XEngine 演化工作区",
+                    "source_type": "evo_workspace",
+                    "artifact_path": evo_repo_path,
+                    "ref": checkout_commit or checkout_branch or evo_br or "HEAD",
+                    "sha": evo_sha or (locked.get("xengine") or {}).get("sha") or "evo-local",
+                }
+                now_evo = utc_now()
+                conn_evo = get_conn()
+                try:
+                    conn_evo.execute(
+                        "UPDATE pipeline_tasks SET locked_versions_json = ?, updated_at = ? WHERE id = ?",
+                        (json.dumps(locked, ensure_ascii=False), now_evo, task_id),
+                    )
+                    if (task.get("round_id") or "").strip() and evo_sha:
+                        conn_evo.execute(
+                            """
+                            UPDATE campaign_rounds
+                            SET git_commit = ?,
+                                git_branch = CASE WHEN git_branch = '' AND ? != '' AND ? != 'HEAD' THEN ? ELSE git_branch END,
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (evo_sha, evo_br, evo_br, evo_br, now_evo, task["round_id"]),
+                        )
+                    conn_evo.commit()
+                finally:
+                    conn_evo.close()
+                _append_log(
+                    task_id,
+                    f"演化工作区隔离副本已就绪：{xengine_dir}（branch={evo_br or checkout_branch or 'detached'}, HEAD={(evo_sha or 'local')[:12]}）",
+                )
+            else:
+                _append_log(
+                    task_id,
+                    f"WARN: 项目配置的演化工作区 {evo_repo_path} 在目标机不存在，回退使用绑定组件版本同步…",
+                )
+
+        if not synced_from_evo_repo and comp_rows.get("xengine"):
             xe_info = locked["xengine"]
             ok_sync, xengine_dir, err_sync = sync_component_version(
                 machine,
@@ -959,22 +1472,30 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             _finish_task(task_id, "failed", "Evalith Python 环境未就绪", err_epy)
             return
 
-        # Push incumbent raw ReceiptV1 JSON if comparing against baseline
+        # Push incumbent raw ReceiptV1 JSON if comparing against same-suite baseline
         incumbent_remote_path = ""
         incumbent_receipt_id = ""
         if mode in ("candidate_verify", "iteration_smoke") and baseline_receipt:
-            raw_inc = (baseline_receipt.get("raw_receipt_json") or "").strip()
-            if raw_inc.startswith("{"):
-                incumbent_remote_path = f"{run_dir}/incumbent.json"
-                ok_inc, err_inc = _write_remote_file(machine, incumbent_remote_path, raw_inc)
-                if ok_inc:
-                    incumbent_receipt_id = baseline_receipt["id"]
-                    _append_log(task_id, f"已下发基线报告 {incumbent_receipt_id} 至 {incumbent_remote_path} 作为 --incumbent 对比标尺")
-                else:
-                    _append_log(task_id, f"WARN: 下发基线 JSON 失败（{err_inc}），本次仅输出单次实测报告")
-                    incumbent_remote_path = ""
+            base_suite_id = (baseline_receipt.get("suite_id") or "").strip()
+            cur_suite_id = (suite_id or task.get("suite_id") or "").strip()
+            if base_suite_id and cur_suite_id and base_suite_id != cur_suite_id:
+                _append_log(
+                    task_id,
+                    f"WARN: 基线套件与当前评测套件不同口径（基线={base_suite_id} vs 当前={cur_suite_id}），本次跳过 --incumbent 异口径比对",
+                )
             else:
-                _append_log(task_id, f"WARN: 基线报告 {baseline_receipt['id']} 缺少 raw_receipt_json 原件，跳过 --incumbent 自动对比")
+                raw_inc = (baseline_receipt.get("raw_receipt_json") or "").strip()
+                if raw_inc.startswith("{"):
+                    incumbent_remote_path = f"{run_dir}/incumbent.json"
+                    ok_inc, err_inc = _write_remote_file(machine, incumbent_remote_path, raw_inc)
+                    if ok_inc:
+                        incumbent_receipt_id = baseline_receipt["id"]
+                        _append_log(task_id, f"已下发基线报告 {incumbent_receipt_id} 至 {incumbent_remote_path} 作为 --incumbent 对比标尺")
+                    else:
+                        _append_log(task_id, f"WARN: 下发基线 JSON 失败（{err_inc}），本次仅输出单次实测报告")
+                        incumbent_remote_path = ""
+                else:
+                    _append_log(task_id, f"WARN: 基线报告 {baseline_receipt['id']} 缺少 raw_receipt_json 原件，跳过 --incumbent 自动对比")
 
         receipt_remote_path = f"{run_dir}/receipt.json"
         md_remote_path = f"{run_dir}/report.md"
@@ -1106,6 +1627,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             rid = normalized["id"]
             gp = normalized["gatesPassed"]
             auto_baseline = 1 if (mode == "baseline_capture" and gp is True) else 0
+            initial_signoff_status = "pending" if phase_tag == "candidate" else "auto_archived"
             now_imp = utc_now()
 
             conn = get_conn()
@@ -1119,7 +1641,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                      source_file, is_agent_baseline, signoff_status, payload_json, raw_receipt_json,
                      task_id, phase_tag, incumbent_receipt_id, verdict_status, weighted_tps_gain_pct,
                      markdown_report, sandbox_id, logprob_ref_json, campaign_id, round_id, imported_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                       gates_passed=excluded.gates_passed,
                       gate_case_count=excluded.gate_case_count,
@@ -1140,7 +1662,7 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                         normalized["model"], normalized["hardware"], normalized["tpSize"],
                         None if gp is None else (1 if gp else 0),
                         normalized["gateCaseCount"], normalized["gatePassedCount"],
-                        normalized["sourceFile"], auto_baseline,
+                        normalized["sourceFile"], auto_baseline, initial_signoff_status,
                         json.dumps(normalized, ensure_ascii=False), raw_rcp_text.strip(),
                         task_id, phase_tag, incumbent_receipt_id, verdict_status, gain_pct,
                         md_text, active_sandbox_id, logprob_ref_saved,
@@ -1237,6 +1759,70 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                     "任务失败、取消或提前退出，已自动回收临时受管沙箱并释放卡槽。",
                 )
         finally:
+            try:
+                conn_fin = get_conn()
+                try:
+                    active_d0_cnt = int(
+                        conn_fin.execute(
+                            "SELECT COUNT(*) FROM day0_runs WHERE task_id = ? AND status IN ('queued', 'running', 'paused')",
+                            (task_id,),
+                        ).fetchone()[0]
+                        or 0
+                    )
+                    if active_d0_cnt == 0:
+                        fin_t = conn_fin.execute(
+                            "SELECT status, task_mode, only_preflight, round_id FROM pipeline_tasks WHERE id = ?",
+                            (task_id,),
+                        ).fetchone()
+                        fin_rid = (fin_t["round_id"] or "").strip() if fin_t else ""
+                        if fin_t and fin_rid:
+                            rd_fin = conn_fin.execute(
+                                "SELECT id, decision, receipt_id, task_id FROM campaign_rounds WHERE id = ?",
+                                (fin_rid,),
+                            ).fetchone()
+                            if rd_fin and rd_fin["decision"] == "running":
+                                other_running = int(
+                                    conn_fin.execute(
+                                        """
+                                        SELECT COUNT(*) FROM pipeline_tasks
+                                        WHERE id != ?
+                                          AND (round_id = ? OR (? != '' AND id = ?))
+                                          AND status IN ('queued', 'running')
+                                        """,
+                                        (task_id, fin_rid, rd_fin["task_id"] or "", rd_fin["task_id"] or ""),
+                                    ).fetchone()[0]
+                                    or 0
+                                )
+                                if other_running == 0:
+                                    rd_rcp_id = (rd_fin["receipt_id"] or "").strip()
+                                    has_valid_rcp = bool(
+                                        rd_rcp_id
+                                        and conn_fin.execute(
+                                            "SELECT 1 FROM receipts WHERE id = ?",
+                                            (rd_rcp_id,),
+                                        ).fetchone()
+                                    )
+                                    fin_mode = _canonical_mode(fin_t["task_mode"], int(fin_t["only_preflight"] or 0))
+                                    t_st = fin_t["status"]
+                                    new_dec = ""
+                                    if fin_mode == "deploy_preflight" and t_st == "completed":
+                                        new_dec = "kept" if has_valid_rcp else "planned"
+                                    elif t_st in ("failed", "cancelled"):
+                                        new_dec = "kept" if has_valid_rcp else "rejected"
+                                    elif t_st == "awaiting_review":
+                                        new_dec = "awaiting_review"
+                                    elif t_st == "completed":
+                                        new_dec = "kept" if has_valid_rcp else "planned"
+                                    if new_dec:
+                                        conn_fin.execute(
+                                            "UPDATE campaign_rounds SET decision = ?, updated_at = ? WHERE id = ? AND decision = 'running'",
+                                            (new_dec, utc_now(), fin_rid),
+                                        )
+                                        conn_fin.commit()
+                finally:
+                    conn_fin.close()
+            except Exception:
+                pass
             with _SANDBOX_MAP_LOCK:
                 _TASK_CREATED_SANDBOXES.pop(task_id, None)
             _CANCEL_FLAGS.pop(task_id, None)

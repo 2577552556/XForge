@@ -128,6 +128,21 @@ export function renderTaskWorkspace(ctx) {
   const selectedFile = genFiles.find((f) => f.path === selectedFilePath) || null;
 
   const taskFinished = t.status === 'completed' || Boolean(t.result_receipt_id);
+  const linkedReceipt = t.result_receipt_id
+    ? (ctx.data.receipts || []).find((r) => r.id === t.result_receipt_id)
+    : null;
+  const hasNewerValidatedRun = Boolean(
+    t.result_receipt_id
+    && activeRun?.validation_ok === true
+    && activeRun?.finished_at
+    && linkedReceipt?.createdAt
+    && (
+      (Date.parse(activeRun.finished_at) && Date.parse(linkedReceipt.createdAt))
+        ? Date.parse(activeRun.finished_at) > Date.parse(linkedReceipt.createdAt)
+        : String(activeRun.finished_at) > String(linkedReceipt.createdAt)
+    ),
+  );
+  const hasCurrentReceipt = Boolean(t.result_receipt_id && !hasNewerValidatedRun);
   const isOptRoundTask = t.task_mode === 'iteration_smoke' || t.task_mode === 'candidate_verify' || activeRun?.trigger_source === 'auto_opt_round';
   const plannedNextRound = camp ? (camp.rounds || []).find((r) => r.decision === 'planned') : null;
   const nextRoundNo = camp ? (camp.rounds || []).length + 1 : 2;
@@ -139,7 +154,7 @@ export function renderTaskWorkspace(ctx) {
   );
 
   const activeRunPassed = Boolean(activeRun?.status === 'completed' && activeRun?.validation_ok === true);
-  const canPromoteContinue = Boolean(activeRunPassed && activeRun?.apply_dir && !isActive && !t.result_receipt_id);
+  const canPromoteContinue = Boolean(activeRunPassed && activeRun?.apply_dir && !isActive && !hasCurrentReceipt);
   const isDay0Adapting = anyDay0Running && (blk.isDay0 || day0Runs.length > 0);
   const isDay0Passed = !isActive && t.status === 'failed' && (blk.isDay0 || day0Runs.length > 0) && day0Runs.some((r) => r.validation_ok === true);
   const isDay0Paused = !isActive && t.status === 'failed' && (blk.isDay0 || day0Runs.length > 0) && day0Runs.some((r) => r.status === 'paused');
@@ -183,11 +198,13 @@ export function renderTaskWorkspace(ctx) {
       ? 'resume'
       : canPromoteContinue
         ? 'promote'
-        : t.result_receipt_id
-          ? 'review'
-          : (!isActive && canAiRepair && !anyDay0Running && !activeRunPassed)
-            ? 'launch_ai'
-            : '';
+        : (hasNewerValidatedRun && !isActive)
+          ? 're_eval'
+          : hasCurrentReceipt
+            ? 'review'
+            : (!isActive && canAiRepair && !anyDay0Running && !activeRunPassed)
+              ? 'launch_ai'
+              : '';
 
   let leftBodyHtml = '';
   if (wsTab === 'timeline') {
@@ -256,29 +273,37 @@ export function renderTaskWorkspace(ctx) {
               <button type="button" class="btn btn-sm btn-danger-soft" data-cancel-day0-run="${escapeHtml(activeRun.id)}">中止</button>
             </div>
           ` : activeRunPassed ? `
-            <div class="eng-soft-block flex-between flex-wrap" style="gap:10px;padding:10px 14px;border:1px solid ${isActive ? 'var(--c-primary-20)' : 'var(--c-success-border)'};background:${isActive ? 'var(--c-primary-light)' : 'var(--c-success-bg)'};">
+            <div class="eng-soft-block flex-between flex-wrap" style="gap:10px;padding:10px 14px;border:1px solid ${isActive ? 'var(--c-primary-20)' : hasNewerValidatedRun ? 'var(--c-warning-border)' : 'var(--c-success-border)'};background:${isActive ? 'var(--c-primary-light)' : hasNewerValidatedRun ? 'var(--c-warning-bg)' : 'var(--c-success-bg)'};">
               <div class="flex-col" style="gap:3px;min-width:0;">
                 <strong class="text-xs" style="color:var(--c-ink);">
                   ${isActive
                     ? `✓ ${isOptRoundTask ? 'AI 性能优化补丁' : 'Day-0 新架构适配'}已通过门控并升级至「${escapeHtml(xeDisplayName)}」，正在自动接续执行沙箱部署与真机评测…`
-                    : t.result_receipt_id
+                    : hasCurrentReceipt
                       ? `✓ ${isOptRoundTask ? 'AI 性能优化' : 'Day-0 适配'}与真机评测已全链路完成（组件版本：${escapeHtml(xeDisplayName)}）`
-                      : `✓ ${isOptRoundTask ? '优化后源码' : 'Day-0 StepRunner'} 已通过 L0–L2 真机门控，可立即升级 XEngine 版本并拉起沙箱完成验证`}
+                      : hasNewerValidatedRun
+                        ? '新代码已通过门控并固化，请发起评测生成新收据'
+                        : `✓ ${isOptRoundTask ? '优化后源码' : 'Day-0 StepRunner'} 已通过 L0–L2 真机门控，可立即升级 XEngine 版本并拉起沙箱完成验证`}
                 </strong>
                 <span class="text-xs text-muted">
                   ${isActive
                     ? `当前流水线步骤：${escapeHtml(displayStep)}（点击右侧可切换查看沙箱启动与 Evalith 实时执行日志）`
-                    : t.result_receipt_id
+                    : hasCurrentReceipt
                       ? `已产出实测验证报告 ${escapeHtml(t.result_receipt_id)}，项目指标与组件版本已同步更新。`
-                      : '系统将自动固化当前工作区为独立 XEngine 组件版本、更新项目绑定，并在目标 GPU 上继续执行沙箱部署与 Evalith 实测。'}
+                      : hasNewerValidatedRun
+                        ? `关联收据 ${escapeHtml(t.result_receipt_id)} 产出于本次新代码固化之前，请发起新一轮真机评测以生成最新验证报告。`
+                        : '系统将自动固化当前工作区为独立 XEngine 组件版本、更新项目绑定，并在目标 GPU 上继续执行沙箱部署与 Evalith 实测。'}
                 </span>
               </div>
               <div class="flex-row flex-wrap" style="gap:6px;">
                 ${isActive
                   ? `<button type="button" class="btn btn-sm btn-primary" data-ws-tab="logs">查看沙箱与评测日志 →</button>`
-                  : t.result_receipt_id
-                    ? `<button type="button" class="btn btn-sm" data-open-receipt="${escapeHtml(t.result_receipt_id)}">查看验证报告</button>`
-                    : ''}
+                  : hasNewerValidatedRun
+                    ? (!canPromoteContinue
+                      ? `<button type="button" class="btn btn-sm ${primarySlot === 're_eval' ? 'btn-primary' : ''}" data-retry-task="${escapeHtml(t.id)}">${icon('play', 13)} 发起评测生成新收据</button>`
+                      : '')
+                    : hasCurrentReceipt
+                      ? `<button type="button" class="btn btn-sm" data-open-receipt="${escapeHtml(t.result_receipt_id)}">查看验证报告</button>`
+                      : ''}
                 <button type="button" class="btn btn-sm" data-download-day0-diff="${escapeHtml(activeRun.id)}">${icon('download', 13)} 诊断 .diff</button>
                 ${!isActive ? (
                   camp
@@ -389,8 +414,8 @@ export function renderTaskWorkspace(ctx) {
           ${camp ? `<button type="button" class="choice-pill" style="padding:2px 9px;font-size:11.5px;" data-jump-campaign="${escapeHtml(camp.id)}">项目：${escapeHtml(camp.name)}</button>` : ''}
         `,
         rightHtml: `
-          ${canPromoteContinue ? `<button type="button" class="btn btn-sm ${primarySlot === 'promote' ? 'btn-primary' : ''}" data-promote-day0-run="${escapeHtml(activeRun.id)}">${icon('play', 13)} 升级版本并继续部署立基线</button>` : ''}
-          ${t.result_receipt_id ? `<button type="button" class="btn btn-sm ${primarySlot === 'review' ? 'btn-primary' : ''}" data-goto-review="${escapeHtml(t.result_receipt_id)}">${icon('review', 13)} 去人工验收台签核</button>` : ''}
+          ${canPromoteContinue ? `<button type="button" class="btn btn-sm ${primarySlot === 'promote' ? 'btn-primary' : ''}" data-promote-day0-run="${escapeHtml(activeRun.id)}">${icon('play', 13)} ${hasNewerValidatedRun ? '固化新代码并发起评测' : '升级版本并继续部署立基线'}</button>` : ''}
+          ${t.result_receipt_id ? `<button type="button" class="btn btn-sm ${primarySlot === 'review' ? 'btn-primary' : ''}" data-goto-review="${escapeHtml(t.result_receipt_id)}">${icon('review', 13)} ${hasNewerValidatedRun ? '查看旧收据' : '去人工验收台签核'}</button>` : ''}
           ${activeRun ? `<button type="button" class="btn btn-sm" data-download-day0-diff="${escapeHtml(activeRun.id)}" title="下载带未认证头声明与脱敏掩码的排障差异补丁">${icon('download', 13)} 下载诊断 .diff</button>` : ''}
           ${canAiRepair && !anyDay0Running && !isActive && wsTab !== 'timeline' ? `<button type="button" class="btn btn-sm ${primarySlot === 'launch_ai' ? 'btn-primary' : ''}" data-open-day0-retry="${escapeHtml(t.id)}">${icon('sparkles', 13)} 启动 Agent</button>` : ''}
           <button type="button" class="btn btn-sm" data-open-day0-prompt="1">提示词模板</button>

@@ -47,36 +47,125 @@ function getEligibleApprovedReceipts(ctx) {
   return (ctx.data.receipts || []).filter((r) => r.signoff?.status === 'approved' && r.gatesPassed === true);
 }
 
-export function initEvoExportSubpage(ctx) {
+export function resolveReleasePreset(ctx, opts = {}) {
   const eligible = getEligibleApprovedReceipts(ctx);
+  const campaigns = ctx.data.campaigns || [];
+  const tasks = ctx.data.tasks || [];
+  const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
+  const images = ctx.data.baseImages || [];
+  const componentVersions = ctx.data.componentVersions || [];
+
+  const wantedRcpId = opts.receiptId !== undefined ? opts.receiptId : (ctx.ui.releaseContext?.receiptId || '');
+  const wantedCampId = opts.campaignId !== undefined ? opts.campaignId : (ctx.ui.releaseContext?.campaignId || ctx.ui.activeCampaignId || '');
+
+  const rcp = (wantedRcpId ? eligible.find((r) => r.id === wantedRcpId) : null)
+    || (wantedCampId ? eligible.find((r) => (
+      (r.campaignId === wantedCampId || campaigns.some((c) => c.id === wantedCampId && (c.best_receipt_id === r.id || (c.rounds || []).some((rd) => rd.receipt_id === r.id))))
+      && r.phaseTag !== 'baseline'
+    )) : null)
+    || (wantedCampId ? eligible.find((r) => r.campaignId === wantedCampId) : null)
+    || eligible[0]
+    || null;
+
+  const camp = (rcp?.campaignId ? campaigns.find((c) => c.id === rcp.campaignId) : null)
+    || (rcp ? campaigns.find((c) => c.best_receipt_id === rcp.id || c.baseline_receipt_id === rcp.id || (c.rounds || []).some((rd) => rd.receipt_id === rcp.id)) : null)
+    || (wantedCampId ? campaigns.find((c) => c.id === wantedCampId) : null)
+    || null;
+
+  const linkedTask = (rcp?.taskId ? tasks.find((t) => t.id === rcp.taskId) : null)
+    || (rcp ? tasks.find((t) => t.result_receipt_id === rcp.id) : null);
+
+  const compKind = opts.component || 'xengine';
+  const campCompField = `${compKind}_version_id`;
+  const lockedVerId = rcp?.lockedVersions?.[compKind]?.id
+    || rcp?.locked_versions?.[compKind]?.id
+    || linkedTask?.[campCompField]
+    || linkedTask?.locked_versions?.[compKind]?.id
+    || camp?.[campCompField]
+    || '';
+  const cv = lockedVerId ? componentVersions.find((v) => v.id === lockedVerId) : null;
+
+  const machineId = camp?.machine_id || linkedTask?.machine_id || cv?.artifact_machine_id || machines[0]?.id || '';
+  const isArchiveFile = /\.(tar\.gz|tgz|zip|tar)$/i.test(cv?.artifact_path || '');
+  const repoPath = camp?.evo_repo_path || (!isArchiveFile ? (cv?.artifact_path || '') : '') || '';
+  const targetBranch = camp?.evo_branch || cv?.git_branch || '';
+  const baseCommit = cv?.base_commit || '';
+
+  const boundImg = (linkedTask?.base_image_id ? images.find((i) => i.id === linkedTask.base_image_id) : null)
+    || (camp?.base_image_id ? images.find((i) => i.id === camp.base_image_id) : null)
+    || images.find((i) => i.is_default)
+    || images[0];
+
+  return {
+    rcp,
+    camp,
+    cv,
+    campaign_id: camp?.id || rcp?.campaignId || '',
+    machine_id: machineId,
+    component_version_id: lockedVerId,
+    repo_path: repoPath,
+    target_branch: targetBranch,
+    base_commit: baseCommit,
+    base_image_uri: boundImg?.image_uri || '',
+  };
+}
+
+export function applyReceiptToReleaseSubpage(ctx, f, receiptId) {
+  if (!f) return;
+  const preset = resolveReleasePreset(ctx, { receiptId, campaignId: '', component: f.component || 'xengine' });
+  const dateSuffix = new Date().toISOString().slice(0, 10);
+  f.receipt_id = preset.rcp?.id || receiptId || '';
+  f.campaign_id = preset.campaign_id;
+  f.machine_id = preset.machine_id;
+  if (f.mode === 'evo-export') {
+    f.component_version_id = preset.component_version_id;
+    f.repo_path = preset.repo_path;
+    f.target_branch = preset.target_branch;
+    f.base_commit = preset.base_commit;
+    f.name = preset.rcp?.model
+      ? `${preset.rcp.model} · ${(f.component || 'xengine').toUpperCase()} 代码演化交付包-${dateSuffix}`
+      : `XEngine 代码演化交付包-${dateSuffix}`;
+    f.inspected = null;
+  } else if (f.mode === 'release-image') {
+    if (preset.base_image_uri) f.base_image_uri = preset.base_image_uri;
+    f.name = preset.rcp ? `${preset.rcp.model} 正式交付镜像` : f.name;
+  }
+}
+
+export function initEvoExportSubpage(ctx, opts = {}) {
+  const preset = resolveReleasePreset(ctx, { ...opts, component: opts.component || 'xengine' });
+  const dateSuffix = new Date().toISOString().slice(0, 10);
   return {
     mode: 'evo-export',
-    name: `XEngine 代码演化交付包-${new Date().toISOString().slice(0, 10)}`,
-    component: 'xengine',
-    machine_id: '',
-    repo_path: '',
-    base_commit: '',
+    name: preset.rcp?.model
+      ? `${preset.rcp.model} · XEngine 代码演化交付包-${dateSuffix}`
+      : `XEngine 代码演化交付包-${dateSuffix}`,
+    component: opts.component || 'xengine',
+    campaign_id: preset.campaign_id,
+    component_version_id: preset.component_version_id,
+    machine_id: preset.machine_id,
+    repo_path: preset.repo_path,
+    base_commit: preset.base_commit,
     export_mode: 'offline_bundle',
-    receipt_id: eligible[0]?.id || '',
+    receipt_id: preset.rcp?.id || '',
     remote_url: '',
-    target_branch: '',
+    target_branch: preset.target_branch,
     created_by: '杨家玮',
     inspected: null,
   };
 }
 
-export function initReleaseImageSubpage(ctx) {
-  const eligible = getEligibleApprovedReceipts(ctx);
-  const machines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
-  const images = ctx.data.baseImages || [];
+export function initReleaseImageSubpage(ctx, opts = {}) {
+  const preset = resolveReleasePreset(ctx, opts);
   return {
     mode: 'release-image',
-    receipt_id: eligible[0]?.id || '',
-    machine_id: machines[0]?.id || '',
+    campaign_id: preset.campaign_id,
+    receipt_id: preset.rcp?.id || '',
+    machine_id: preset.machine_id,
     tag: 'v1.7.5',
-    name: eligible[0] ? `${eligible[0].model} 正式交付镜像` : '',
+    name: preset.rcp ? `${preset.rcp.model} 正式交付镜像` : '',
     registry: 'crpi-gypmpeezce9cnlw4.cn-hangzhou.personal.cr.aliyuncs.com/xengine',
-    base_image_uri: (images.find((i) => i.is_default) || images[0])?.image_uri || '',
+    base_image_uri: preset.base_image_uri,
     published_by: '杨家玮',
   };
 }
@@ -94,6 +183,16 @@ function renderEvoExportSubpage(ctx, f) {
     sub: `${r.version} · ${r.hardware}`,
   }));
   const machineOpts = machines.map((m) => ({ value: m.id, label: `${m.name} (${m.backend})`, sub: m.ssh_host || 'local' }));
+  const isLineageForkVer = (v) => Boolean(v.parent_version_id || /^(ver-day0-|ver-opt-|ver-fork-)/.test(v.id || ''));
+  const compVerOpts = (ctx.data.componentVersions || [])
+    .filter((v) => v.component === (f.component || 'xengine'))
+    .sort((a, b) => Number(isLineageForkVer(b)) - Number(isLineageForkVer(a)))
+    .map((v) => ({
+      value: v.id,
+      label: `${isLineageForkVer(v) ? '★ ' : ''}${v.name}${v.git_branch ? ` [${v.git_branch}]` : ''}`,
+      sub: `${v.id}${(v.git_head_sha || v.resolved_sha) ? ` · ${(v.git_head_sha || v.resolved_sha).slice(0, 8)}` : ''}`,
+    }));
+  const selectedCompVer = (ctx.data.componentVersions || []).find((v) => v.id === f.component_version_id) || null;
 
   return `
     <div class="page-body">
@@ -175,6 +274,22 @@ function renderEvoExportSubpage(ctx, f) {
             </div>
             <div class="eng-section-body flex-col" style="gap:14px;">
               <div class="field-group">
+                <label class="field-label">绑定演化组件版本（可直接从 Git 谱系库一键导出 Day-0 / 多轮快照）</label>
+                ${compVerOpts.length ? renderAdaptivePills({
+                  pickerId: 'evo-export-compver',
+                  options: compVerOpts,
+                  value: f.component_version_id || '',
+                  actionAttr: 'sp-pick',
+                  actionPrefix: 'releaseSubpage:component_version_id:',
+                  mode: 'inline',
+                  pickerState: ctx.ui.pickers,
+                  allOption: { value: '', label: '不绑定版本（手动填写 Git 仓库路径）' },
+                  placeholder: '检索谱系分叉版本、Day-0 快照或分支…',
+                }) : '<div class="text-xs text-muted">当前组件暂无已登记版本，请在下方填写 Git 仓库绝对路径。</div>'}
+                ${selectedCompVer ? `<span class="field-help">已绑定谱系版本 <code class="font-mono">${escapeHtml(selectedCompVer.id)}</code>（${escapeHtml(selectedCompVer.name)}）：下方仓库路径允许留空，后端将直接从控制面谱系库导出 <code>.bundle / .patch</code>。</span>` : ''}
+              </div>
+
+              <div class="field-group">
                 <label class="field-label">演化仓库所在节点</label>
                 ${renderAdaptivePills({
                   pickerId: 'evo-export-machine',
@@ -189,9 +304,9 @@ function renderEvoExportSubpage(ctx, f) {
               </div>
 
               <div class="field-group">
-                <label class="field-label">演化 Git 仓库绝对路径 *</label>
+                <label class="field-label">演化 Git 仓库绝对路径 ${f.component_version_id ? '（已选组件版本时可留空）' : '*'}</label>
                 <div class="flex-row" style="gap:8px;">
-                  <input class="input-field font-mono" style="flex:1;" type="text" value="${escapeHtml(f.repo_path)}" placeholder="/data/xforge-work/evolution/mimo9b-opt/XEngine" data-focus-key="evo:repo_path" data-sp-form="releaseSubpage" data-sp-field="repo_path" />
+                  <input class="input-field font-mono" style="flex:1;" type="text" value="${escapeHtml(f.repo_path)}" placeholder="${f.component_version_id ? '留空自动使用所选组件版本的控制面 Git 谱系库' : '/data/xforge-work/evolution/mimo9b-opt/XEngine'}" data-focus-key="evo:repo_path" data-sp-form="releaseSubpage" data-sp-field="repo_path" />
                   <button type="button" class="btn" ${inspectBusy ? 'disabled' : ''} data-exec-inspect-evo-repo="1">${inspectBusy ? '检查中…' : '预览提交与 Diff'}</button>
                 </div>
               </div>
@@ -241,7 +356,7 @@ function renderEvoExportSubpage(ctx, f) {
                 ` : '<div class="text-xs text-muted">基线与 HEAD 之间暂无新增提交。</div>'}
                 ${info.diffStat ? `<pre class="font-mono text-xs text-subtle" style="margin:6px 0 0;white-space:pre-wrap;">${escapeHtml(info.diffStat)}</pre>` : ''}
               </div>
-            ` : `<div class="card-l3 text-xs text-muted">填入演化 Git 仓库路径后点击「预览提交与 Diff」，可在此核验即将导出的 Commit 历史与变更文件统计。</div>`}
+            ` : `<div class="card-l3 text-xs text-muted">选择绑定演化组件版本或填入演化 Git 仓库路径后点击「预览提交与 Diff」，可在此核验即将导出的 Commit 历史与变更文件统计。</div>`}
 
             <div class="card-l3 flex-col" style="gap:6px;">
               <div class="fw-600 text-xs">Fail-Closed 隐私零后门</div>
@@ -272,6 +387,16 @@ function renderReleaseImageSubpage(ctx, f) {
     sub: `${r.version} · ${r.hardware}`,
   }));
   const machineOpts = machines.map((m) => ({ value: m.id, label: `${m.name} (${m.backend})`, sub: m.ssh_host || 'local' }));
+  const isLineageForkVer = (v) => Boolean(v.parent_version_id || /^(ver-day0-|ver-opt-|ver-fork-)/.test(v.id || ''));
+  const compVerOpts = (ctx.data.componentVersions || [])
+    .filter((v) => v.component === (f.component || 'xengine'))
+    .sort((a, b) => Number(isLineageForkVer(b)) - Number(isLineageForkVer(a)))
+    .map((v) => ({
+      value: v.id,
+      label: `${isLineageForkVer(v) ? '★ ' : ''}${v.name}${v.git_branch ? ` [${v.git_branch}]` : ''}`,
+      sub: `${v.id}${(v.git_head_sha || v.resolved_sha) ? ` · ${(v.git_head_sha || v.resolved_sha).slice(0, 8)}` : ''}`,
+    }));
+  const selectedCompVer = (ctx.data.componentVersions || []).find((v) => v.id === f.component_version_id) || null;
   const imageOpts = images.map((im) => ({ value: im.image_uri, label: im.name, sub: im.image_uri }));
 
   return `

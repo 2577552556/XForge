@@ -3407,8 +3407,9 @@ def add_campaign_competitor(campaign_id: str, body: CompetitorBaselineAdd) -> di
 
 
 @app.put("/api/campaigns/{campaign_id}/competitors/{comp_id}")
-def update_campaign_competitor(campaign_id: str, comp_id: str, body: CompetitorBaselineCreate) -> dict[str, Any]:
+def update_campaign_competitor(campaign_id: str, comp_id: str, body: CompetitorBaselineAdd) -> dict[str, Any]:
     now = utc_now()
+    parsed = parse_tester_report_text(body.raw_text)
     conn = get_conn()
     try:
         ex = conn.execute("SELECT competitor_baselines_json FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
@@ -3419,19 +3420,17 @@ def update_campaign_competitor(campaign_id: str, comp_id: str, body: CompetitorB
         for item in arr:
             if item.get("id") == comp_id:
                 item.update({
-                    "source": body.source,
-                    "label": body.label.strip(),
-                    "engine": body.engine.strip(),
-                    "version": body.version.strip(),
-                    "hardware": body.hardware.strip(),
-                    "context_len": body.context_len,
-                    "concurrency": body.concurrency,
-                    "ttft_ms": body.ttft_ms,
-                    "tpot_ms": body.tpot_ms,
-                    "throughput_tps": body.throughput_tps,
-                    "apc_hit_pct": body.apc_hit_pct,
+                    "source_type": body.source_type,
+                    "title": body.title.strip(),
+                    "engine": body.engine.strip() or parsed.get("engine") or "外部引擎",
+                    "ttft_ms": body.ttft_ms if body.ttft_ms is not None else parsed.get("ttft_ms"),
+                    "tpot_ms": body.tpot_ms if body.tpot_ms is not None else parsed.get("tpot_ms"),
+                    "throughput_tps": body.throughput_tps if body.throughput_tps is not None else parsed.get("throughput_tps"),
+                    "apc_hit_rate": body.apc_hit_rate,
+                    "context_len": body.context_len if body.context_len is not None else parsed.get("context_len"),
+                    "concurrency": body.concurrency if body.concurrency is not None else parsed.get("concurrency"),
                     "notes": body.notes.strip(),
-                    "raw_text": body.raw_text.strip(),
+                    "raw_text": body.raw_text[:4000],
                     "updated_at": now,
                 })
                 found = True

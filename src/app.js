@@ -1432,10 +1432,9 @@ document.addEventListener('click', async (e) => {
       if (!f?.title?.trim()) { showToast('请填写报告标题', 'warning'); return; }
       const numOrNull = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
       const payload = {
-        source: f.source_type || 'tester_report',
-        label: f.title.trim(),
+        source_type: f.source_type || 'tester_report',
+        title: f.title.trim(),
         engine: (f.engine || '外部引擎').trim(),
-        version: (f.version || '').trim(),
         ttft_ms: numOrNull(f.ttft_ms),
         tpot_ms: numOrNull(f.tpot_ms),
         throughput_tps: numOrNull(f.throughput_tps),

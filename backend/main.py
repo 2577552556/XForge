@@ -1832,6 +1832,53 @@ def toggle_receipt_baseline(receipt_id: str, body: BaselineToggle) -> dict[str, 
         conn.close()
 
 
+class ReceiptUpdate(BaseModel):
+    engine: str | None = None
+    version: str | None = None
+    model: str | None = None
+    hardware: str | None = None
+    suite_id: str | None = None
+    phase_tag: str | None = None
+    campaign_id: str | None = None
+
+
+@app.put("/api/receipts/{receipt_id}")
+def update_receipt(receipt_id: str, body: ReceiptUpdate) -> dict[str, Any]:
+    updates = body.model_dump(exclude_none=True)
+    conn = get_conn()
+    try:
+        ex = conn.execute("SELECT id FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+        if not ex:
+            raise HTTPException(status_code=404, detail="未找到目标验证报告")
+        if updates:
+            cols = ", ".join(f"{k} = ?" for k in updates.keys())
+            conn.execute(f"UPDATE receipts SET {cols} WHERE id = ?", (*updates.values(), receipt_id))
+            conn.commit()
+        row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+        return _row_to_receipt(row)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/receipts/{receipt_id}")
+def delete_receipt(receipt_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        ex = conn.execute("SELECT id FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+        if not ex:
+            raise HTTPException(status_code=404, detail="未找到目标验证报告")
+        # Clear references from campaigns / rounds / tasks cleanly
+        conn.execute("UPDATE optimization_campaigns SET baseline_receipt_id = '' WHERE baseline_receipt_id = ?", (receipt_id,))
+        conn.execute("UPDATE optimization_campaigns SET best_receipt_id = '' WHERE best_receipt_id = ?", (receipt_id,))
+        conn.execute("UPDATE campaign_rounds SET receipt_id = '' WHERE receipt_id = ?", (receipt_id,))
+        conn.execute("UPDATE pipeline_tasks SET result_receipt_id = '' WHERE result_receipt_id = ?", (receipt_id,))
+        conn.execute("DELETE FROM receipts WHERE id = ?", (receipt_id,))
+        conn.commit()
+        return {"deleted": True, "id": receipt_id}
+    finally:
+        conn.close()
+
+
 # ── 9. Issues CRUD ──
 
 @app.post("/api/issues")
@@ -3293,7 +3340,7 @@ def update_campaign(campaign_id: str, body: CampaignUpdate) -> dict[str, Any]:
     try:
         ex = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
         if not ex:
-            raise HTTPException(status_code=404, detail="未找到优化战役")
+            raise HTTPException(status_code=404, detail="未找到优化项目")
         if updates:
             if "offload_config" in updates:
                 updates["offload_config_json"] = json.dumps(updates.pop("offload_config") or {}, ensure_ascii=False)
@@ -3316,7 +3363,7 @@ def delete_campaign(campaign_id: str) -> dict[str, Any]:
         cur = conn.execute("DELETE FROM optimization_campaigns WHERE id = ?", (campaign_id,))
         conn.commit()
         if cur.rowcount == 0:
-            raise HTTPException(status_code=404, detail="未找到优化战役")
+            raise HTTPException(status_code=404, detail="未找到优化项目")
         return {"deleted": True, "id": campaign_id}
     finally:
         conn.close()
@@ -3345,11 +3392,54 @@ def add_campaign_competitor(campaign_id: str, body: CompetitorBaselineAdd) -> di
     try:
         ex = conn.execute("SELECT competitor_baselines_json FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
         if not ex:
-            raise HTTPException(status_code=404, detail="未找到优化战役")
+            raise HTTPException(status_code=404, detail="未找到优化项目")
         arr = json.loads(ex["competitor_baselines_json"] or "[]")
         arr.append(item)
         conn.execute(
             "UPDATE optimization_campaigns SET competitor_baselines_json = ?, status = 'active', updated_at = ? WHERE id = ?",
+            (json.dumps(arr, ensure_ascii=False), now, campaign_id),
+        )
+        conn.commit()
+        camps = _load_campaigns(conn)
+        return next(c for c in camps if c["id"] == campaign_id)
+    finally:
+        conn.close()
+
+
+@app.put("/api/campaigns/{campaign_id}/competitors/{comp_id}")
+def update_campaign_competitor(campaign_id: str, comp_id: str, body: CompetitorBaselineCreate) -> dict[str, Any]:
+    now = utc_now()
+    conn = get_conn()
+    try:
+        ex = conn.execute("SELECT competitor_baselines_json FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
+        if not ex:
+            raise HTTPException(status_code=404, detail="未找到优化项目")
+        arr = json.loads(ex["competitor_baselines_json"] or "[]")
+        found = False
+        for item in arr:
+            if item.get("id") == comp_id:
+                item.update({
+                    "source": body.source,
+                    "label": body.label.strip(),
+                    "engine": body.engine.strip(),
+                    "version": body.version.strip(),
+                    "hardware": body.hardware.strip(),
+                    "context_len": body.context_len,
+                    "concurrency": body.concurrency,
+                    "ttft_ms": body.ttft_ms,
+                    "tpot_ms": body.tpot_ms,
+                    "throughput_tps": body.throughput_tps,
+                    "apc_hit_pct": body.apc_hit_pct,
+                    "notes": body.notes.strip(),
+                    "raw_text": body.raw_text.strip(),
+                    "updated_at": now,
+                })
+                found = True
+                break
+        if not found:
+            raise HTTPException(status_code=404, detail="未找到该对标报告")
+        conn.execute(
+            "UPDATE optimization_campaigns SET competitor_baselines_json = ?, updated_at = ? WHERE id = ?",
             (json.dumps(arr, ensure_ascii=False), now, campaign_id),
         )
         conn.commit()
@@ -3366,7 +3456,7 @@ def delete_campaign_competitor(campaign_id: str, comp_id: str) -> dict[str, Any]
     try:
         ex = conn.execute("SELECT competitor_baselines_json FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
         if not ex:
-            raise HTTPException(status_code=404, detail="未找到优化战役")
+            raise HTTPException(status_code=404, detail="未找到优化项目")
         arr = [x for x in json.loads(ex["competitor_baselines_json"] or "[]") if x.get("id") != comp_id]
         conn.execute(
             "UPDATE optimization_campaigns SET competitor_baselines_json = ?, updated_at = ? WHERE id = ?",
@@ -3387,7 +3477,7 @@ def create_campaign_round(campaign_id: str, body: CampaignRoundCreate) -> dict[s
     try:
         ex = conn.execute("SELECT id FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
         if not ex:
-            raise HTTPException(status_code=404, detail="未找到优化战役")
+            raise HTTPException(status_code=404, detail="未找到优化项目")
         max_no = conn.execute("SELECT COALESCE(MAX(round_no), 0) FROM campaign_rounds WHERE campaign_id = ?", (campaign_id,)).fetchone()[0]
         conn.execute(
             """
@@ -3429,6 +3519,20 @@ def update_campaign_round(campaign_id: str, round_id: str, body: CampaignRoundUp
             cols = ", ".join(f"{k} = ?" for k in updates.keys())
             conn.execute(f"UPDATE campaign_rounds SET {cols} WHERE id = ?", (*updates.values(), round_id))
             conn.commit()
+        camps = _load_campaigns(conn)
+        return next(c for c in camps if c["id"] == campaign_id)
+    finally:
+        conn.close()
+
+
+@app.delete("/api/campaigns/{campaign_id}/rounds/{round_id}")
+def delete_campaign_round(campaign_id: str, round_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        cur = conn.execute("DELETE FROM campaign_rounds WHERE id = ? AND campaign_id = ?", (round_id, campaign_id))
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="未找到优化轮次")
         camps = _load_campaigns(conn)
         return next(c for c in camps if c["id"] == campaign_id)
     finally:

@@ -470,7 +470,7 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-pick-sizing-tier],[data-pick-sizing],[data-toggle-sizing],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-submit-campaign],[data-open-competitor-form],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-open-suite-form],[data-suite-template],[data-suite-pick],[data-suite-toggle-gate],[data-suite-add-gate],[data-suite-remove-gate],[data-suite-cgate-pick],[data-suite-add-scenario],[data-suite-remove-scenario],[data-suite-sc-pick],[data-suite-toggle-agent-trace],[data-submit-suite],[data-delete-suite],[data-use-suite-for-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-close-task-workspace],[data-ws-tab],[data-ws-ev-filter],[data-select-ws-day0],[data-ws-pick-file],[data-ws-open-file],[data-select-day0-attempt],[data-promote-day0-run],[data-pause-day0-run],[data-resume-day0-run],[data-resume-cfg-effort],[data-resume-cfg-ctx],[data-resume-cfg-steps],[data-cancel-day0-run],[data-send-day0-steer],[data-open-day0-retry],[data-pick-day0-model],[data-pick-day0-cfg],[data-role-pick-primary],[data-role-pick-fallback],[data-role-pick-cfg],[data-day0-quick-feedback],[data-day0-rerender-prompt],[data-submit-day0-retry],[data-open-day0-prompt],[data-submit-day0-prompt],[data-jump-day0-round],[data-jump-task-issue],[data-retry-task],[data-jump-campaign],[data-jump-components],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-select-review],[data-signoff-approve],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
+  const el = e.target.closest('[data-nav],[data-reload-all],[data-refresh-local-catalog],[data-close-overlay],[data-drawer-tab],[data-copy],[data-compute-tab],[data-mf-backend],[data-open-machine-form],[data-open-machine-detail],[data-submit-machine],[data-probe-machine],[data-probe-storage],[data-pick-mount],[data-toggle-offload],[data-set-offload-val],[data-pick-tier-mount],[data-pick-sizing-tier],[data-pick-sizing],[data-toggle-sizing],[data-wf-status],[data-open-weight-form],[data-open-weight-detail],[data-submit-weight],[data-inspect-weight],[data-open-scan-weights],[data-exec-scan-weights],[data-import-scanned-weight],[data-ai-tab],[data-open-provider-form],[data-open-provider-preset],[data-apply-provider-preset],[data-submit-provider],[data-test-provider],[data-open-discover-models],[data-reload-discover-models],[data-discover-select-all],[data-discover-clear],[data-submit-import-models],[data-open-aimodel-form],[data-submit-aimodel],[data-toggle-aimodel],[data-test-aimodel],[data-test-all-aimodels],[data-comp-tab],[data-comp-kind-filter],[data-open-comp-form],[data-submit-comp],[data-resolve-comp],[data-verify-comp],[data-sync-comp-local],[data-load-builtin-comps],[data-set-default-comp],[data-open-image-form],[data-submit-image],[data-set-default-img],[data-exec-check-images],[data-open-scan-images],[data-exec-scan-images],[data-submit-scan-images],[data-open-load-tar],[data-submit-load-tar],[data-open-oenv-form],[data-submit-oenv],[data-verify-oenv],[data-deploy-oenv],[data-set-default-oenv],[data-exec-readiness],[data-open-init-evo-ws],[data-submit-init-evo-ws],[data-release-tab],[data-open-evo-export-form],[data-exec-inspect-evo-repo],[data-submit-evo-export],[data-open-evo-export-detail],[data-open-campaign-form],[data-select-campaign],[data-campaign-tab],[data-submit-campaign],[data-open-competitor-form],[data-edit-competitor],[data-parse-tester-report],[data-submit-competitor],[data-delete-competitor],[data-open-round-form],[data-edit-round],[data-submit-round],[data-mark-dead-end],[data-submit-dead-end],[data-launch-campaign-task],[data-open-suite-form],[data-suite-template],[data-suite-pick],[data-suite-toggle-gate],[data-suite-add-gate],[data-suite-remove-gate],[data-suite-cgate-pick],[data-suite-add-scenario],[data-suite-remove-scenario],[data-suite-sc-pick],[data-suite-toggle-agent-trace],[data-submit-suite],[data-delete-suite],[data-use-suite-for-task],[data-pick-subform],[data-pick-task],[data-task-view],[data-tf-tab],[data-open-task-form],[data-quick-launch-task],[data-close-task-create],[data-select-task-mode],[data-toggle-task-gpu],[data-submit-task],[data-open-task-detail],[data-close-task-workspace],[data-ws-tab],[data-ws-ev-filter],[data-select-ws-day0],[data-ws-pick-file],[data-ws-open-file],[data-select-day0-attempt],[data-promote-day0-run],[data-pause-day0-run],[data-resume-day0-run],[data-resume-cfg-effort],[data-resume-cfg-ctx],[data-resume-cfg-steps],[data-cancel-day0-run],[data-send-day0-steer],[data-open-day0-retry],[data-pick-day0-model],[data-pick-day0-cfg],[data-role-pick-primary],[data-role-pick-fallback],[data-role-pick-cfg],[data-day0-quick-feedback],[data-day0-rerender-prompt],[data-submit-day0-retry],[data-open-day0-prompt],[data-submit-day0-prompt],[data-jump-day0-round],[data-jump-task-issue],[data-retry-task],[data-jump-campaign],[data-jump-components],[data-cancel-task],[data-open-sandbox-form],[data-submit-sandbox],[data-check-sandbox],[data-open-sandbox-logs],[data-confirm-stop-sandbox],[data-exec-stop-sandbox],[data-open-release-form],[data-submit-release],[data-open-release-detail],[data-confirm-publish-release],[data-exec-publish-release],[data-download-compose],[data-rf-tab],[data-rf-schema-pill],[data-rf-clear],[data-clear-report-sel],[data-open-compare],[data-compare-pair],[data-open-receipt],[data-open-receipt-edit],[data-close-receipt-edit],[data-rcp-edit-pick],[data-submit-receipt-edit],[data-batch-delete-receipts],[data-open-import-receipt],[data-submit-import-receipt],[data-toggle-baseline],[data-download-report],[data-goto-review],[data-review-filter],[data-review-right-tab],[data-pick-review-sandbox],[data-select-review],[data-signoff-approve],[data-signoff-reset],[data-record-issue],[data-send-real-chat],[data-send-preset],[data-open-issue],[data-open-issue-form],[data-close-issue-subpage],[data-issue-sp-pick],[data-submit-issue-subpage],[data-issue-status-filter],[data-quick-issue-status],[data-submit-issue],[data-export-issue-md],[data-confirm-delete],[data-exec-delete],[data-toggle-theme],[data-set-brand]');
   if (!el) return;
 
   try {
@@ -1349,9 +1349,9 @@ document.addEventListener('click', async (e) => {
         offload_config: cleanOffload,
         sizing_config: f.sizing_config || {},
         target_concurrency: numOrNull(f.target_concurrency),
-        slo_ttft_ms: null,
-        slo_tpot_ms: null,
-        slo_throughput_tps: null,
+        slo_ttft_ms: numOrNull(f.slo_ttft_ms),
+        slo_tpot_ms: numOrNull(f.slo_tpot_ms),
+        slo_throughput_tps: numOrNull(f.slo_throughput_tps),
         charter_notes: (f.charter_notes || '').trim(),
         evo_repo_path: (f.evo_repo_path || '').trim(),
         evo_branch: (f.evo_branch || '').trim(),
@@ -1396,14 +1396,46 @@ document.addEventListener('click', async (e) => {
       showToast(Object.keys(p).length ? `已自动提取 ${Object.keys(p).length} 项指标，可复核后保存` : '未识别到标准数值字段，请手动填写', Object.keys(p).length ? 'success' : 'info');
       return;
     }
+    if (el.dataset.campaignTab) {
+      ctx.ui.campaignTab = el.dataset.campaignTab;
+      renderPage();
+      return;
+    }
+    if (el.dataset.editCompetitor) {
+      const [cid, compId] = el.dataset.editCompetitor.split(':');
+      const camp = (ctx.data.campaigns || []).find((c) => c.id === cid);
+      const cb = (camp?.competitor_baselines || []).find((x) => x.id === compId);
+      if (cb) {
+        ctx.ui.competitorForm = {
+          campaignId: cid,
+          compId,
+          source_type: cb.source || cb.source_type || 'tester_report',
+          title: cb.label || cb.title || '',
+          engine: cb.engine || '',
+          version: cb.version || '',
+          ttft_ms: cb.ttft_ms ?? '',
+          tpot_ms: cb.tpot_ms ?? '',
+          throughput_tps: cb.throughput_tps ?? '',
+          context_len: cb.context_len ?? '',
+          concurrency: cb.concurrency ?? '',
+          notes: cb.notes || '',
+          raw_text: cb.raw_text || '',
+        };
+        ctx.ui.taskView = 'competitor-form';
+        ctx.ui.drawer = null;
+        renderPage();
+      }
+      return;
+    }
     if (el.dataset.submitCompetitor) {
       const f = ctx.ui.competitorForm || ctx.ui.drawer?.form;
       if (!f?.title?.trim()) { showToast('请填写报告标题', 'warning'); return; }
       const numOrNull = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
-      await api.addCampaignCompetitor(el.dataset.submitCompetitor, {
-        source_type: f.source_type || 'tester_report',
-        title: f.title.trim(),
+      const payload = {
+        source: f.source_type || 'tester_report',
+        label: f.title.trim(),
         engine: (f.engine || '外部引擎').trim(),
+        version: (f.version || '').trim(),
         ttft_ms: numOrNull(f.ttft_ms),
         tpot_ms: numOrNull(f.tpot_ms),
         throughput_tps: numOrNull(f.throughput_tps),
@@ -1411,12 +1443,18 @@ document.addEventListener('click', async (e) => {
         concurrency: numOrNull(f.concurrency),
         notes: (f.notes || '').trim(),
         raw_text: (f.raw_text || '').trim(),
-      });
+      };
+      if (f.compId) {
+        await api.updateCampaignCompetitor(el.dataset.submitCompetitor, f.compId, payload);
+      } else {
+        await api.addCampaignCompetitor(el.dataset.submitCompetitor, payload);
+      }
       ctx.ui.drawer = null;
       ctx.ui.competitorForm = null;
       ctx.ui.taskView = 'campaigns';
+      ctx.ui.campaignTab = 'benchmarks';
       await reloadBootstrap(true);
-      showToast('已添加到项目对标标尺并重算差距分析', 'success');
+      showToast(f.compId ? '已更新对标报告并重算差距分析' : '已添加到项目对标标尺并重算差距分析', 'success');
       return;
     }
     if (el.dataset.deleteCompetitor) {
@@ -1434,24 +1472,50 @@ document.addEventListener('click', async (e) => {
       else renderPage();
       return;
     }
+    if (el.dataset.editRound) {
+      const [cid, rid] = el.dataset.editRound.split(':');
+      const camp = (ctx.data.campaigns || []).find((c) => c.id === cid);
+      const rd = (camp?.rounds || []).find((x) => x.id === rid);
+      if (rd) {
+        ctx.ui.roundForm = {
+          campaignId: cid,
+          roundId: rid,
+          ladder_level: rd.ladder_level || 'L1',
+          title: rd.title || '',
+          hypothesis: rd.hypothesis || '',
+          git_branch: rd.git_branch || '',
+          git_commit: rd.git_commit || '',
+        };
+        ctx.ui.taskView = 'round-form';
+        ctx.ui.drawer = null;
+        renderPage();
+      }
+      return;
+    }
     if (el.dataset.submitRound) {
       const f = ctx.ui.roundForm || ctx.ui.drawer?.form;
       if (!f?.title?.trim()) { showToast('请填写本轮优化主题', 'warning'); return; }
       const lvl = f.ladder_level || 'L1';
       const typeMap = { Baseline: 'onboarding_baseline', L1: 'l1_config', L2: 'l2_cache_storage', L3: 'l3_kernel_runtime', L4: 'l4_algorithm', Day0: 'day0_bringup' };
-      await api.createCampaignRound(el.dataset.submitRound, {
+      const payload = {
         round_type: typeMap[lvl] || 'l1_config',
         ladder_level: lvl,
         title: f.title.trim(),
         hypothesis: (f.hypothesis || '').trim(),
         git_branch: (f.git_branch || '').trim(),
         git_commit: (f.git_commit || '').trim(),
-      });
+      };
+      if (f.roundId) {
+        await api.updateCampaignRound(el.dataset.submitRound, f.roundId, payload);
+      } else {
+        await api.createCampaignRound(el.dataset.submitRound, payload);
+      }
       ctx.ui.drawer = null;
       ctx.ui.roundForm = null;
       ctx.ui.taskView = 'campaigns';
+      ctx.ui.campaignTab = 'rounds';
       await reloadBootstrap(true);
-      showToast('已开启新一轮优化记录，可直接发起快检或正式验收', 'success');
+      showToast(f.roundId ? '已更新优化轮次记录' : '已开启新一轮优化记录', 'success');
       return;
     }
     if (el.dataset.markDeadEnd) {
@@ -2456,6 +2520,63 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
+    if (el.dataset.rfSchemaPill) {
+      ctx.ui.reportFilters.schema = el.dataset.rfSchemaPill;
+      renderPage();
+      return;
+    }
+    if (el.dataset.openReceiptEdit) {
+      const r = (ctx.data.receipts || []).find((x) => x.id === el.dataset.openReceiptEdit);
+      if (r) {
+        ctx.ui.editingReceiptForm = {
+          id: r.id,
+          engine: r.engine || '',
+          version: r.version || '',
+          model: r.model || '',
+          hardware: r.hardware || '',
+          phase_tag: r.phaseTag || '',
+        };
+        renderPage();
+      }
+      return;
+    }
+    if (el.dataset.closeReceiptEdit) {
+      ctx.ui.editingReceiptForm = null;
+      renderPage();
+      return;
+    }
+    if (el.dataset.rcpEditPick && ctx.ui.editingReceiptForm) {
+      const [k, v] = el.dataset.rcpEditPick.split(':');
+      ctx.ui.editingReceiptForm[k] = v;
+      renderPage();
+      return;
+    }
+    if (el.dataset.submitReceiptEdit && ctx.ui.editingReceiptForm) {
+      const f = ctx.ui.editingReceiptForm;
+      await api.updateReceipt(el.dataset.submitReceiptEdit, {
+        engine: (f.engine || '').trim(),
+        version: (f.version || '').trim(),
+        model: (f.model || '').trim(),
+        hardware: (f.hardware || '').trim(),
+        phase_tag: f.phase_tag || '',
+      });
+      ctx.ui.editingReceiptForm = null;
+      await reloadBootstrap(true);
+      showToast('验证报告元数据已更新', 'success');
+      return;
+    }
+    if (el.dataset.batchDeleteReceipts) {
+      const ids = [...(ctx.ui.selectedReportIds || [])];
+      if (!ids.length) return;
+      for (const id of ids) {
+        await api.deleteReceipt(id);
+      }
+      ctx.ui.selectedReportIds = [];
+      await reloadBootstrap(true);
+      showToast(`已批量删除 ${ids.length} 份验证报告`, 'success');
+      return;
+    }
+
     if (el.dataset.gotoReview) { ctx.ui.drawer = null; ctx.ui.reviewSelectedId = el.dataset.gotoReview; ctx.ui.reviewSandboxId = undefined; navigate('review'); return; }
     if (el.dataset.reviewFilter) {
       ctx.ui.reviewFilter = el.dataset.reviewFilter;
@@ -2463,12 +2584,22 @@ document.addEventListener('click', async (e) => {
       renderPage();
       return;
     }
+    if (el.dataset.reviewRightTab) {
+      ctx.ui.reviewRightTab = el.dataset.reviewRightTab;
+      renderPage();
+      return;
+    }
+    if (el.dataset.pickReviewSandbox) {
+      ctx.ui.reviewSandboxId = el.dataset.pickReviewSandbox;
+      renderPage();
+      return;
+    }
     if (el.dataset.selectReview) { ctx.ui.reviewSelectedId = el.dataset.selectReview; ctx.ui.reviewSandboxId = undefined; renderPage(); return; }
 
     if (el.dataset.signoffApprove) {
       const id = el.dataset.signoffApprove;
-      const reviewer = (document.getElementById('review-signer-input')?.value || '杨家玮').trim();
-      const note = (document.getElementById('review-feedback-box')?.value || '').trim();
+      const reviewer = '验收工程师';
+      const note = (document.getElementById('review-signoff-note')?.value || '').trim();
       const res = await api.signoffReceipt(id, { status: 'approved', reviewer, note, bind_baseline: true, stop_sandbox: true });
       ctx.ui.reviewSandboxId = undefined;
       await reloadBootstrap(true);
@@ -2477,26 +2608,32 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
+    if (el.dataset.signoffReset) {
+      const id = el.dataset.signoffReset;
+      await api.signoffReceipt(id, { status: 'pending', reviewer: '验收工程师', note: '', bind_baseline: false, stop_sandbox: false });
+      await reloadBootstrap(true);
+      showToast(`已撤销 ${id} 的签核状态，恢复为待验收`, 'success');
+      return;
+    }
+
     if (el.dataset.recordIssue) {
       const id = el.dataset.recordIssue;
       const r = ctx.data.receipts.find((x) => x.id === id);
-      const reviewer = (document.getElementById('review-signer-input')?.value || '杨家玮').trim();
-      const note = (document.getElementById('review-feedback-box')?.value || '').trim();
-      const server = document.getElementById('review-server-select')?.value || '';
-      const attachChat = document.getElementById('review-attach-chat')?.checked;
-      if (!note) { showToast('请先填写问题现象再退回建档', 'warning'); return; }
+      const reviewer = '验收工程师';
+      const note = (document.getElementById('review-signoff-note')?.value || '').trim();
+      if (!note) { showToast('请先在底部输入框填写退回原因或问题现象', 'warning'); return; }
       let fullSummary = note;
       const hist = ctx.ui.chatHistory[id] || [];
-      if (attachChat && hist.length) {
-        const snippet = hist.slice(-4).map((m) => `[${m.role === 'user' ? '人工提问' : '沙箱回复'}] ${m.text.slice(0, 320)}${m.meta ? ` (${m.meta})` : ''}`).join('\n');
+      if (hist.length) {
+        const snippet = hist.slice(-4).map((m) => `[${m.role === 'user' ? '人工提问' : '沙箱回复'}] ${(m.content || m.text || '').slice(0, 320)}${m.meta ? ` (${m.meta})` : ''}`).join('\n');
         fullSummary += `\n\n---\n### 附带人工试测上下文\n${snippet}`;
       }
       await api.signoffReceipt(id, { status: 'rejected', reviewer, note, bind_baseline: false, stop_sandbox: false });
       const created = await api.createIssue({
-        title: `[验收反馈] ${r ? `${r.model} (${r.id})` : id}: ${note.slice(0, 52)}`,
+        title: `[验收退回] ${r ? `${r.model} (${r.id})` : id}: ${note.slice(0, 52)}`,
         status: 'open',
-        stage: 'stage-eval',
-        server: server || r?.hardware || '',
+        stage: 'stage-review',
+        server: r?.hardware || '',
         receipt_id: id,
         tags: [r?.engine || 'xengine', 'human-review', 'evalith'].filter(Boolean),
         summary: fullSummary,
@@ -2509,37 +2646,33 @@ document.addEventListener('click', async (e) => {
 
     if (el.dataset.sendRealChat || el.dataset.sendPreset) {
       const isPreset = Boolean(el.dataset.sendPreset);
-      const rid = isPreset ? el.dataset.reviewId : el.dataset.sendRealChat;
+      const rid = isPreset ? (el.dataset.reviewId || ctx.ui.reviewSelectedId) : el.dataset.sendRealChat;
       const preset = isPreset ? PRESET_PROMPTS.find((p) => p.key === el.dataset.sendPreset) : null;
-      const sbxSelect = document.getElementById('review-sandbox-select');
-      const sbxId = sbxSelect?.value || '';
-      const endpoint = (document.getElementById('sandbox-endpoint-input')?.value || '').trim();
-      const model = (document.getElementById('sandbox-model-input')?.value || '').trim();
+      const runningSbxs = (ctx.data.sandboxes || []).filter((s) => s.status === 'running');
+      const sbxId = ctx.ui.reviewSandboxId || runningSbxs[0]?.id || '';
+      const sbx = runningSbxs.find((s) => s.id === sbxId);
+      const rcp = (ctx.data.receipts || []).find((x) => x.id === rid);
+      const model = sbx?.served_model_name || rcp?.model || '';
       const prompt = isPreset ? (preset?.prompt || '') : (document.getElementById('review-chat-input')?.value || '').trim();
-      if (!sbxId) {
-        ctx.ui.sandboxEndpoint = endpoint;
-        localStorage.setItem('xforge_sandbox_endpoint', endpoint);
-      }
-      ctx.ui.sandboxModel = model;
-      localStorage.setItem('xforge_sandbox_model', model);
-      if ((!sbxId && !endpoint) || !prompt) { showToast('请选择运行中的受管沙箱（或填写 Base URL）并输入提示词', 'warning'); return; }
+      if (!sbxId) { showToast('当前没有运行中的受管沙箱，请先在执行任务或受管沙箱页拉起', 'warning'); return; }
+      if (!prompt) { showToast('请输入测试提示词', 'warning'); return; }
       if (!ctx.ui.chatHistory[rid]) ctx.ui.chatHistory[rid] = [];
-      ctx.ui.chatHistory[rid].push({ role: 'user', text: isPreset ? `[预设 · ${preset.label}]\n${prompt}` : prompt });
+      ctx.ui.chatHistory[rid].push({ role: 'user', content: isPreset ? `[预设 · ${preset.label}]\n${prompt}` : prompt });
       ctx.ui.busyKey = 'sandbox';
       renderPage();
       try {
-        const res = await api.sandboxChat({
-          sandbox_id: sbxId || null,
-          endpoint: sbxId ? '' : endpoint,
-          model,
-          prompt,
-        });
-        const via = res.viaMachine ? `经 SSH(${res.viaMachine}) · ` : '';
-        const meta = `${via}真实响应 ${res.elapsedMs}ms${res.usage ? ` · prompt=${res.usage.prompt_tokens} · completion=${res.usage.completion_tokens}` : ''}`;
+        const res = await api.sandboxChat({ sandbox_id: sbxId, endpoint: '', model, prompt });
+        const via = res.viaMachine ? `经 SSH(${res.viaMachine})` : '直连';
         const replyBody = res.reasoning ? `[思考过程]\n${res.reasoning}\n\n[正式回答]\n${res.content || '(空)'}` : (res.content || '(空响应)');
-        ctx.ui.chatHistory[rid].push({ role: 'assistant', text: replyBody, meta });
+        ctx.ui.chatHistory[rid].push({
+          role: 'assistant',
+          content: replyBody,
+          latencyMs: res.elapsedMs,
+          tokens: res.usage?.completion_tokens || 0,
+          meta: via,
+        });
       } catch (err) {
-        ctx.ui.chatHistory[rid].push({ role: 'assistant', text: `调用失败：${err.message}`, meta: `后端代理报错` });
+        ctx.ui.chatHistory[rid].push({ role: 'assistant', content: `调用失败：${err.message}`, error: true, meta: '代理报错' });
       } finally {
         ctx.ui.busyKey = null;
         renderPage();
@@ -2547,9 +2680,72 @@ document.addEventListener('click', async (e) => {
       return;
     }
 
-    // 9. Issues CRUD
+    // 9. Issues CRUD (Full-width subpage + quick status filter/toggle)
+    if (el.dataset.issueStatusFilter) {
+      ctx.ui.issueStatusFilter = el.dataset.issueStatusFilter;
+      renderPage();
+      return;
+    }
+    if (el.dataset.quickIssueStatus) {
+      const [iid, nextSt] = el.dataset.quickIssueStatus.split(':');
+      const iss = (ctx.data.issues || []).find((x) => x.id === iid);
+      if (iss) {
+        await api.updateIssue(iid, {
+          title: iss.title,
+          status: nextSt,
+          stage: iss.stage || '',
+          server: iss.server || '',
+          tags: iss.tags || [],
+          summary: iss.summary || '',
+        });
+        await reloadBootstrap(true);
+        showToast(`已将 ${iid} 状态切换为 ${nextSt}`, 'success');
+      }
+      return;
+    }
     if (el.dataset.openIssue) { ctx.ui.drawer = { type: 'issue', id: el.dataset.openIssue }; renderOverlays(ctx); return; }
-    if (el.dataset.openIssueForm) { ctx.ui.drawer = { type: 'issue-form', id: el.dataset.openIssueForm }; renderOverlays(ctx); return; }
+    if (el.dataset.openIssueForm) {
+      const targetId = el.dataset.openIssueForm;
+      const existing = targetId !== 'new' ? (ctx.data.issues || []).find((x) => x.id === targetId) : null;
+      ctx.ui.issueSubpageForm = existing
+        ? {
+            id: existing.id,
+            title: existing.title || '',
+            status: existing.status || 'open',
+            stage: existing.stage || 'stage-eval',
+            server: existing.server || '',
+            tagsText: (existing.tags || []).join(', '),
+            body_md: existing.summary || '',
+          }
+        : { id: '', title: '', status: 'open', stage: 'stage-eval', server: '', tagsText: '', body_md: '' };
+      ctx.ui.drawer = null;
+      if (ctx.ui.route !== 'agent') navigate('agent');
+      else renderPage();
+      return;
+    }
+    if (el.dataset.closeIssueSubpage) {
+      ctx.ui.issueSubpageForm = null;
+      renderPage();
+      return;
+    }
+    if (el.dataset.issueSpPick && ctx.ui.issueSubpageForm) {
+      const [k, v] = el.dataset.issueSpPick.split(':');
+      ctx.ui.issueSubpageForm[k] = v;
+      renderPage();
+      return;
+    }
+    if (el.dataset.submitIssueSubpage && ctx.ui.issueSubpageForm) {
+      const f = ctx.ui.issueSubpageForm;
+      if (!f.title?.trim()) { showToast('请填写问题标题', 'warning'); return; }
+      const tags = (f.tagsText || '').split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+      const payload = { title: f.title.trim(), status: f.status || 'open', stage: f.stage || '', server: (f.server || '').trim(), tags, summary: f.body_md || '' };
+      if (el.dataset.submitIssueSubpage === 'new') await api.createIssue(payload);
+      else await api.updateIssue(el.dataset.submitIssueSubpage, payload);
+      ctx.ui.issueSubpageForm = null;
+      await reloadBootstrap(true);
+      showToast('问题单已保存', 'success');
+      return;
+    }
 
     if (el.dataset.submitIssue) {
       const f = ctx.ui.drawer?.form;
@@ -2596,7 +2792,16 @@ document.addEventListener('click', async (e) => {
       else if (kind === 'image') await api.deleteImage(id);
       else if (kind === 'offline_env') await api.deleteOfflineEnv(id);
       else if (kind === 'campaign') await api.deleteCampaign(id);
-      else if (kind === 'task') await api.deleteTask(id);
+      else if (kind === 'competitor') {
+        const [cid, compId] = String(id).split(':');
+        await api.deleteCampaignCompetitor(cid, compId);
+      } else if (kind === 'round') {
+        const [cid, rid] = String(id).split(':');
+        await api.deleteCampaignRound(cid, rid);
+      } else if (kind === 'receipt') {
+        await api.deleteReceipt(id);
+        ctx.ui.selectedReportIds = (ctx.ui.selectedReportIds || []).filter((x) => x !== id);
+      } else if (kind === 'task') await api.deleteTask(id);
       else if (kind === 'sandbox') await api.deleteSandbox(id);
       else if (kind === 'release') await api.deleteRelease(id);
       else if (kind === 'evolution_export') await api.deleteEvolutionExport(id);
@@ -2642,6 +2847,14 @@ document.addEventListener('input', (e) => {
   if (t.dataset.rfSearch) { ctx.ui.reportFilters.q = t.value; renderPage(); restoreFocus('[data-rf-search]', t.value.length); return; }
   if (t.dataset.reviewSearch) { ctx.ui.reviewQuery = t.value; renderPage(); restoreFocus('[data-review-search]', t.value.length); return; }
   if (t.dataset.issueSearch) { ctx.ui.issueQuery = t.value; renderPage(); restoreFocus('[data-issue-search]', t.value.length); return; }
+  if (t.dataset.rcpEditField && ctx.ui.editingReceiptForm) {
+    ctx.ui.editingReceiptForm[t.dataset.rcpEditField] = t.value;
+    return;
+  }
+  if (t.dataset.issueSpField && ctx.ui.issueSubpageForm) {
+    ctx.ui.issueSubpageForm[t.dataset.issueSpField] = t.value;
+    return;
+  }
   if (t.dataset.formField && ctx.ui.drawer?.form) {
     ctx.ui.drawer.form[t.dataset.formField] = t.value;
   }

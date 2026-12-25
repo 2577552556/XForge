@@ -74,6 +74,8 @@ export const api = {
 
   // 7 & 8. Receipts & Sign-off
   importReceipt: (filename, rawJson) => request('POST', '/api/receipts/import', { filename, raw_json: rawJson }),
+  updateReceipt: (id, payload) => request('PUT', `/api/receipts/${encodeURIComponent(id)}`, payload),
+  deleteReceipt: (id) => request('DELETE', `/api/receipts/${encodeURIComponent(id)}`),
   signoffReceipt: (id, payload) => request('POST', `/api/receipts/${encodeURIComponent(id)}/signoff`, payload),
   toggleBaseline: (id, isBaseline) => request('POST', `/api/receipts/${encodeURIComponent(id)}/baseline`, { is_agent_baseline: isBaseline }),
 
@@ -148,9 +150,11 @@ export const api = {
   updateCampaign: (id, payload) => request('PUT', `/api/campaigns/${encodeURIComponent(id)}`, payload),
   deleteCampaign: (id) => request('DELETE', `/api/campaigns/${encodeURIComponent(id)}`),
   addCampaignCompetitor: (id, payload) => request('POST', `/api/campaigns/${encodeURIComponent(id)}/competitors`, payload),
+  updateCampaignCompetitor: (id, compId, payload) => request('PUT', `/api/campaigns/${encodeURIComponent(id)}/competitors/${encodeURIComponent(compId)}`, payload),
   deleteCampaignCompetitor: (id, compId) => request('DELETE', `/api/campaigns/${encodeURIComponent(id)}/competitors/${encodeURIComponent(compId)}`),
   createCampaignRound: (id, payload) => request('POST', `/api/campaigns/${encodeURIComponent(id)}/rounds`, payload),
   updateCampaignRound: (id, roundId, payload) => request('PUT', `/api/campaigns/${encodeURIComponent(id)}/rounds/${encodeURIComponent(roundId)}`, payload),
+  deleteCampaignRound: (id, roundId) => request('DELETE', `/api/campaigns/${encodeURIComponent(id)}/rounds/${encodeURIComponent(roundId)}`),
 
   // Custom Evalith Evaluation Suites
   listSuites: () => request('GET', '/api/suites'),

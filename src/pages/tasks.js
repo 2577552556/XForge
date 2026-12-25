@@ -977,251 +977,256 @@ function renderCampaignOverview(ctx) {
         </div>
       </div>
 
-      <!-- 2. 硬件物理极限 (Roofline) + 原生 SVG 多轮演进趋势图 + 策略诊断 -->
-      <div class="eng-section" style="margin-bottom:16px;">
-        <div class="eng-section-head">
-          <div>
-            <h3 style="font-size:14.5px;font-weight:600;margin:0;color:var(--c-ink);">硬件物理极限（Roofline）与多轮演进趋势</h3>
-            <div class="text-xs text-muted" style="margin-top:3px;">
-              ${escapeHtml(hw.label || '未知')} × ${hw.gpuCount || 1} · 有效带宽 ${hw.effectiveBwGbps || '—'} GB/s · 有效算力 ${hw.effectiveTflops || '—'} TFLOPS · 总显存 ${hw.totalVramGb || '—'} GB${hw.specExact ? '' : '（估算）'}
+      <!-- 一屏化二级 Tab 切换（告别 2.5 屏瀑布流） -->
+      ${(() => {
+        const cTab = ctx.ui.campaignTab || 'roofline';
+        return `
+          <div class="flex-between flex-wrap" style="gap:8px;margin-bottom:12px;">
+            <div class="pill-tabs" role="tablist">
+              <button type="button" class="pill-tab ${cTab === 'roofline' ? 'active' : ''}" data-campaign-tab="roofline">
+                物理极限与演进趋势
+              </button>
+              <button type="button" class="pill-tab ${cTab === 'benchmarks' ? 'active' : ''}" data-campaign-tab="benchmarks">
+                对标标尺与测试报告 <span class="tab-count">${competitors.length}</span>
+              </button>
+              <button type="button" class="pill-tab ${cTab === 'rounds' ? 'active' : ''}" data-campaign-tab="rounds">
+                多轮迭代与回滚记录 <span class="tab-count">${rounds.length}</span>
+              </button>
             </div>
-          </div>
-          <div class="flex-row">
-            ${curM.receiptId ? statusTag(`当前最佳：${curM.receiptId.slice(0, 14)}`, 'info', false) : neutralTag('待建立首次实测基线')}
-          </div>
-        </div>
-        <div class="eng-section-body flex-col" style="gap:16px;">
-          <div class="eng-metric-grid-3">
-            <!-- Decode 带宽墙 -->
-            <div class="eng-kpi">
-              <div class="eng-kpi-label">
-                <span>Decode 显存带宽墙</span>
-                ${dec.mbuPct != null ? statusTag(`MBU ${dec.mbuPct}%`, dec.mbuPct >= 75 ? 'success' : dec.mbuPct >= 50 ? 'info' : 'warning', false) : neutralTag('待实测')}
-              </div>
-              <div class="eng-kpi-num">${dec.practicalTpotMs || '—'}<span class="eng-kpi-unit">ms 实用极限</span></div>
-              <div class="eng-kpi-sub">
-                理论 ${dec.theoryTpotMs || '—'}ms (${dec.practicalTps || '—'} tok/s) · 实测 <strong>${dec.currentTpotMs != null ? `${dec.currentTpotMs}ms` : '未测'}</strong>
-              </div>
-              ${pctBar(dec.mbuPct, (dec.mbuPct || 0) >= 75 ? 'var(--c-success)' : 'var(--c-primary)')}
-            </div>
-
-            <!-- Prefill 算力墙 -->
-            <div class="eng-kpi">
-              <div class="eng-kpi-label">
-                <span>Prefill 算力墙 (${Math.round((pre.refTokens || 8192) / 1024)}K)</span>
-                ${pre.mfuPct != null ? statusTag(`MFU ${pre.mfuPct}%`, pre.mfuPct >= 60 ? 'success' : 'info', false) : neutralTag('待实测')}
-              </div>
-              <div class="eng-kpi-num">${pre.practicalTtftMs || '—'}<span class="eng-kpi-unit">ms 实用极限</span></div>
-              <div class="eng-kpi-sub">
-                理论 ${pre.theoryTtftMs || '—'}ms · 实测 <strong>${pre.currentTtftMs != null ? `${pre.currentTtftMs}ms` : '未测'}</strong>
-                ${cap.externalApcTtftMs ? ` · APC 命中 <strong style="color:var(--c-success-ink);">~${cap.externalApcTtftMs}ms</strong>` : ''}
-              </div>
-              ${pctBar(pre.mfuPct, (pre.mfuPct || 0) >= 60 ? 'var(--c-success)' : 'var(--c-info)')}
-            </div>
-
-            <!-- 容量与并发墙 -->
-            <div class="eng-kpi">
-              <div class="eng-kpi-label">
-                <span>显存与分级 KV 容量墙</span>
-                ${cap.externalCacheEnabled ? statusTag('已启用分级扩展', 'success', false) : neutralTag('纯 HBM')}
-              </div>
-              <div class="eng-kpi-num">${cap.externalCacheEnabled ? cap.totalMaxConcurrency : (cap.hbmMaxConcurrency || 0)}<span class="eng-kpi-unit">路 @${Math.round((cap.targetContextLen || 32768) / 1024)}K</span></div>
-              <div class="eng-kpi-sub">
-                目标 ${cap.targetConcurrency} 路 · 纯 HBM 可用 ${cap.availableHbmKvGb || 0}GB (${cap.hbmMaxConcurrency || 0}路)
-              </div>
-              ${pctBar(Math.min(100, ((cap.externalCacheEnabled ? cap.totalMaxConcurrency : cap.hbmMaxConcurrency) / Math.max(1, cap.targetConcurrency)) * 100), (cap.externalCacheEnabled ? cap.totalMaxConcurrency : cap.hbmMaxConcurrency) >= cap.targetConcurrency ? 'var(--c-success)' : 'var(--c-warning)')}
+            <div class="flex-row" style="gap:6px;">
+              ${cTab === 'benchmarks' ? `<button type="button" class="btn btn-sm btn-primary" data-open-competitor-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 录入测试报告 / 竞品</button>` : ''}
+              ${cTab === 'rounds' ? `<button type="button" class="btn btn-sm btn-primary" data-open-round-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 开启第 ${nextRoundNo} 轮</button>` : ''}
             </div>
           </div>
 
-          ${renderEvolutionTrendSvg(rounds, rf, competitors)}
+          ${cTab === 'roofline' ? `
+            <div class="eng-section" style="margin-bottom:0;">
+              <div class="eng-section-head">
+                <div>
+                  <h3 style="font-size:14px;font-weight:600;margin:0;color:var(--c-ink);">硬件物理极限（Roofline）与多轮演进趋势</h3>
+                  <div class="text-xs text-muted" style="margin-top:2px;">
+                    ${escapeHtml(hw.label || '未知')} × ${hw.gpuCount || 1} · 有效带宽 ${hw.effectiveBwGbps || '—'} GB/s · 有效算力 ${hw.effectiveTflops || '—'} TFLOPS · 总显存 ${hw.totalVramGb || '—'} GB
+                  </div>
+                </div>
+                <div class="flex-row">
+                  ${curM.receiptId ? statusTag(`当前最佳：${curM.receiptId.slice(0, 14)}`, 'info', false) : neutralTag('待建立首次实测基线')}
+                </div>
+              </div>
+              <div class="eng-section-body flex-col" style="gap:12px;">
+                <div class="eng-metric-grid-3">
+                  <div class="eng-kpi">
+                    <div class="eng-kpi-label">
+                      <span>Decode 显存带宽墙</span>
+                      ${dec.mbuPct != null ? statusTag(`MBU ${dec.mbuPct}%`, dec.mbuPct >= 75 ? 'success' : dec.mbuPct >= 50 ? 'info' : 'warning', false) : neutralTag('待实测')}
+                    </div>
+                    <div class="eng-kpi-num">${dec.practicalTpotMs || '—'}<span class="eng-kpi-unit">ms 实用极限</span></div>
+                    <div class="eng-kpi-sub">
+                      理论 ${dec.theoryTpotMs || '—'}ms (${dec.practicalTps || '—'} tok/s) · 实测 <strong>${dec.currentTpotMs != null ? `${dec.currentTpotMs}ms` : '未测'}</strong>
+                    </div>
+                    ${pctBar(dec.mbuPct, (dec.mbuPct || 0) >= 75 ? 'var(--c-success)' : 'var(--c-primary)')}
+                  </div>
 
-          <!-- 逼近极限 vs 扩展极限 vs 竞品反超 -->
-          <div class="eng-metric-grid-3">
-            <div class="eng-soft-block">
-              <div class="text-xs" style="font-weight:600;color:var(--c-ink);margin-bottom:6px;">逼近当前物理极限（L1 / L3）</div>
-              <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-ink-2);line-height:1.6;">
-                ${(recs.approaching || []).map((t) => `<li>${escapeHtml(t)}</li>`).join('') || '<li>采集首次基线后自动生成诊断建议</li>'}
-              </ul>
-            </div>
-            <div class="eng-soft-block">
-              <div class="text-xs" style="font-weight:600;color:var(--c-ink);margin-bottom:6px;">扩展与突破物理极限（L2 / L4）</div>
-              <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-ink-2);line-height:1.6;">
-                ${(recs.expanding || []).map((t) => `<li>${escapeHtml(t)}</li>`).join('')}
-              </ul>
-            </div>
-            <div class="eng-soft-block">
-              <div class="text-xs" style="font-weight:600;color:var(--c-ink);margin-bottom:6px;">竞品与测试报告反超建议</div>
-              <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-ink-2);line-height:1.6;">
-                ${(recs.competitor || []).length
-                  ? recs.competitor.map((t) => `<li>${escapeHtml(t)}</li>`).join('')
-                  : '<li>点击右上角「录入测试报告」导入外部实测，自动计算逐项差距。</li>'}
-              </ul>
-            </div>
-          </div>
-        </div>
-      </div>
+                  <div class="eng-kpi">
+                    <div class="eng-kpi-label">
+                      <span>Prefill 算力墙 (${Math.round((pre.refTokens || 8192) / 1024)}K)</span>
+                      ${pre.mfuPct != null ? statusTag(`MFU ${pre.mfuPct}%`, pre.mfuPct >= 60 ? 'success' : 'info', false) : neutralTag('待实测')}
+                    </div>
+                    <div class="eng-kpi-num">${pre.practicalTtftMs || '—'}<span class="eng-kpi-unit">ms 实用极限</span></div>
+                    <div class="eng-kpi-sub">
+                      理论 ${pre.theoryTtftMs || '—'}ms · 实测 <strong>${pre.currentTtftMs != null ? `${pre.currentTtftMs}ms` : '未测'}</strong>
+                      ${cap.externalApcTtftMs ? ` · APC <strong style="color:var(--c-success-ink);">~${cap.externalApcTtftMs}ms</strong>` : ''}
+                    </div>
+                    ${pctBar(pre.mfuPct, (pre.mfuPct || 0) >= 60 ? 'var(--c-success)' : 'var(--c-info)')}
+                  </div>
 
-      <!-- 3. 外部测试报告 / 竞品基线对标表 -->
-      <div class="card-l2" style="margin-bottom:16px;">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">多维性能标尺对照（初始基线 vs 外部测试报告/竞品 vs 当前最佳 vs 物理极限）</h3>
-            <div class="card-subtitle">支持测试人员随时提交新的测试报告，驱动新一轮定向优化</div>
-          </div>
-          <button type="button" class="btn btn-sm" data-open-competitor-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 录入测试报告 / 竞品</button>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>标尺来源</th>
-                <th>引擎 / 版本</th>
-                <th>上下文 / 并发</th>
-                <th>TTFT P50</th>
-                <th>TPOT P50</th>
-                <th>峰值吞吐</th>
-                <th>说明 / 备注</th>
-                <th class="col-actions">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td>${statusTag('硬件实用极限', 'navy', false)}</td>
-                <td class="text-xs">${escapeHtml(hw.label || '—')} × ${hw.gpuCount || 1}</td>
-                <td class="font-mono text-xs">${Math.round((cap.targetContextLen || 32768) / 1024)}K · C=${cap.targetConcurrency}</td>
-                <td class="font-mono text-xs">${pre.practicalTtftMs ? `${pre.practicalTtftMs} ms` : '—'}</td>
-                <td class="font-mono text-xs">${dec.practicalTpotMs ? `${dec.practicalTpotMs} ms` : '—'}</td>
-                <td class="font-mono text-xs">单流 ${dec.practicalTps || '—'} tok/s</td>
-                <td class="text-xs text-muted">80% 带宽 / 68% 算力实用天花板</td>
-                <td class="col-actions">—</td>
-              </tr>
-              <tr>
-                <td>${statusTag('XEngine 初始基线', baseM.receiptId ? 'info' : 'neutral', false)}</td>
-                <td class="font-mono text-xs">${escapeHtml(baseM.version || '尚未采集')}</td>
-                <td class="font-mono text-xs">${Math.round((camp.target_context_len || 32768) / 1024)}K · C=${camp.target_concurrency}</td>
-                <td class="font-mono text-xs">${baseM.ttftMs != null ? `${baseM.ttftMs} ms` : '—'}</td>
-                <td class="font-mono text-xs">${baseM.tpotMs != null ? `${baseM.tpotMs} ms` : '—'}</td>
-                <td class="font-mono text-xs">${baseM.throughputTps != null ? `${baseM.throughputTps} tok/s` : '—'}</td>
-                <td class="text-xs text-muted">${baseM.receiptId ? `Run: ${escapeHtml(baseM.receiptId)}` : '请点击「① 校验并首次部署立基线」'}</td>
-                <td class="col-actions">
-                  ${baseM.receiptId
-                    ? `<button type="button" class="btn btn-sm" data-open-receipt="${escapeHtml(baseM.receiptId)}">查看报告</button>`
-                    : `<button type="button" class="btn btn-sm btn-primary" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-mode="onboarding_baseline">立即立基线</button>`}
-                </td>
-              </tr>
-              ${curM.receiptId && curM.receiptId !== baseM.receiptId ? `
-                <tr style="background:rgba(16,185,129,0.05);">
-                  <td>${statusTag('XEngine 当前最佳', 'success', false)}</td>
-                  <td class="font-mono text-xs">${escapeHtml(curM.version || 'XEngine')}</td>
-                  <td class="font-mono text-xs">${Math.round((camp.target_context_len || 32768) / 1024)}K · C=${camp.target_concurrency}</td>
-                  <td class="font-mono text-xs"><strong>${curM.ttftMs != null ? `${curM.ttftMs} ms` : '—'}</strong></td>
-                  <td class="font-mono text-xs"><strong>${curM.tpotMs != null ? `${curM.tpotMs} ms` : '—'}</strong></td>
-                  <td class="font-mono text-xs"><strong>${curM.throughputTps != null ? `${curM.throughputTps} tok/s` : '—'}</strong></td>
-                  <td class="text-xs text-muted">Run: ${escapeHtml(curM.receiptId)} · MBU ${dec.mbuPct ?? '—'}%</td>
-                  <td class="col-actions"><button type="button" class="btn btn-sm" data-open-receipt="${escapeHtml(curM.receiptId)}">查看报告</button></td>
-                </tr>
-              ` : ''}
-              ${competitors.map((cb) => `
-                <tr>
-                  <td>${cb.source_type === 'tester_report' ? statusTag('测试人员报告', 'warning', false) : neutralTag('外部竞品基线')}</td>
-                  <td class="text-xs"><strong>${escapeHtml(cb.engine || '外部引擎')}</strong><div class="text-subtle">${escapeHtml(cb.title || '')}</div></td>
-                  <td class="font-mono text-xs">${cb.context_len ? `${Math.round(cb.context_len / 1024)}K` : '—'} · C=${cb.concurrency || '—'}</td>
-                  <td class="font-mono text-xs">${cb.ttft_ms != null ? `${cb.ttft_ms} ms` : '—'}</td>
-                  <td class="font-mono text-xs">${cb.tpot_ms != null ? `${cb.tpot_ms} ms` : '—'}</td>
-                  <td class="font-mono text-xs">${cb.throughput_tps != null ? `${cb.throughput_tps} tok/s` : '—'}</td>
-                  <td class="text-xs text-muted truncate" style="max-width:200px;" title="${escapeHtml(cb.notes || cb.raw_text || '')}">${escapeHtml(cb.notes || (cb.raw_text ? cb.raw_text.slice(0, 48) : '—'))}</td>
-                  <td class="col-actions">
-                    <button type="button" class="btn btn-sm" style="color:var(--c-error);" data-delete-competitor="${escapeHtml(camp.id)}:${escapeHtml(cb.id)}">${icon('trash', 12)}</button>
-                  </td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </div>
-      </div>
+                  <div class="eng-kpi">
+                    <div class="eng-kpi-label">
+                      <span>显存与分级 KV 容量墙</span>
+                      ${cap.externalCacheEnabled ? statusTag('已启用分级扩展', 'success', false) : neutralTag('纯 HBM')}
+                    </div>
+                    <div class="eng-kpi-num">${cap.externalCacheEnabled ? cap.totalMaxConcurrency : (cap.hbmMaxConcurrency || 0)}<span class="eng-kpi-unit">路 @${Math.round((cap.targetContextLen || 32768) / 1024)}K</span></div>
+                    <div class="eng-kpi-sub">
+                      目标 ${cap.targetConcurrency} 路 · 纯 HBM 可用 ${cap.availableHbmKvGb || 0}GB (${cap.hbmMaxConcurrency || 0}路)
+                    </div>
+                    ${pctBar(Math.min(100, ((cap.externalCacheEnabled ? cap.totalMaxConcurrency : cap.hbmMaxConcurrency) / Math.max(1, cap.targetConcurrency)) * 100), (cap.externalCacheEnabled ? cap.totalMaxConcurrency : cap.hbmMaxConcurrency) >= cap.targetConcurrency ? 'var(--c-success)' : 'var(--c-warning)')}
+                  </div>
+                </div>
 
-      <!-- 4. 多轮迭代优化记录 & 回滚经验 -->
-      <div class="card-l2">
-        <div class="card-header">
-          <div>
-            <h3 class="card-title">多轮优化迭代记录（共 ${rounds.length} 轮）</h3>
-            <div class="card-subtitle">按 L1 配置 → L2 缓存/焱融存储 → L3 算子运行时 → L4 算法范式逐轮演进，支持持续多轮迭代与无效方案留痕</div>
-          </div>
-          <div class="flex-row">
-            <button type="button" class="btn btn-primary btn-sm" data-open-round-form="${escapeHtml(camp.id)}">${icon('plus', 13)} 开启第 ${nextRoundNo} 轮</button>
-          </div>
-        </div>
-        ${rounds.length === 0 ? `
-          <div class="card-body">
-            <div class="text-sm text-muted">尚未产生迭代记录。请先点击上方流程中的「校验与首次基线 → 立即执行」完成第 1 轮基线确认，或手动开启新一轮优化。</div>
-          </div>
-        ` : `
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>轮次</th>
-                  <th>梯度 / 主题与假设</th>
-                  <th>本地 Git 分支 / Commit</th>
-                  <th>实测指标 (TTFT / TPOT / 吞吐)</th>
-                  <th>本轮结论</th>
-                  <th class="col-actions">操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${rounds.map((rd) => {
-                  const [dLbl, dTone] = ROUND_DECISION_MAP[rd.decision] || [rd.decision, 'neutral'];
-                  const snap = rd.metrics_snapshot || {};
-                  const linkedTask = tasks.find((t) => t.id === rd.task_id);
-                  const linkedRcp = receipts.find((r) => r.id === rd.receipt_id);
-                  return `
+                ${renderEvolutionTrendSvg(rounds, rf, competitors)}
+
+                <details class="card-l3">
+                  <summary class="text-xs fw-600" style="cursor:pointer;">展开物理极限逼近与竞品反超策略建议（L1–L4）</summary>
+                  <div class="eng-metric-grid-3" style="margin-top:10px;">
+                    <div class="eng-soft-block">
+                      <div class="text-xs fw-600" style="margin-bottom:6px;">逼近当前物理极限（L1 / L3）</div>
+                      <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-ink-2);line-height:1.6;">
+                        ${(recs.approaching || []).map((t) => `<li>${escapeHtml(t)}</li>`).join('') || '<li>采集首次基线后自动生成诊断建议</li>'}
+                      </ul>
+                    </div>
+                    <div class="eng-soft-block">
+                      <div class="text-xs fw-600" style="margin-bottom:6px;">扩展与突破物理极限（L2 / L4）</div>
+                      <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-ink-2);line-height:1.6;">
+                        ${(recs.expanding || []).map((t) => `<li>${escapeHtml(t)}</li>`).join('')}
+                      </ul>
+                    </div>
+                    <div class="eng-soft-block">
+                      <div class="text-xs fw-600" style="margin-bottom:6px;">竞品与测试报告反超建议</div>
+                      <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--c-ink-2);line-height:1.6;">
+                        ${(recs.competitor || []).length
+                          ? recs.competitor.map((t) => `<li>${escapeHtml(t)}</li>`).join('')
+                          : '<li>录入外部测试报告后自动计算逐项差距。</li>'}
+                      </ul>
+                    </div>
+                  </div>
+                </details>
+              </div>
+            </div>
+          ` : cTab === 'benchmarks' ? `
+            <div class="card-l2" style="margin-bottom:0;">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
                     <tr>
-                      <td class="font-mono" style="font-weight:700;">第 ${rd.round_no} 轮</td>
-                      <td>
-                        <div class="flex-row" style="gap:6px;">
-                          ${neutralTag(rd.ladder_level || 'L1')}
-                          <strong>${escapeHtml(rd.title)}</strong>
-                        </div>
-                        ${rd.hypothesis ? `<div class="text-xs text-muted" style="margin-top:3px;">假设：${escapeHtml(rd.hypothesis)}</div>` : ''}
-                        ${rd.dead_end_reason ? `<div class="text-xs" style="color:var(--c-error);margin-top:3px;">回滚/无效原因：${escapeHtml(rd.dead_end_reason)}</div>` : ''}
-                      </td>
-                      <td class="font-mono text-xs">
-                        ${rd.git_branch ? `<div>${escapeHtml(rd.git_branch)}</div>` : '<span class="text-subtle">未绑定</span>'}
-                        ${rd.git_commit ? `<div class="text-subtle">${escapeHtml(rd.git_commit.slice(0, 10))}</div>` : ''}
-                      </td>
-                      <td class="font-mono text-xs">
-                        ${snap.ttftMs != null || snap.tpotMs != null || snap.throughputTps != null
-                          ? `TTFT ${snap.ttftMs ?? '—'}ms · TPOT ${snap.tpotMs ?? '—'}ms · ${snap.throughputTps ?? '—'} tok/s`
-                          : (linkedTask ? `<span class="text-muted">${escapeHtml(linkedTask.current_step || linkedTask.status)}</span>` : '—')}
-                      </td>
-                      <td>${statusTag(dLbl, dTone, rd.decision === 'running')}</td>
+                      <th>标尺来源</th>
+                      <th>引擎 / 版本</th>
+                      <th>上下文 / 并发</th>
+                      <th>TTFT P50</th>
+                      <th>TPOT P50</th>
+                      <th>峰值吞吐</th>
+                      <th>说明 / 备注</th>
+                      <th class="col-actions">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td>${statusTag('硬件实用极限', 'navy', false)}</td>
+                      <td class="text-xs">${escapeHtml(hw.label || '—')} × ${hw.gpuCount || 1}</td>
+                      <td class="font-mono text-xs">${Math.round((cap.targetContextLen || 32768) / 1024)}K · C=${cap.targetConcurrency}</td>
+                      <td class="font-mono text-xs">${pre.practicalTtftMs ? `${pre.practicalTtftMs} ms` : '—'}</td>
+                      <td class="font-mono text-xs">${dec.practicalTpotMs ? `${dec.practicalTpotMs} ms` : '—'}</td>
+                      <td class="font-mono text-xs">单流 ${dec.practicalTps || '—'} tok/s</td>
+                      <td class="text-xs text-muted">80% 带宽 / 68% 算力实用天花板</td>
+                      <td class="col-actions">—</td>
+                    </tr>
+                    <tr>
+                      <td>${statusTag('XEngine 初始基线', baseM.receiptId ? 'info' : 'neutral', false)}</td>
+                      <td class="font-mono text-xs">${escapeHtml(baseM.version || '尚未采集')}</td>
+                      <td class="font-mono text-xs">${Math.round((camp.target_context_len || 32768) / 1024)}K · C=${camp.target_concurrency}</td>
+                      <td class="font-mono text-xs">${baseM.ttftMs != null ? `${baseM.ttftMs} ms` : '—'}</td>
+                      <td class="font-mono text-xs">${baseM.tpotMs != null ? `${baseM.tpotMs} ms` : '—'}</td>
+                      <td class="font-mono text-xs">${baseM.throughputTps != null ? `${baseM.throughputTps} tok/s` : '—'}</td>
+                      <td class="text-xs text-muted">${baseM.receiptId ? `Run: ${escapeHtml(baseM.receiptId)}` : '待采集首次基线'}</td>
                       <td class="col-actions">
-                        <div class="flex-row" style="justify-content:flex-end;gap:4px;">
-                          ${!rd.task_id ? `
-                            <button type="button" class="btn btn-sm btn-primary" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-round="${escapeHtml(rd.id)}" data-launch-mode="${rd.round_type === 'onboarding_baseline' ? 'onboarding_baseline' : 'iteration_smoke'}">执行快检</button>
-                            <button type="button" class="btn btn-sm" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-round="${escapeHtml(rd.id)}" data-launch-mode="candidate_verify">正式验收</button>
-                          ` : ''}
-                          ${rd.task_id ? `<button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(rd.task_id)}">日志</button>` : ''}
-                          ${linkedRcp ? `<button type="button" class="btn btn-sm" data-goto-review="${escapeHtml(linkedRcp.id)}">验收台</button>` : ''}
-                          ${rd.decision !== 'reverted_dead_end' ? `<button type="button" class="btn btn-sm" data-mark-dead-end="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}">标记回滚</button>` : ''}
-                        </div>
+                        ${baseM.receiptId
+                          ? `<button type="button" class="btn btn-sm" data-open-receipt="${escapeHtml(baseM.receiptId)}">查看报告</button>`
+                          : `<button type="button" class="btn btn-sm btn-primary" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-mode="onboarding_baseline">立即立基线</button>`}
                       </td>
                     </tr>
-                  `;
-                }).join('')}
-              </tbody>
-            </table>
-          </div>
-        `}
-        ${deadEnds.length ? `
-          <div class="card-body" style="border-top:1px solid var(--c-border);background:rgba(239,68,68,0.03);">
-            <div class="text-xs" style="font-weight:700;color:var(--c-error);margin-bottom:6px;">无效方案与回滚记录（${deadEnds.length} 条，避免重复试错）</div>
-            <ul style="margin:0;padding-left:18px;font-size:12px;color:var(--c-muted);line-height:1.6;">
-              ${deadEnds.map((de) => `<li><strong>第 ${de.round_no} 轮 (${escapeHtml(de.ladder_level)} · ${escapeHtml(de.title)})</strong>：${escapeHtml(de.dead_end_reason || de.hypothesis || '未通过门控或出现性能退化')}</li>`).join('')}
-            </ul>
-          </div>
-        ` : ''}
-      </div>
+                    ${curM.receiptId && curM.receiptId !== baseM.receiptId ? `
+                      <tr style="background:rgba(16,185,129,0.05);">
+                        <td>${statusTag('XEngine 当前最佳', 'success', false)}</td>
+                        <td class="font-mono text-xs">${escapeHtml(curM.version || 'XEngine')}</td>
+                        <td class="font-mono text-xs">${Math.round((camp.target_context_len || 32768) / 1024)}K · C=${camp.target_concurrency}</td>
+                        <td class="font-mono text-xs"><strong>${curM.ttftMs != null ? `${curM.ttftMs} ms` : '—'}</strong></td>
+                        <td class="font-mono text-xs"><strong>${curM.tpotMs != null ? `${curM.tpotMs} ms` : '—'}</strong></td>
+                        <td class="font-mono text-xs"><strong>${curM.throughputTps != null ? `${curM.throughputTps} tok/s` : '—'}</strong></td>
+                        <td class="text-xs text-muted">Run: ${escapeHtml(curM.receiptId)} · MBU ${dec.mbuPct ?? '—'}%</td>
+                        <td class="col-actions"><button type="button" class="btn btn-sm" data-open-receipt="${escapeHtml(curM.receiptId)}">查看报告</button></td>
+                      </tr>
+                    ` : ''}
+                    ${competitors.map((cb) => `
+                      <tr>
+                        <td>${cb.source === 'tester_report' || cb.source_type === 'tester_report' ? statusTag('测试人员报告', 'warning', false) : neutralTag('外部竞品基线')}</td>
+                        <td class="text-xs"><strong>${escapeHtml(cb.engine || '外部引擎')}</strong><div class="text-subtle">${escapeHtml(cb.label || cb.title || '')}</div></td>
+                        <td class="font-mono text-xs">${cb.context_len ? `${Math.round(cb.context_len / 1024)}K` : '—'} · C=${cb.concurrency || '—'}</td>
+                        <td class="font-mono text-xs">${cb.ttft_ms != null ? `${cb.ttft_ms} ms` : '—'}</td>
+                        <td class="font-mono text-xs">${cb.tpot_ms != null ? `${cb.tpot_ms} ms` : '—'}</td>
+                        <td class="font-mono text-xs">${cb.throughput_tps != null ? `${cb.throughput_tps} tok/s` : '—'}</td>
+                        <td class="text-xs text-muted truncate" style="max-width:200px;" title="${escapeHtml(cb.notes || cb.raw_text || '')}">${escapeHtml(cb.notes || (cb.raw_text ? cb.raw_text.slice(0, 48) : '—'))}</td>
+                        <td class="col-actions">
+                          <div class="flex-row" style="justify-content:flex-end;gap:4px;">
+                            <button type="button" class="btn btn-sm" data-edit-competitor="${escapeHtml(camp.id)}:${escapeHtml(cb.id)}">编辑</button>
+                            <button type="button" class="btn btn-sm" style="color:var(--c-error);" data-confirm-delete="competitor" data-target-id="${escapeHtml(camp.id)}:${escapeHtml(cb.id)}" data-target-name="${escapeHtml(cb.label || cb.engine || '对标报告')}">${icon('trash', 12)}</button>
+                          </div>
+                        </td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ` : `
+            <div class="card-l2" style="margin-bottom:0;">
+              ${rounds.length === 0 ? `
+                <div class="card-body">
+                  <div class="text-sm text-muted">尚未产生迭代记录。请点击「开启第 1 轮」或上方「校验与首次基线」开始演进。</div>
+                </div>
+              ` : `
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>轮次</th>
+                        <th>梯度 / 主题与假设</th>
+                        <th>本地 Git 分支</th>
+                        <th>实测指标 (TTFT / TPOT / 吞吐)</th>
+                        <th>本轮结论</th>
+                        <th class="col-actions">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${rounds.map((rd) => {
+                        const [dLbl, dTone] = ROUND_DECISION_MAP[rd.decision] || [rd.decision, 'neutral'];
+                        const snap = rd.metrics_snapshot || {};
+                        const linkedTask = tasks.find((t) => t.id === rd.task_id);
+                        const linkedRcp = receipts.find((r) => r.id === rd.receipt_id);
+                        return `
+                          <tr>
+                            <td class="font-mono fw-600">第 ${rd.round_no} 轮</td>
+                            <td>
+                              <div class="flex-row" style="gap:6px;">
+                                ${neutralTag(rd.ladder_level || 'L1')}
+                                <strong>${escapeHtml(rd.title)}</strong>
+                              </div>
+                              ${rd.hypothesis ? `<div class="text-xs text-muted" style="margin-top:2px;">假设：${escapeHtml(rd.hypothesis)}</div>` : ''}
+                              ${rd.dead_end_reason ? `<div class="text-xs" style="color:var(--c-error);margin-top:2px;">回滚原因：${escapeHtml(rd.dead_end_reason)}</div>` : ''}
+                            </td>
+                            <td class="font-mono text-xs">${rd.git_branch ? escapeHtml(rd.git_branch) : '<span class="text-subtle">未绑定</span>'}</td>
+                            <td class="font-mono text-xs">
+                              ${snap.ttftMs != null || snap.tpotMs != null || snap.throughputTps != null
+                                ? `TTFT ${snap.ttftMs ?? '—'}ms · TPOT ${snap.tpotMs ?? '—'}ms · ${snap.throughputTps ?? '—'} tok/s`
+                                : (linkedTask ? `<span class="text-muted">${escapeHtml(linkedTask.current_step || linkedTask.status)}</span>` : '—')}
+                            </td>
+                            <td>${statusTag(dLbl, dTone, rd.decision === 'running')}</td>
+                            <td class="col-actions">
+                              <div class="flex-row" style="justify-content:flex-end;gap:4px;">
+                                ${!rd.task_id ? `<button type="button" class="btn btn-sm btn-primary" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-round="${escapeHtml(rd.id)}" data-launch-mode="${rd.round_type === 'onboarding_baseline' ? 'onboarding_baseline' : 'iteration_smoke'}">执行</button>` : ''}
+                                ${rd.task_id ? `<button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(rd.task_id)}">工作台</button>` : ''}
+                                ${linkedRcp ? `<button type="button" class="btn btn-sm" data-goto-review="${escapeHtml(linkedRcp.id)}">验收</button>` : ''}
+                                <button type="button" class="btn btn-sm" data-edit-round="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}">编辑</button>
+                                ${rd.decision !== 'reverted_dead_end' ? `<button type="button" class="btn btn-sm" data-mark-dead-end="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}">回滚</button>` : ''}
+                                <button type="button" class="btn btn-sm" style="color:var(--c-error);" data-confirm-delete="round" data-target-id="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}" data-target-name="第 ${rd.round_no} 轮 ${escapeHtml(rd.title)}">${icon('trash', 12)}</button>
+                              </div>
+                            </td>
+                          </tr>
+                        `;
+                      }).join('')}
+                    </tbody>
+                  </table>
+                </div>
+              `}
+              ${deadEnds.length ? `
+                <div class="card-body" style="border-top:1px solid var(--c-border);background:rgba(239,68,68,0.03);padding:10px 16px;">
+                  <div class="text-xs fw-600" style="color:var(--c-error);margin-bottom:4px;">无效方案与回滚记录（${deadEnds.length} 条）</div>
+                  <ul style="margin:0;padding-left:18px;font-size:12px;color:var(--c-muted);line-height:1.5;">
+                    ${deadEnds.map((de) => `<li><strong>第 ${de.round_no} 轮 (${escapeHtml(de.ladder_level)} · ${escapeHtml(de.title)})</strong>：${escapeHtml(de.dead_end_reason || de.hypothesis || '未通过门控或出现性能退化')}</li>`).join('')}
+                  </ul>
+                </div>
+              ` : ''}
+            </div>
+          `}
+        `;
+      })()}
     </div>
   `;
 }

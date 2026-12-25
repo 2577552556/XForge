@@ -246,7 +246,7 @@ export function renderSearchablePillPicker({
             ${icon('search', 12)} 更多/检索 (${options.length})
           </button>
           ${isOpen ? `
-            <div class="searchable-picker-popover is-open open" role="listbox">
+            <div class="searchable-picker-popover is-open open" role="listbox" data-floating-picker="${escapeHtml(pickerId)}">
               <input type="search" class="input-field searchable-picker-input"
                 value="${escapeHtml(qRaw)}"
                 placeholder="${escapeHtml(placeholder)}"
@@ -437,15 +437,14 @@ export function renderRowMoreMenu({ menuId, openMenuId = '', items = [] }) {
         ${icon('more', 14)}
       </button>
       ${isOpen ? `
-        <div class="row-more-menu is-open open" role="menu">
+        <div class="row-more-menu is-open open" role="menu" data-floating-row-menu="${escapeHtml(menuId)}">
           ${visibleItems.map((it) => {
             if (it.href) {
-              return `<a role="menuitem" class="row-more-item" style="display:flex;align-items:center;gap:6px;padding:6px 10px;text-decoration:none;font-size:12.5px;color:var(--c-ink);border-radius:var(--r-md);" href="${escapeHtml(it.href)}" ${it.download ? 'download' : ''}>${escapeHtml(it.label)}</a>`;
+              return `<a role="menuitem" class="row-more-item" href="${escapeHtml(it.href)}" ${it.download ? 'download' : ''}>${escapeHtml(it.label)}</a>`;
             }
             return `
-              <button type="button" role="menuitem" class="row-more-item"
+              <button type="button" role="menuitem" class="row-more-item ${it.danger ? 'is-danger' : ''}"
                 ${it.disabled ? 'disabled' : ''}
-                style="display:flex;align-items:center;gap:6px;width:100%;padding:6px 10px;border:0;background:transparent;text-align:left;font-size:12.5px;cursor:pointer;border-radius:var(--r-md);color:${it.danger ? 'var(--c-error-ink)' : 'var(--c-ink)'};"
                 ${it.attrs || ''}>
                 ${escapeHtml(it.label)}
               </button>

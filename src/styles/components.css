@@ -885,7 +885,7 @@
 
 .data-table th {
   height: 40px;
-  padding: 0 12px;
+  padding: 0 16px;
   text-align: left;
   font-size: 13px;
   font-weight: 500;
@@ -896,7 +896,7 @@
 }
 
 .data-table td {
-  padding: 10px 12px;
+  padding: 10px 16px;
   border-bottom: 1px solid var(--c-border-light);
   color: var(--c-ink);
   vertical-align: middle;
@@ -1064,6 +1064,14 @@ details.row-more-wrap:not([open]) > :not(summary) {
   margin: 2px 4px;
   background: var(--c-border-light);
   border: 0;
+}
+
+/* Top-Level Body Portal for Floating Menus & Searchable Popovers (Zero Overflow/Container Clipping) */
+#popover-root .row-more-menu,
+#popover-root .searchable-picker-popover {
+  position: fixed;
+  z-index: 1200;
+  margin: 0;
 }
 
 /* ── Progress Bar (§4.12 #3) ── */

@@ -1093,7 +1093,73 @@ function renderTopbar() {
   }
 }
 
+function positionFloatingElement(el, anchorEl, alignRight = true) {
+  if (!el || !anchorEl || typeof anchorEl.getBoundingClientRect !== 'function') return;
+  const rect = anchorEl.getBoundingClientRect();
+  const vw = window.innerWidth || 1440;
+  const vh = window.innerHeight || 780;
+  el.style.top = '0px';
+  el.style.left = '0px';
+  el.style.right = 'auto';
+  el.style.bottom = 'auto';
+  const mw = el.offsetWidth || (alignRight ? 184 : 320);
+  const mh = el.offsetHeight || 132;
+  const gap = 6;
+  let left = alignRight ? (rect.right - mw) : rect.left;
+  if (left + mw > vw - 12) left = vw - 12 - mw;
+  if (left < 12) left = 12;
+  let top = rect.bottom + gap;
+  if (top + mh > vh - 12 && rect.top - gap - mh >= 12) {
+    top = rect.top - gap - mh;
+  }
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(top)}px`;
+}
+
+function syncFloatingPopovers() {
+  const popRoot = document.getElementById('popover-root');
+  if (!popRoot) return;
+  popRoot.innerHTML = '';
+  const pageRoot = document.getElementById('page-root');
+  if (!pageRoot) return;
+
+  pageRoot.querySelectorAll('[data-floating-row-menu]').forEach((menuEl) => {
+    const mid = menuEl.getAttribute('data-floating-row-menu') || '';
+    const btn = pageRoot.querySelector(`[data-toggle-row-menu="${CSS.escape(mid)}"]`);
+    popRoot.appendChild(menuEl);
+    if (btn) positionFloatingElement(menuEl, btn, true);
+  });
+
+  pageRoot.querySelectorAll('[data-floating-picker]').forEach((popEl) => {
+    const pid = popEl.getAttribute('data-floating-picker') || '';
+    const btn = pageRoot.querySelector(`[data-picker-toggle="${CSS.escape(pid)}"]`);
+    popRoot.appendChild(popEl);
+    if (btn) positionFloatingElement(popEl, btn, false);
+  });
+}
+
+function repositionOpenPopovers(ev) {
+  if (ev && ev.target instanceof Element && ev.target.closest?.('#popover-root')) return;
+  const popRoot = document.getElementById('popover-root');
+  const pageRoot = document.getElementById('page-root');
+  if (!popRoot || !pageRoot || !popRoot.firstElementChild) return;
+
+  popRoot.querySelectorAll('[data-floating-row-menu]').forEach((menuEl) => {
+    const mid = menuEl.getAttribute('data-floating-row-menu') || '';
+    const btn = pageRoot.querySelector(`[data-toggle-row-menu="${CSS.escape(mid)}"]`);
+    if (btn) positionFloatingElement(menuEl, btn, true);
+  });
+
+  popRoot.querySelectorAll('[data-floating-picker]').forEach((popEl) => {
+    const pid = popEl.getAttribute('data-floating-picker') || '';
+    const btn = pageRoot.querySelector(`[data-picker-toggle="${CSS.escape(pid)}"]`);
+    if (btn) positionFloatingElement(popEl, btn, false);
+  });
+}
+
 function renderPage() {
+  const popRoot = document.getElementById('popover-root');
+  if (popRoot) popRoot.innerHTML = '';
   const root = document.getElementById('page-root');
   if (!root) return;
   if (ctx.ui.loadError) {
@@ -1127,6 +1193,7 @@ function renderPage() {
     });
   }
 
+  syncFloatingPopovers();
   renderTopbar();
   syncHashFromState();
 }
@@ -3909,10 +3976,11 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  // Close open picker popovers / row menus when clicking outside
+  // Close open picker popovers / row menus when clicking outside (including portaled #popover-root)
+  const fromRowMenu = Boolean(e.target instanceof Element && e.target.closest('.row-more-menu'));
   if (e.target instanceof Element) {
-    const insidePopover = e.target.closest('.searchable-picker-popover-wrap');
-    const insideRowMenu = e.target.closest('.row-more-wrap');
+    const insidePopover = e.target.closest('.searchable-picker-popover-wrap, .searchable-picker-popover');
+    const insideRowMenu = e.target.closest('.row-more-wrap, .row-more-menu');
     if (!insidePopover && !insideRowMenu && closeTransientMenus()) {
       renderWithPreservation(() => renderPage());
     }
@@ -3923,7 +3991,14 @@ document.addEventListener('click', async (e) => {
     while (cur && cur !== document.body) {
       // eslint-disable-next-line no-await-in-loop
       const handled = await dispatchClickAction(cur);
-      if (handled) return;
+      if (handled) {
+        if (fromRowMenu && ctx.ui.openRowMenuId) {
+          ctx.ui.openRowMenuId = '';
+          const popRoot = document.getElementById('popover-root');
+          if (popRoot) popRoot.innerHTML = '';
+        }
+        return;
+      }
       cur = cur.parentElement;
     }
   } catch (err) {
@@ -4161,6 +4236,8 @@ document.addEventListener('change', (e) => {
 });
 
 // Keyboard accessibility: Escape closes open popovers, menus, modals, or drawers
+window.addEventListener('scroll', repositionOpenPopovers, true);
+window.addEventListener('resize', repositionOpenPopovers);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (closeTransientMenus()) {

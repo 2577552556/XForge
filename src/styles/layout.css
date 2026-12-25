@@ -1,6 +1,6 @@
 /* ==========================================================================
- * XForge Layout & Shell — Aligned with docs/design.md v4.0 (§3)
- * 256px / 48px Sidebar · 56px Topbar · Fluid w-full Content · @container
+ * XForge Layout & Shell — Aligned with docs/xforge-design-standards.md v1.0
+ * 256px / 48px Sidebar · 56px Topbar · <=48px Subnav · Fluid w-full @container
  * ========================================================================== */
 
 *, *::before, *::after {
@@ -35,7 +35,7 @@ a:hover {
   text-decoration: underline;
 }
 
-/* Global Keyboard Focus Ring (§4.7 — never outline:none without replacement) */
+/* Global Keyboard Focus Ring (U3.3 — never bare outline:none without replacement) */
 :focus-visible {
   outline: 2px solid var(--c-primary);
   outline-offset: 2px;
@@ -59,7 +59,7 @@ a:hover {
   background: var(--color-surface-frame);
 }
 
-/* ── Sidebar (§3.2: 256px expanded / 48px collapsed) ── */
+/* ── Sidebar (U3.1: 256px expanded / 48px collapsed) ── */
 .app-sidebar {
   position: fixed;
   top: 0;
@@ -253,7 +253,7 @@ a:hover {
 }
 
 .sidebar-footer {
-  padding: 10px 12px;
+  padding: 8px 10px;
   border-top: 1px solid var(--c-sidebar-divider);
   display: flex;
   align-items: center;
@@ -265,7 +265,7 @@ a:hover {
 
 .app-shell.sidebar-collapsed .sidebar-footer {
   justify-content: center;
-  padding: 10px 4px;
+  padding: 8px 4px;
 }
 
 .app-shell.sidebar-collapsed .sidebar-footer-text {
@@ -287,7 +287,7 @@ a:hover {
   margin-left: var(--sidebar-width-collapsed);
 }
 
-/* ── Topbar (§3.2: fixed 56px, left collapse+breadcrumb, right theme/tasks/user, no business CTA) ── */
+/* ── Topbar (U2.1 & U3.1: fixed 56px, pure breadcrumb + env/theme, no business CTA) ── */
 .app-topbar {
   position: sticky;
   top: 0;
@@ -385,34 +385,46 @@ a:hover {
   justify-content: center;
 }
 
-/* ── Sticky SubNav Row (§3.3: PillTabs left + single page-level Primary CTA right) ── */
+/* ── Sticky SubNav Row (U2.1: single row <= 48px; 0px when entering full-width subview) ── */
 .page-subnav {
   position: sticky;
   top: var(--topbar-height);
   z-index: 20;
+  min-height: 44px;
+  max-height: 48px;
   background: var(--color-surface-frame);
   border-bottom: 1px solid var(--c-border);
-  padding: 10px var(--page-padding-x);
+  padding: 5px var(--page-padding-x);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+}
+
+.page-subnav[hidden],
+.page-subnav.is-hidden {
+  display: none !important;
+  height: 0 !important;
+  min-height: 0 !important;
+  max-height: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
 }
 
 /* ── Page Body (w-full fluid, zero mx-auto outer whitespace) ── */
 .page-body {
   width: 100%;
   min-width: 0;
-  padding: var(--page-padding-y) var(--page-padding-x) var(--sp-8);
+  padding: var(--page-padding-y) var(--page-padding-x) var(--sp-6);
   container-type: inline-size;
   container-name: main-content;
   display: flex;
   flex-direction: column;
-  gap: var(--sp-4);
+  gap: var(--sp-3);
 }
 
-/* ── Container-Query Responsive Grids (§3.1 @container) ── */
+/* ── Container-Query Responsive Grids (U3.1 @container main-content) ── */
 .grid-kpi-4 {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -434,7 +446,7 @@ a:hover {
 .grid-bento-12 {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: var(--sp-4);
+  gap: var(--sp-3);
 }
 
 .span-8 { grid-column: span 8; min-width: 0; }
@@ -442,10 +454,12 @@ a:hover {
 .span-6 { grid-column: span 6; min-width: 0; }
 .span-5 { grid-column: span 5; min-width: 0; }
 .span-7 { grid-column: span 7; min-width: 0; }
+.span-9 { grid-column: span 9; min-width: 0; }
+.span-3 { grid-column: span 3; min-width: 0; }
 .span-12 { grid-column: span 12; min-width: 0; }
 
 @container main-content (max-width: 1080px) {
-  .span-8, .span-4, .span-5, .span-7 {
+  .span-9, .span-8, .span-7, .span-5, .span-4, .span-3 {
     grid-column: span 12;
   }
 }
@@ -465,6 +479,20 @@ a:hover {
 
 @container main-content (max-width: 780px) {
   .grid-split-workbench {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Full-width subview form + live estimation right rail (U3.3) */
+.grid-subpage-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 340px;
+  gap: var(--sp-4);
+  align-items: start;
+}
+
+@container main-content (max-width: 960px) {
+  .grid-subpage-form {
     grid-template-columns: 1fr;
   }
 }
@@ -520,11 +548,18 @@ a:hover {
   }
   :root {
     --page-padding-x: 16px;
-    --page-padding-y: 16px;
+    --page-padding-y: 12px;
   }
 }
 
-/* ── Reduced Motion (§2.2) ── */
+@media (max-width: 768px) {
+  .page-subnav {
+    max-height: none;
+    flex-wrap: wrap;
+  }
+}
+
+/* ── Reduced Motion (U1.4) ── */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

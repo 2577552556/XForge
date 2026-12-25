@@ -102,6 +102,8 @@ info = {
     "arch": platform.machine(),
     "cpuCount": os.cpu_count(),
     "memTotalGiB": None,
+    "memAvailableGiB": None,
+    "mounts": [],
     "acceleratorTool": None,
     "driverVersion": None,
     "gpus": [],
@@ -114,7 +116,35 @@ try:
             if line.startswith("MemTotal:"):
                 kb = int(line.split()[1])
                 info["memTotalGiB"] = round(kb / 1024 / 1024, 1)
-                break
+            elif line.startswith("MemAvailable:"):
+                kb = int(line.split()[1])
+                info["memAvailableGiB"] = round(kb / 1024 / 1024, 1)
+except Exception:
+    pass
+
+try:
+    ok_df, out_df = run(["df", "-B1", "-PT"])
+    if ok_df and out_df:
+        skip_fs = {"tmpfs", "devtmpfs", "squashfs", "overlay", "proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "hugetlbfs", "debugfs", "tracefs", "fusectl", "configfs", "autofs", "ramfs", "nsfs"}
+        for ln in out_df.splitlines()[1:]:
+            parts = ln.split()
+            if len(parts) < 7:
+                continue
+            dev, fstype, tot_s, used_s, avail_s, pct_s = parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+            mp = " ".join(parts[6:])
+            if fstype.lower() in skip_fs or mp.startswith(("/boot", "/snap", "/run", "/sys", "/proc", "/dev")):
+                continue
+            tot_b, used_b, avail_b = int(tot_s), int(used_s), int(avail_s)
+            if tot_b < 5 * (1024 ** 3):
+                continue
+            info["mounts"].append({
+                "mountpoint": mp,
+                "fstype": fstype,
+                "totalGiB": round(tot_b / (1024 ** 3), 1),
+                "usedGiB": round(used_b / (1024 ** 3), 1),
+                "availGiB": round(avail_b / (1024 ** 3), 1),
+                "usedPct": pct_s,
+            })
 except Exception:
     pass
 

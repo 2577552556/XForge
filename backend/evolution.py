@@ -40,11 +40,41 @@ def get_workspaces_root() -> Path:
 
 _PRIVACY_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("私钥块", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("API Key / Token", re.compile(r"\b(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{25,})\b")),
+    (
+        "API Key / Bearer Token",
+        re.compile(
+            r"(?:\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|gho_[A-Za-z0-9]{12,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b|Bearer\s+[A-Za-z0-9._-]{12,})"
+        ),
+    ),
     ("内网/公网敏感 IP", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|117\.160\.\d{1,3}\.\d{1,3})\b")),
     ("宿主机个人目录路径", re.compile(r"(?:/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/\.ssh/|/root/\.ssh/)")),
     ("明文密码赋值", re.compile(r"(?i)(?:ssh_password|db_password|api_secret|secret_key)\s*[:=]\s*['\"][^'\"]{6,}['\"]")),
 ]
+
+
+def mask_diagnostic_secrets(text: str) -> str:
+    """Redact PEM private keys, API keys, Bearer tokens, and secret assignments for WIP diagnostic diffs."""
+    if not text:
+        return ""
+    masked = re.sub(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        "[REDACTED_SECRET]",
+        text,
+    )
+    masked = re.sub(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", "[REDACTED_SECRET]", masked)
+    masked = re.sub(r"Bearer\s+[A-Za-z0-9._-]{12,}", "[REDACTED_SECRET]", masked)
+    masked = re.sub(r"\bsk-[A-Za-z0-9_-]{12,}\b", "[REDACTED_SECRET]", masked)
+    masked = re.sub(
+        r"\b(?:ghp_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|gho_[A-Za-z0-9]{12,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b",
+        "[REDACTED_SECRET]",
+        masked,
+    )
+    masked = re.sub(
+        r"(?i)((?:ssh_password|db_password|api_secret|secret_key|api_key|access_token|password)\s*[:=]\s*['\"])([^'\"]{6,})(['\"])",
+        r"\1[REDACTED_SECRET]\3",
+        masked,
+    )
+    return masked
 
 
 def scan_diff_for_privacy(diff_text: str) -> dict[str, Any]:
@@ -431,7 +461,6 @@ def create_offline_export_bundle(
     export_mode: str = "offline_bundle",
     machine: dict[str, Any] | None = None,
     receipt_row: dict[str, Any] | None = None,
-    force_ignore_privacy: bool = False,
 ) -> tuple[bool, dict[str, Any], str]:
     """Create a downloadable air-gapped `.tar.gz` evolution export bundle (bundle + patches + manifest + guide)."""
     info = inspect_git_repo(repo_path, machine=machine, base_commit=base_commit)
@@ -446,19 +475,23 @@ def create_offline_export_bundle(
     branch_name = f"xforge-export-{export_id}" if is_detached else info["branch"]
     bundle_ref = "HEAD" if is_detached else branch_name
 
-    # 1. Fetch full diff for privacy scan
+    # 1. Fetch full diff for 100% Fail-Closed privacy scan (zero bypass allowed)
     ok_d, diff_text, err_d = _run_git_cmd(repo_path, f"diff {shlex.quote(base_sha)}..{shlex.quote(head_sha)}", machine=machine, timeout_s=45)
     if not ok_d:
         return False, {}, f"提取 Git Diff 失败：{err_d}"
 
     privacy = scan_diff_for_privacy(diff_text)
-    if not privacy["ok"] and not force_ignore_privacy:
+    if not privacy["ok"]:
+        flat_report = "；".join(ln.strip() for ln in privacy["report"].splitlines() if ln.strip())
         return False, {
             **info,
             "privacy_ok": False,
             "privacy_report": privacy["report"],
             "blocked": True,
-        }, f"隐私脱敏门禁拦截：{privacy['report']}"
+        }, (
+            f"现状：代码成果导出被隐私脱敏门禁硬阻断 → 原因：{flat_report} → "
+            "下一步：请先在演化分支中清除硬编码密钥、内网敏感 IP 或宿主机个人路径并重新提交后再导出（仅本地排障可使用掩码诊断补丁 diagnostic-diff）。"
+        )
 
     # 2. Generate bundle & patches (locally or streamed from target machine)
     raw_bundle_bytes = b""
@@ -586,9 +619,8 @@ def push_evolution_branch_online(
     remote_url: str,
     target_branch: str,
     machine: dict[str, Any] | None = None,
-    force_ignore_privacy: bool = False,
 ) -> tuple[bool, dict[str, Any], str]:
-    """Run privacy gate and push local evolution branch directly to an online upstream Git remote."""
+    """Run 100% Fail-Closed privacy gate and push local evolution branch directly to an online upstream Git remote."""
     info = inspect_git_repo(repo_path, machine=machine, base_commit=base_commit)
     if not info.get("ok"):
         return False, {}, info.get("error") or "仓库检查失败"
@@ -604,13 +636,17 @@ def push_evolution_branch_online(
         return False, {}, f"提取 Git Diff 失败：{err_d}"
 
     privacy = scan_diff_for_privacy(diff_text)
-    if not privacy["ok"] and not force_ignore_privacy:
+    if not privacy["ok"]:
+        flat_report = "；".join(ln.strip() for ln in privacy["report"].splitlines() if ln.strip())
         return False, {
             **info,
             "privacy_ok": False,
             "privacy_report": privacy["report"],
             "blocked": True,
-        }, f"隐私脱敏门禁拦截：{privacy['report']}"
+        }, (
+            f"现状：在线分支推送被隐私脱敏门禁硬阻断 → 原因：{flat_report} → "
+            "下一步：请先在演化分支中清除硬编码密钥、内网敏感 IP 或宿主机个人路径并重新提交后再推送。"
+        )
 
     ref_branch = (target_branch or info["branch"] or f"xforge/evolve/{export_id}").strip()
     if ref_branch in ("main", "master", "HEAD"):

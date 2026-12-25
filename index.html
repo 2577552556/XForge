@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>XForge · 推理引擎验证、签核与 Agent 自优化平台</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231e293b'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='14' fill='%23ffffff'%3EXF%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="./src/styles/tokens.css?v=20261225f" />
-  <link rel="stylesheet" href="./src/styles/layout.css?v=20261225f" />
-  <link rel="stylesheet" href="./src/styles/components.css?v=20261225f" />
+  <title>XForge · 异构推理引擎自优化、真机评测签核与离线交付平台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='navy'/%3E%3Ctext x='16' y='21' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='14' fill='white'%3EXF%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./src/styles/tokens.css?v=20261225g" />
+  <link rel="stylesheet" href="./src/styles/layout.css?v=20261225g" />
+  <link rel="stylesheet" href="./src/styles/components.css?v=20261225g" />
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -25,12 +25,12 @@
 
       <nav id="sidebar-nav" class="sidebar-nav"></nav>
 
-      <div class="sidebar-footer">
-        <span class="flex-row" style="gap:6px;">
-          <span class="dot-d3" aria-hidden="true"></span>
-          <span class="sidebar-footer-text">XEngine · Evolith · Evalith</span>
-        </span>
-        <span class="sidebar-footer-text font-mono">v0.1</span>
+      <div id="sidebar-footer" class="sidebar-footer">
+        <button type="button" class="topbar-pill-btn" style="border:0;background:transparent;padding:4px 6px;" data-nav="design-system" title="设计规范 v4.0 活体自检台">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>
+          <span class="sidebar-footer-text">设计规范 v4.0</span>
+        </button>
+        <span class="sidebar-footer-text font-mono">v1.0</span>
       </div>
     </aside>
 
@@ -68,6 +68,6 @@
   <div id="modal-root"></div>
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
-  <script type="module" src="./src/app.js?v=20261225f"></script>
+  <script type="module" src="./src/app.js?v=20261225g"></script>
 </body>
 </html>

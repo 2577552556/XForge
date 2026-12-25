@@ -1,6 +1,8 @@
 """XForge Phase 1 FastAPI Backend — Real SQLite CRUD + SSH/Local Probing + Weight Inspection + AI Config."""
 from __future__ import annotations
 
+import difflib
+import hashlib
 import json
 import queue
 import re
@@ -15,7 +17,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .agent_events import (
     cancel_agent_run,
@@ -25,7 +27,7 @@ from .agent_events import (
     subscribe as subscribe_agent_events,
     unsubscribe as unsubscribe_agent_events,
 )
-from .agent_runtime import merge_runtime_config
+from .agent_runtime import DEFAULT_RUNTIME_CONFIG, merge_runtime_config
 from .opencode_executor import detect_opencode_binary
 from .ai_tester import BUILTIN_PROVIDER_PRESETS, discover_provider_models, test_ai_model, test_ai_provider
 from .campaigns import compute_roofline, parse_tester_report_text
@@ -53,7 +55,9 @@ from .evolution import (
     get_exports_root,
     init_evolution_workspace,
     inspect_git_repo,
+    mask_diagnostic_secrets,
     push_evolution_branch_online,
+    scan_diff_for_privacy,
 )
 from .offline import (
     check_machine_offline_readiness,
@@ -69,12 +73,17 @@ from .release import map_publish_backend, start_release_job
 from .runner import cancel_pipeline_task, start_pipeline_task
 from .sandbox import (
     BUILTIN_EVALITH_SUITES,
+    SANDBOX_PREFIX,
     _ensure_controller_repo_commit,
+    check_host_nvidia_vram_lock,
     check_sandbox_health,
     compute_expiry_utc,
+    compute_expiry_utc_minutes,
     get_sandbox_logs,
     get_work_root,
+    infer_machine_gpu_count,
     normalize_openai_origin,
+    parse_gpu_slot_set,
     proxy_chat_via_machine,
     reap_expired_sandboxes,
     sanitize_slug,
@@ -105,10 +114,440 @@ async def _no_cache_frontend(request, call_next):
     return resp
 
 
+def _three_part_msg(status_desc: str, reason_desc: str, next_step_desc: str) -> str:
+    return f"现状：{status_desc} → 原因：{reason_desc} → 下一步：{next_step_desc}"
+
+
+def _assert_machine_not_forbidden(machine: dict[str, Any] | sqlite3.Row, action_label: str = "目标操作") -> None:
+    if machine["auth_status"] == "forbidden":
+        m_name = machine["name"] or machine["id"]
+        raise HTTPException(
+            status_code=403,
+            detail=_three_part_msg(
+                f"节点「{m_name}」禁止执行{action_label}",
+                "该算力机器的授权状态已被设为「禁止使用 (forbidden)」，受平台禁碰安全护栏保护",
+                "请改选授权状态为「可用 (available)」的算力机器，或在确认获得使用授权后于「算力机器」页面调整其授权状态。",
+            ),
+        )
+
+
+def _is_preflight_only_task(task_mode: str | None, only_preflight: bool | int | None) -> bool:
+    return bool(only_preflight) or ((task_mode or "").strip() in ("deploy_preflight", "preflight_only"))
+
+
+def _check_l1_gpu_slot_conflict(
+    conn: sqlite3.Connection,
+    machine: dict[str, Any],
+    gpu_indices: str,
+    *,
+    exempt_sandbox_id: str = "",
+) -> None:
+    """L1 transactional GPU/NPU slot conflict lock across active sandboxes and active pipeline_tasks."""
+    total_gpus = infer_machine_gpu_count(machine)
+    req_slots = parse_gpu_slot_set(gpu_indices, total_gpus=total_gpus)
+    if not req_slots:
+        raise HTTPException(
+            status_code=400,
+            detail=_three_part_msg(
+                "加速卡槽参数无效",
+                f"无法从 gpu_indices='{gpu_indices}' 解析出合法的 GPU/NPU 卡槽编号",
+                "请填写有效卡号（如 0、0,1、0-3 或 all）后重试。",
+            ),
+        )
+
+    mid = machine["id"]
+    m_name = machine.get("name") or mid
+    exempt_sb = (exempt_sandbox_id or "").strip()
+    occupied_all: set[int] = set()
+    conflicts: list[str] = []
+
+    sb_rows = conn.execute(
+        "SELECT id, name, container_name, gpu_indices, status FROM sandboxes WHERE machine_id = ? AND status IN ('starting', 'running')",
+        (mid,),
+    ).fetchall()
+    for sb in sb_rows:
+        sb_slots = parse_gpu_slot_set(sb["gpu_indices"], total_gpus=total_gpus)
+        occupied_all.update(sb_slots)
+        if exempt_sb and sb["id"] == exempt_sb:
+            continue
+        inter = sorted(req_slots & sb_slots)
+        if inter:
+            conflicts.append(
+                f"受管沙箱「{sb['name']}」({sb['id']}，状态={sb['status']}，占用卡槽 {sb['gpu_indices']})"
+            )
+
+    task_rows = conn.execute(
+        """
+        SELECT id, name, task_mode, gpu_indices, sandbox_id, only_preflight, status
+        FROM pipeline_tasks
+        WHERE machine_id = ? AND status IN ('queued', 'running')
+        """,
+        (mid,),
+    ).fetchall()
+    for tk in task_rows:
+        if _is_preflight_only_task(tk["task_mode"], tk["only_preflight"]):
+            continue
+        tk_sb = (tk["sandbox_id"] or "").strip()
+        tk_slots = parse_gpu_slot_set(tk["gpu_indices"], total_gpus=total_gpus)
+        occupied_all.update(tk_slots)
+        if exempt_sb and tk_sb == exempt_sb:
+            continue
+        inter = sorted(req_slots & tk_slots)
+        if inter:
+            conflicts.append(
+                f"流水线任务「{tk['name']}」({tk['id']}，状态={tk['status']}，占用卡槽 {tk['gpu_indices']})"
+            )
+
+    if conflicts:
+        cap = total_gpus if (total_gpus and total_gpus > 0) else max(8, max(occupied_all | req_slots) + 1)
+        free_slots = sorted(set(range(min(cap, 64))) - occupied_all)
+        free_hint = (
+            f"建议改选当前空闲卡槽：{','.join(str(x) for x in free_slots[:12])}，或显式绑定复用已就绪的同源受管沙箱。"
+            if free_slots
+            else "当前节点已无空闲卡槽，请先停止现有受管沙箱、等待运行中任务结束，或显式绑定复用已就绪的同源受管沙箱。"
+        )
+        raise HTTPException(
+            status_code=409,
+            detail=_three_part_msg(
+                f"节点「{m_name}」加速卡槽 [{gpu_indices}] 存在并发占用冲突",
+                f"请求卡槽正被以下活跃作业锁定：{'；'.join(conflicts[:3])}",
+                free_hint,
+            ),
+        )
+
+
+def _validate_external_kv_cache_guardrail(
+    machine: dict[str, Any] | sqlite3.Row,
+    *,
+    external_cache_type: str | None = "none",
+    external_cache_path: str | None = "",
+    external_cache_gb: float | None = None,
+    offload_config: dict[str, Any] | None = None,
+) -> None:
+    """Two-tier external KV cache capacity guardrail against probed host DRAM and mount disk telemetry."""
+    ext_type = (external_cache_type or "none").strip().lower()
+    ext_path = (external_cache_path or "").strip()
+    ext_gb = float(external_cache_gb) if external_cache_gb is not None else 0.0
+    ocfg = offload_config if isinstance(offload_config, dict) else {}
+
+    dram_types = {"dram", "cpu_ram", "host_dram", "ram", "memory", "cpu"}
+    dram_quota_gb = ext_gb if (ext_type in dram_types and ext_gb > 0) else 0.0
+    cpu_c = ocfg.get("cpu_ram") if isinstance(ocfg.get("cpu_ram"), dict) else {}
+    if cpu_c.get("enabled") and cpu_c.get("quota_gb") is not None:
+        try:
+            dram_quota_gb = max(dram_quota_gb, float(cpu_c["quota_gb"]))
+        except (TypeError, ValueError):
+            pass
+
+    disk_checks: list[tuple[str, float]] = []
+    if ext_type not in ("none", "") and ext_type not in dram_types and ext_gb > 0:
+        disk_checks.append((ext_path, ext_gb))
+    for tier_key in ("local_disk", "shared_storage"):
+        tc = ocfg.get(tier_key) if isinstance(ocfg.get(tier_key), dict) else {}
+        if tc.get("enabled") and tc.get("quota_gb") is not None:
+            try:
+                q_gb = float(tc["quota_gb"])
+                if q_gb > 0:
+                    disk_checks.append((str(tc.get("path") or ext_path).strip(), q_gb))
+            except (TypeError, ValueError):
+                pass
+
+    if dram_quota_gb <= 0 and not disk_checks:
+        return
+
+    raw_probe = machine["last_probe_json"] if "last_probe_json" in machine.keys() else None
+    if not raw_probe:
+        return
+    try:
+        probe = json.loads(raw_probe) if isinstance(raw_probe, str) else raw_probe
+    except Exception:
+        return
+    if not isinstance(probe, dict) or probe.get("error"):
+        return
+
+    m_name = machine["name"] or machine["id"]
+
+    # 1. DRAM overload guardrail: dram_quota_gb <= max(0, mem_avail_gb - 16)
+    if dram_quota_gb > 0:
+        storage_sub = probe.get("storage") if isinstance(probe.get("storage"), dict) else {}
+        mem_avail_raw = (
+            probe.get("memAvailableGiB")
+            if probe.get("memAvailableGiB") is not None
+            else probe.get("mem_avail_gb")
+            if probe.get("mem_avail_gb") is not None
+            else probe.get("mem_available_gb")
+            if probe.get("mem_available_gb") is not None
+            else probe.get("memAvailGiB")
+            if probe.get("memAvailGiB") is not None
+            else storage_sub.get("memAvailableGiB")
+        )
+        if mem_avail_raw is not None:
+            try:
+                mem_avail_gb = float(mem_avail_raw)
+            except (TypeError, ValueError):
+                mem_avail_gb = 0.0
+            if mem_avail_gb > 0:
+                safe_dram_gb = max(0.0, round(mem_avail_gb - 16.0, 2))
+                if dram_quota_gb > safe_dram_gb:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=_three_part_msg(
+                            f"节点「{m_name}」外置 DRAM KV Cache 配额超限（申请 {dram_quota_gb:.1f} GiB > 安全上限 {safe_dram_gb:.1f} GiB）",
+                            f"目标机实测可用内存为 {mem_avail_gb:.1f} GiB，扣除强制预留的 16 GiB 系统与工作进程安全水位后不足以承载该配额，存在触发宿主机 OOM Killer 风险",
+                            f"请将外置 DRAM 缓存配额调低至 {safe_dram_gb:.1f} GiB 以内，或改用 NVMe / 共享存储分层缓存。",
+                        ),
+                    )
+
+    # 2. Disk mount overload guardrail: projected total usage <= 85% AND quota <= mount_free_gb * 0.95
+    if disk_checks:
+        storage_sub = probe.get("storage") if isinstance(probe.get("storage"), dict) else {}
+        raw_mounts = (
+            probe.get("mounts")
+            or probe.get("disks")
+            or probe.get("filesystems")
+            or storage_sub.get("mounts")
+            or []
+        )
+        mounts: list[dict[str, Any]] = [x for x in raw_mounts if isinstance(x, dict)]
+
+        for target_path, disk_quota_gb in disk_checks:
+            matched: dict[str, Any] | None = None
+            if mounts:
+                best_len = -1
+                tp = target_path or "/"
+                for mnt in mounts:
+                    mp = str(mnt.get("mountpoint") or mnt.get("mount") or mnt.get("path") or "").strip()
+                    if not mp:
+                        continue
+                    if tp == mp or tp.startswith(mp.rstrip("/") + "/") or mp == "/":
+                        if len(mp) > best_len:
+                            best_len = len(mp)
+                            matched = mnt
+                if matched is None and len(mounts) == 1:
+                    matched = mounts[0]
+
+            tot_raw = (
+                (matched or {}).get("totalGiB")
+                if (matched or {}).get("totalGiB") is not None
+                else (matched or {}).get("total_gb")
+                if (matched or {}).get("total_gb") is not None
+                else probe.get("mount_total_gb")
+                if probe.get("mount_total_gb") is not None
+                else probe.get("disk_total_gb")
+            )
+            free_raw = (
+                (matched or {}).get("availGiB")
+                if (matched or {}).get("availGiB") is not None
+                else (matched or {}).get("free_gb")
+                if (matched or {}).get("free_gb") is not None
+                else (matched or {}).get("avail_gb")
+                if (matched or {}).get("avail_gb") is not None
+                else (matched or {}).get("mount_free_gb")
+                if (matched or {}).get("mount_free_gb") is not None
+                else probe.get("mount_free_gb")
+                if probe.get("mount_free_gb") is not None
+                else probe.get("disk_free_gb")
+            )
+            used_raw = (
+                (matched or {}).get("usedGiB")
+                if (matched or {}).get("usedGiB") is not None
+                else (matched or {}).get("used_gb")
+                if (matched or {}).get("used_gb") is not None
+                else probe.get("mount_used_gb")
+                if probe.get("mount_used_gb") is not None
+                else probe.get("disk_used_gb")
+            )
+
+            mount_total_gb = float(tot_raw) if tot_raw is not None else None
+            mount_free_gb = float(free_raw) if free_raw is not None else None
+            mount_used_gb = (
+                float(used_raw)
+                if used_raw is not None
+                else (max(0.0, mount_total_gb - mount_free_gb) if (mount_total_gb is not None and mount_free_gb is not None) else None)
+            )
+            mp_label = str((matched or {}).get("mountpoint") or (matched or {}).get("mount") or target_path or "/")
+
+            exceed_85_total = False
+            proj_pct = 0.0
+            if mount_total_gb is not None and mount_total_gb > 0 and mount_used_gb is not None:
+                proj_pct = ((mount_used_gb + disk_quota_gb) / mount_total_gb) * 100.0
+                if (mount_used_gb + disk_quota_gb) / mount_total_gb > 0.85:
+                    exceed_85_total = True
+
+            exceed_95_free = False
+            if mount_free_gb is not None and mount_free_gb >= 0:
+                if disk_quota_gb > mount_free_gb * 0.95:
+                    exceed_95_free = True
+
+            if exceed_85_total or exceed_95_free:
+                caps: list[float] = []
+                if mount_total_gb is not None and mount_total_gb > 0 and mount_used_gb is not None:
+                    caps.append(max(0.0, mount_total_gb * 0.85 - mount_used_gb))
+                if mount_free_gb is not None and mount_free_gb >= 0:
+                    caps.append(max(0.0, mount_free_gb * 0.95))
+                safe_disk_gb = round(min(caps), 1) if caps else 0.0
+                reason_parts = []
+                if exceed_85_total and mount_total_gb:
+                    reason_parts.append(f"挂载点 {mp_label} 预计总使用率将达 {proj_pct:.1f}%（超过 85% 安全水位上限）")
+                if exceed_95_free and mount_free_gb is not None:
+                    reason_parts.append(f"申请配额超过挂载点 {mp_label} 剩余可用空间（{mount_free_gb:.1f} GiB）的 95% 红线")
+                raise HTTPException(
+                    status_code=409,
+                    detail=_three_part_msg(
+                        f"节点「{m_name}」外置磁盘 KV Cache 配额超限（申请 {disk_quota_gb:.1f} GiB > 安全上限 {safe_disk_gb:.1f} GiB）",
+                        "；".join(reason_parts) + "，强行挂载写入将引发磁盘写满与宿主机故障",
+                        f"请将外置磁盘缓存配额下调至 {safe_disk_gb:.1f} GiB 以内，或更换剩余空间充足的存储挂载路径。",
+                    ),
+                )
+
+
+def reconcile_orphan_jobs_on_startup(conn: sqlite3.Connection | None = None) -> dict[str, int]:
+    """L3 Startup Reconciliation: heal orphaned runs/tasks/releases/exports/sandboxes left by controller restart."""
+    close_after = conn is None
+    if conn is None:
+        conn = get_conn()
+    stats = {
+        "paused_day0_runs": 0,
+        "failed_day0_runs": 0,
+        "failed_tasks": 0,
+        "failed_releases": 0,
+        "failed_exports": 0,
+        "stopped_sandboxes": 0,
+    }
+    try:
+        now = utc_now()
+        # 1. Reconcile orphaned day0_runs ('queued' / 'running')
+        d0_rows = conn.execute(
+            "SELECT id, messages_json, toolbox_state_json, log_text FROM day0_runs WHERE status IN ('queued', 'running')"
+        ).fetchall()
+        for r in d0_rows:
+            try:
+                msgs = json.loads(r["messages_json"] or "[]")
+                msg_cnt = len(msgs) if isinstance(msgs, list) else 0
+            except Exception:
+                msg_cnt = 0
+            try:
+                tb = json.loads(r["toolbox_state_json"] or "{}")
+                has_oc = bool(isinstance(tb, dict) and str(tb.get("opencode_session_id") or "").strip())
+            except Exception:
+                has_oc = False
+            prev_log = (r["log_text"] or "").strip()
+            if msg_cnt > 2 or has_oc:
+                note = "控制面服务重启自愈：检测到有效检查点，已自动转为暂停状态（可随时从中断处继续运行）。"
+                new_log = f"{prev_log}\n[STARTUP] {note}".strip() if prev_log else f"[STARTUP] {note}"
+                conn.execute(
+                    "UPDATE day0_runs SET status = 'paused', paused_at = ?, error_message = ?, log_text = ?, updated_at = ? WHERE id = ?",
+                    (now, note, new_log, now, r["id"]),
+                )
+                stats["paused_day0_runs"] += 1
+            else:
+                note = "因控制面服务重启中断，当前运行尚未生成可续跑检查点，已自动收敛为失败状态。"
+                new_log = f"{prev_log}\n[STARTUP] {note}".strip() if prev_log else f"[STARTUP] {note}"
+                conn.execute(
+                    "UPDATE day0_runs SET status = 'failed', finished_at = ?, error_message = ?, log_text = ?, updated_at = ? WHERE id = ?",
+                    (now, note, new_log, now, r["id"]),
+                )
+                stats["failed_day0_runs"] += 1
+
+        # 2. Reconcile orphaned pipeline_tasks ('queued' / 'running') & any temporary sandboxes they created
+        orphan_tasks = conn.execute(
+            "SELECT id, sandbox_id, round_id FROM pipeline_tasks WHERE status IN ('queued', 'running')"
+        ).fetchall()
+        for tk in orphan_tasks:
+            sb_id = (tk["sandbox_id"] or "").strip()
+            if sb_id:
+                sb_row = conn.execute("SELECT id, work_dir, status FROM sandboxes WHERE id = ?", (sb_id,)).fetchone()
+                if sb_row and sb_row["status"] in ("starting", "running"):
+                    wdir = (sb_row["work_dir"] or "").rstrip("/")
+                    if sb_row["status"] == "starting" or wdir.endswith(f"/runs/{tk['id']}"):
+                        conn.execute(
+                            """
+                            UPDATE sandboxes
+                            SET status = 'stopped', health_ok = 0, stopped_at = ?,
+                                error_message = '因控制面服务重启中断，关联任务未完成，已自动释放临时沙箱卡槽锁',
+                                updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (now, now, sb_id),
+                        )
+                        stats["stopped_sandboxes"] += 1
+            if (tk["round_id"] or "").strip():
+                conn.execute(
+                    "UPDATE campaign_rounds SET decision = 'rejected', updated_at = ? WHERE id = ? AND decision = 'running'",
+                    (now, tk["round_id"]),
+                )
+        if orphan_tasks:
+            cur_t = conn.execute(
+                """
+                UPDATE pipeline_tasks
+                SET status = 'failed',
+                    current_step = '服务重启中断',
+                    error_message = '因控制面服务重启中断，流水线任务已自动收敛为失败并释放卡槽锁',
+                    finished_at = ?,
+                    updated_at = ?
+                WHERE status IN ('queued', 'running')
+                """,
+                (now, now),
+            )
+            stats["failed_tasks"] = int(cur_t.rowcount or 0)
+
+        # 3. Reconcile orphaned releases ('queued' / 'running' / 'building')
+        cur_rel = conn.execute(
+            """
+            UPDATE releases
+            SET status = 'failed',
+                error_message = '因控制面服务重启中断，镜像构建与发布作业已自动收敛为失败',
+                finished_at = ?,
+                updated_at = ?
+            WHERE status IN ('queued', 'running', 'building')
+            """,
+            (now, now),
+        )
+        stats["failed_releases"] = int(cur_rel.rowcount or 0)
+
+        # 4. Reconcile orphaned evolution_exports ('queued' / 'running' / 'building')
+        cur_exp = conn.execute(
+            """
+            UPDATE evolution_exports
+            SET status = 'failed',
+                privacy_report = CASE WHEN privacy_report = '' THEN '因控制面服务重启中断' ELSE privacy_report END,
+                updated_at = ?
+            WHERE status IN ('queued', 'running', 'building')
+            """,
+            (now,),
+        )
+        stats["failed_exports"] = int(cur_exp.rowcount or 0)
+
+        # 5. Reconcile orphaned unready sandboxes ('starting') -> 'stopped' so 0 zombie slot locks remain
+        cur_sb = conn.execute(
+            """
+            UPDATE sandboxes
+            SET status = 'stopped',
+                health_ok = 0,
+                stopped_at = ?,
+                error_message = '因控制面服务重启中断，启动中未就绪沙箱已自动收敛停止并释放卡槽锁',
+                updated_at = ?
+            WHERE status = 'starting'
+            """,
+            (now, now),
+        )
+        stats["stopped_sandboxes"] += int(cur_sb.rowcount or 0)
+
+        conn.commit()
+        return stats
+    finally:
+        if close_after:
+            conn.close()
+
+
 @app.on_event("startup")
 def _on_startup() -> None:
     global _REAPER_STARTED
     init_db()
+    try:
+        reconcile_orphan_jobs_on_startup()
+    except Exception:
+        pass
     # Auto-import built-in environment packages once when present under <data>/builtin
     try:
         broot = get_builtin_root()
@@ -186,31 +625,54 @@ def _row_to_ai_model(row: sqlite3.Row) -> dict[str, Any]:
 
 def _row_to_receipt(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
-    payload = json.loads(d.pop("payload_json"))
+    payload = json.loads(d.pop("payload_json") or "{}")
     raw_json = d.pop("raw_receipt_json", "") or ""
     logprob_ref = d.pop("logprob_ref_json", "") or ""
+    gp_col = d.get("gates_passed")
+    gates_passed_val = payload.get("gatesPassed") if gp_col is None and "gatesPassed" in payload else (None if gp_col is None else bool(gp_col))
+    phase_tag_val = d["phase_tag"] if d.get("phase_tag") is not None else (payload.get("phaseTag") or "")
+    campaign_id_val = d["campaign_id"] if d.get("campaign_id") is not None else (payload.get("campaignId") or "")
+    round_id_val = d["round_id"] if d.get("round_id") is not None else (payload.get("roundId") or "")
+    is_baseline_val = bool(d.get("is_agent_baseline"))
+    signoff_obj = {
+        "status": d["signoff_status"],
+        "reviewer": d["signoff_reviewer"],
+        "note": d["signoff_note"],
+        "at": d["signoff_at"],
+    }
     return {
         **payload,
         "id": d["id"],
         "schema": d["schema_version"],
-        "isAgentBaseline": bool(d["is_agent_baseline"]),
+        "suiteId": d["suite_id"] if d.get("suite_id") is not None else payload.get("suiteId"),
+        "receiptKind": d.get("receipt_kind") or payload.get("receiptKind") or "standard",
+        "engine": d["engine"] if d.get("engine") else (payload.get("engine") or ""),
+        "version": d["version"] if d.get("version") else (payload.get("version") or ""),
+        "model": d["model"] if d.get("model") else (payload.get("model") or ""),
+        "hardware": d["hardware"] if d.get("hardware") else (payload.get("hardware") or ""),
+        "tpSize": d["tp_size"] if d.get("tp_size") is not None else payload.get("tpSize"),
+        "gatesPassed": gates_passed_val,
+        "gateCaseCount": int(d["gate_case_count"]) if d.get("gate_case_count") is not None else int(payload.get("gateCaseCount") or 0),
+        "gatePassedCount": int(d["gate_passed_count"]) if d.get("gate_passed_count") is not None else int(payload.get("gatePassedCount") or 0),
         "hasRawReceipt": bool(raw_json.strip().startswith("{")),
         "hasLogprobRef": bool(logprob_ref.strip().startswith("{")),
-        "taskId": d.get("task_id") or payload.get("taskId") or "",
-        "phaseTag": d.get("phase_tag") or payload.get("phaseTag") or "",
-        "incumbentReceiptId": d.get("incumbent_receipt_id") or payload.get("incumbentReceiptId") or "",
-        "verdictStatus": d.get("verdict_status") or payload.get("verdictStatus") or "",
+        "taskId": d["task_id"] if d.get("task_id") is not None else (payload.get("taskId") or ""),
+        "incumbentReceiptId": d["incumbent_receipt_id"] if d.get("incumbent_receipt_id") is not None else (payload.get("incumbentReceiptId") or ""),
+        "verdictStatus": d["verdict_status"] if d.get("verdict_status") else (payload.get("verdictStatus") or ""),
         "weightedTpsGainPct": d.get("weighted_tps_gain_pct") if d.get("weighted_tps_gain_pct") is not None else payload.get("weightedTpsGainPct"),
         "markdownReport": d.get("markdown_report") or payload.get("markdownReport") or "",
-        "sandboxId": d.get("sandbox_id") or payload.get("sandboxId") or "",
-        "campaignId": d.get("campaign_id") or "",
-        "roundId": d.get("round_id") or "",
-        "signoff": {
-            "status": d["signoff_status"],
-            "reviewer": d["signoff_reviewer"],
-            "note": d["signoff_note"],
-            "at": d["signoff_at"],
-        },
+        "sandboxId": d["sandbox_id"] if d.get("sandbox_id") is not None else (payload.get("sandboxId") or ""),
+        # Governance shell fields unconditionally override **payload after expansion
+        "phaseTag": phase_tag_val,
+        "phase_tag": phase_tag_val,
+        "campaignId": campaign_id_val,
+        "campaign_id": campaign_id_val,
+        "roundId": round_id_val,
+        "round_id": round_id_val,
+        "isAgentBaseline": is_baseline_val,
+        "is_agent_baseline": is_baseline_val,
+        "signoff": signoff_obj,
+        "signoff_note": d["signoff_note"] or "",
         "importedAt": d["imported_at"],
     }
 
@@ -443,12 +905,17 @@ class RoleBindingUpdate(BaseModel):
     auto_trigger_enabled: bool | None = None
 
 
+class RoleResetRequest(BaseModel):
+    keep_models: bool = False
+
+
 class SignoffRequest(BaseModel):
     status: str = Field(..., pattern="^(pending|approved|rejected)$")
     reviewer: str = Field(..., min_length=1, max_length=64)
     note: str = ""
     bind_baseline: bool = False
     stop_sandbox: bool = True
+    keep_sandbox_30m: bool = False
 
 
 class BaselineToggle(BaseModel):
@@ -503,6 +970,10 @@ class SandboxCreate(BaseModel):
     enable_prefix_caching: bool = True
     extra_args: str = ""
     auto_stop_hours: int = Field(4, ge=1, le=72)
+    external_cache_type: str = "none"
+    external_cache_path: str = ""
+    external_cache_gb: float | None = None
+    offload_config: dict[str, Any] = Field(default_factory=dict)
 
 
 class ReleaseCreate(BaseModel):
@@ -637,7 +1108,6 @@ class EvolutionExportCreate(BaseModel):
     receipt_id: str = ""
     remote_url: str = ""
     target_branch: str = ""
-    force_ignore_privacy: bool = False
     created_by: str = "杨家玮"
 
 
@@ -774,6 +1244,186 @@ class CampaignRoundUpdate(BaseModel):
 @app.get("/api/health")
 def api_health() -> dict[str, Any]:
     return {"ok": True, "service": "xforge-backend", "timeUtc": utc_now()}
+
+
+@app.get("/api/poll/active")
+def api_poll_active() -> dict[str, Any]:
+    """Lightweight active-job summary polling endpoint (< 8KB; never reads log_text or raw_receipt_json)."""
+    conn = get_conn()
+    try:
+        running_tasks = int(
+            conn.execute("SELECT COUNT(*) FROM pipeline_tasks WHERE status IN ('queued', 'running')").fetchone()[0]
+        )
+        running_day0 = int(
+            conn.execute("SELECT COUNT(*) FROM day0_runs WHERE status IN ('queued', 'running')").fetchone()[0]
+        )
+        running_sandboxes = int(
+            conn.execute("SELECT COUNT(*) FROM sandboxes WHERE status IN ('starting', 'running')").fetchone()[0]
+        )
+        building_releases = int(
+            conn.execute("SELECT COUNT(*) FROM releases WHERE status IN ('queued', 'running', 'building')").fetchone()[0]
+        )
+        building_exports = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM evolution_exports WHERE status IN ('queued', 'running', 'building')"
+            ).fetchone()[0]
+        )
+        pending_reviews = int(
+            conn.execute("SELECT COUNT(*) FROM receipts WHERE signoff_status = 'pending'").fetchone()[0]
+        )
+        open_issues = int(
+            conn.execute("SELECT COUNT(*) FROM issues WHERE status IN ('open', 'in-progress')").fetchone()[0]
+        )
+
+        active_tasks = [
+            {
+                "id": r["id"],
+                "name": (r["name"] or "")[:80],
+                "task_mode": r["task_mode"],
+                "machine_id": r["machine_id"],
+                "gpu_indices": r["gpu_indices"],
+                "weight_id": r["weight_id"],
+                "sandbox_id": r["sandbox_id"] or "",
+                "campaign_id": r["campaign_id"] or "",
+                "round_id": r["round_id"] or "",
+                "status": r["status"],
+                "current_step": (r["current_step"] or "")[:80],
+                "started_at": r["started_at"],
+                "updated_at": r["updated_at"],
+            }
+            for r in conn.execute(
+                """
+                SELECT id, name, task_mode, machine_id, gpu_indices, weight_id,
+                       sandbox_id, campaign_id, round_id, status, current_step, started_at, updated_at
+                FROM pipeline_tasks
+                WHERE status IN ('queued', 'running')
+                ORDER BY updated_at DESC
+                LIMIT 10
+                """
+            ).fetchall()
+        ]
+
+        active_day0_runs = [
+            {
+                "id": r["id"],
+                "task_id": r["task_id"],
+                "campaign_id": r["campaign_id"] or "",
+                "machine_id": r["machine_id"] or "",
+                "attempt_no": r["attempt_no"],
+                "status": r["status"],
+                "backend": r["backend"] or "",
+                "model_type": (r["model_type"] or "")[:48],
+                "ai_model_label": (r["ai_model_label"] or "")[:64],
+                "current_step": int(r["current_step"] or 0),
+                "total_tokens_est": int(r["total_tokens_est"] or 0),
+                "started_at": r["started_at"],
+                "updated_at": r["updated_at"],
+            }
+            for r in conn.execute(
+                """
+                SELECT id, task_id, campaign_id, machine_id, attempt_no, status,
+                       backend, model_type, ai_model_label, current_step, total_tokens_est,
+                       started_at, updated_at
+                FROM day0_runs
+                WHERE status IN ('queued', 'running')
+                ORDER BY updated_at DESC
+                LIMIT 10
+                """
+            ).fetchall()
+        ]
+
+        active_sandboxes = [
+            {
+                "id": r["id"],
+                "name": (r["name"] or "")[:64],
+                "machine_id": r["machine_id"],
+                "weight_id": r["weight_id"],
+                "gpu_indices": r["gpu_indices"],
+                "serve_port": r["serve_port"],
+                "served_model_name": (r["served_model_name"] or "")[:64],
+                "container_name": r["container_name"],
+                "endpoint_url": r["endpoint_url"],
+                "status": r["status"],
+                "health_ok": None if r["health_ok"] is None else bool(r["health_ok"]),
+                "expires_at": r["expires_at"],
+                "updated_at": r["updated_at"],
+            }
+            for r in conn.execute(
+                """
+                SELECT id, name, machine_id, weight_id, gpu_indices, serve_port,
+                       served_model_name, container_name, endpoint_url, status,
+                       health_ok, expires_at, updated_at
+                FROM sandboxes
+                WHERE status IN ('starting', 'running')
+                ORDER BY updated_at DESC
+                LIMIT 10
+                """
+            ).fetchall()
+        ]
+
+        # Compute deterministic short hash over lightweight metadata aggregates (zero blob reads)
+        fp_parts: list[str] = [
+            f"counts:{running_tasks},{running_day0},{running_sandboxes},{building_releases},{building_exports},{pending_reviews},{open_issues}"
+        ]
+        for tbl in (
+            "machines",
+            "model_weights",
+            "component_versions",
+            "base_images",
+            "offline_envs",
+            "optimization_campaigns",
+            "campaign_rounds",
+            "pipeline_tasks",
+            "sandboxes",
+            "releases",
+            "evolution_exports",
+            "issues",
+        ):
+            agg = conn.execute(f"SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM {tbl}").fetchone()
+            fp_parts.append(f"{tbl}:{agg[0]}:{agg[1]}")
+        d0_agg = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(current_step), 0) FROM day0_runs"
+        ).fetchone()
+        fp_parts.append(f"day0:{d0_agg[0]}:{d0_agg[1]}:{d0_agg[2]}")
+        ev_max = conn.execute("SELECT COALESCE(MAX(id), 0) FROM agent_events").fetchone()[0]
+        fp_parts.append(f"events:{ev_max}")
+        rcp_agg = conn.execute(
+            """
+            SELECT COUNT(*), COALESCE(MAX(imported_at), ''), COALESCE(MAX(signoff_at), ''),
+                   COALESCE(SUM(is_agent_baseline), 0),
+                   COALESCE(GROUP_CONCAT(id || ':' || signoff_status || ':' || COALESCE(phase_tag, '') || ':' || COALESCE(campaign_id, '') || ':' || COALESCE(round_id, '') || ':' || COALESCE(signoff_note, ''), '|'), '')
+            FROM (SELECT id, imported_at, signoff_at, is_agent_baseline, signoff_status, phase_tag, campaign_id, round_id, signoff_note FROM receipts ORDER BY id DESC LIMIT 60)
+            """
+        ).fetchone()
+        rcp_total = conn.execute("SELECT COUNT(*) FROM receipts").fetchone()[0]
+        fp_parts.append(f"receipts:{rcp_total}:{rcp_agg[1]}:{rcp_agg[2]}:{rcp_agg[3]}:{rcp_agg[4]}")
+        state_version = hashlib.sha256(";".join(fp_parts).encode("utf-8")).hexdigest()[:12]
+    finally:
+        conn.close()
+
+    has_active = bool(
+        running_tasks > 0
+        or running_day0 > 0
+        or running_sandboxes > 0
+        or building_releases > 0
+        or building_exports > 0
+    )
+    return {
+        "ok": True,
+        "server_time_utc": utc_now(),
+        "has_active": has_active,
+        "state_version": state_version,
+        "counts": {
+            "running_tasks": running_tasks,
+            "running_day0": running_day0,
+            "running_sandboxes": running_sandboxes,
+            "pending_reviews": pending_reviews,
+            "open_issues": open_issues,
+        },
+        "active_tasks": active_tasks,
+        "active_day0_runs": active_day0_runs,
+        "active_sandboxes": active_sandboxes,
+    }
 
 
 @app.get("/api/bootstrap")
@@ -1039,14 +1689,49 @@ def update_machine(machine_id: str, body: MachineUpdate) -> dict[str, Any]:
 def delete_machine(machine_id: str) -> dict[str, Any]:
     conn = get_conn()
     try:
-        ref_count = conn.execute("SELECT COUNT(*) FROM model_weights WHERE machine_id = ?", (machine_id,)).fetchone()[0]
-        if ref_count > 0:
-            raise HTTPException(status_code=409, detail=f"该算力机器下仍关联 {ref_count} 个模型权重记录，请先解除权重登记后再删除。")
-        cur = conn.execute("DELETE FROM machines WHERE id = ?", (machine_id,))
-        conn.commit()
-        if cur.rowcount == 0:
+        m = conn.execute("SELECT id, name FROM machines WHERE id = ?", (machine_id,)).fetchone()
+        if not m:
             raise HTTPException(status_code=404, detail="未找到目标算力机器")
+
+        ref_checks = [
+            ("模型权重", "SELECT COUNT(*) FROM model_weights WHERE machine_id = ?", (machine_id,)),
+            ("优化项目", "SELECT COUNT(*) FROM optimization_campaigns WHERE machine_id = ?", (machine_id,)),
+            ("流水线任务", "SELECT COUNT(*) FROM pipeline_tasks WHERE machine_id = ?", (machine_id,)),
+            ("受管沙箱", "SELECT COUNT(*) FROM sandboxes WHERE machine_id = ?", (machine_id,)),
+            ("镜像发布记录", "SELECT COUNT(*) FROM releases WHERE machine_id = ?", (machine_id,)),
+            ("离线运行依赖", "SELECT COUNT(*) FROM offline_envs WHERE machine_id = ?", (machine_id,)),
+            ("组件版本制品", "SELECT COUNT(*) FROM component_versions WHERE artifact_machine_id = ?", (machine_id,)),
+            ("代码成果导出", "SELECT COUNT(*) FROM evolution_exports WHERE machine_id = ?", (machine_id,)),
+        ]
+        hit_refs: list[str] = []
+        for label, sql, params in ref_checks:
+            cnt = int(conn.execute(sql, params).fetchone()[0] or 0)
+            if cnt > 0:
+                hit_refs.append(f"{label} {cnt} 条")
+        if hit_refs:
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"无法删除算力机器「{m['name']}」",
+                    f"该节点仍被以下资产或作业记录关联引用：{'、'.join(hit_refs)}",
+                    "请先停止并删除关联沙箱，清理或解绑该节点下的模型权重、优化项目、流水线任务、离线依赖、组件版本与发布/导出记录后再执行删除。",
+                ),
+            )
+
+        conn.execute("UPDATE day0_runs SET machine_id = '' WHERE machine_id = ?", (machine_id,))
+        conn.execute("DELETE FROM machines WHERE id = ?", (machine_id,))
+        conn.commit()
         return {"deleted": True, "id": machine_id}
+    except sqlite3.IntegrityError as exc:
+        conn.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=_three_part_msg(
+                f"无法删除算力机器 ({machine_id})",
+                "数据库中仍存在受外键约束保护的关联资产或历史作业记录",
+                "请先解绑或清理关联的模型权重、沙箱、任务与交付记录后再删除。",
+            ),
+        ) from exc
     finally:
         conn.close()
 
@@ -1058,6 +1743,7 @@ def api_probe_machine(machine_id: str) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM machines WHERE id = ?", (machine_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="未找到目标算力机器")
+        _assert_machine_not_forbidden(row, "硬件与遥测探测")
         machine = dict(row)
         ok, payload, err = probe_machine(machine)
         now = utc_now()
@@ -1089,11 +1775,37 @@ def api_probe_machine_storage(machine_id: str, body: dict[str, Any] | None = Non
         row = conn.execute("SELECT * FROM machines WHERE id = ?", (machine_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="未找到目标算力机器")
+        _assert_machine_not_forbidden(row, "存储与内存水位探测")
         m = dict(row)
     finally:
         conn.close()
     check_path = str((body or {}).get("check_path") or "").strip()
     ok, data, err = probe_machine_storage(m, check_path=check_path)
+    if ok and isinstance(data, dict):
+        conn = get_conn()
+        try:
+            prev_raw = m.get("last_probe_json")
+            prev_obj: dict[str, Any] = {}
+            if prev_raw:
+                try:
+                    parsed = json.loads(prev_raw)
+                    if isinstance(parsed, dict) and not parsed.get("error"):
+                        prev_obj = parsed
+                except Exception:
+                    prev_obj = {}
+            if data.get("memAvailableGiB") is not None:
+                prev_obj["memAvailableGiB"] = data["memAvailableGiB"]
+            if data.get("memTotalGiB") is not None:
+                prev_obj["memTotalGiB"] = data["memTotalGiB"]
+            if isinstance(data.get("mounts"), list):
+                prev_obj["mounts"] = data["mounts"]
+            conn.execute(
+                "UPDATE machines SET last_probe_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(prev_obj, ensure_ascii=False), utc_now(), machine_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
     return {"ok": ok, "machineId": machine_id, "machineName": m["name"], "storage": data, "error": err}
 
 
@@ -1104,6 +1816,7 @@ def api_scan_weights(machine_id: str, body: ScanWeightsRequest) -> dict[str, Any
         row = conn.execute("SELECT * FROM machines WHERE id = ?", (machine_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="未找到目标算力机器")
+        _assert_machine_not_forbidden(row, "模型权重目录扫描")
         ok, result, err = scan_weights_on_machine(dict(row), body.base_dir.strip())
         if not ok:
             raise HTTPException(status_code=400, detail=err)
@@ -1205,11 +1918,44 @@ def update_weight(weight_id: str, body: WeightUpdate) -> dict[str, Any]:
 def delete_weight(weight_id: str) -> dict[str, Any]:
     conn = get_conn()
     try:
-        cur = conn.execute("DELETE FROM model_weights WHERE id = ?", (weight_id,))
-        conn.commit()
-        if cur.rowcount == 0:
+        w = conn.execute("SELECT id, name FROM model_weights WHERE id = ?", (weight_id,)).fetchone()
+        if not w:
             raise HTTPException(status_code=404, detail="未找到目标模型权重记录")
+
+        ref_checks = [
+            ("优化项目", "SELECT COUNT(*) FROM optimization_campaigns WHERE weight_id = ?", (weight_id,)),
+            ("流水线任务", "SELECT COUNT(*) FROM pipeline_tasks WHERE weight_id = ?", (weight_id,)),
+            ("受管沙箱", "SELECT COUNT(*) FROM sandboxes WHERE weight_id = ?", (weight_id,)),
+        ]
+        hit_refs: list[str] = []
+        for label, sql, params in ref_checks:
+            cnt = int(conn.execute(sql, params).fetchone()[0] or 0)
+            if cnt > 0:
+                hit_refs.append(f"{label} {cnt} 条")
+        if hit_refs:
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"无法删除模型权重「{w['name']}」",
+                    f"该模型权重仍被以下记录引用：{'、'.join(hit_refs)}",
+                    "请先停止并删除关联受管沙箱，清理或解绑关联的流水线任务与优化项目后再执行删除（仅移除数据库登记，不删除宿主机磁盘文件）。",
+                ),
+            )
+
+        conn.execute("UPDATE day0_runs SET weight_id = '' WHERE weight_id = ?", (weight_id,))
+        conn.execute("DELETE FROM model_weights WHERE id = ?", (weight_id,))
+        conn.commit()
         return {"deleted": True, "id": weight_id, "diskFilesDeleted": False}
+    except sqlite3.IntegrityError as exc:
+        conn.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=_three_part_msg(
+                f"无法删除模型权重 ({weight_id})",
+                "该权重仍被优化项目、流水线任务或受管沙箱外键引用",
+                "请先清理或解绑关联项目、任务与沙箱后再删除。",
+            ),
+        ) from exc
     finally:
         conn.close()
 
@@ -1225,6 +1971,7 @@ def api_inspect_weight(weight_id: str) -> dict[str, Any]:
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (w["machine_id"],)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="关联算力机器不存在")
+        _assert_machine_not_forbidden(m, "模型权重结构探测")
         ok, meta, err = inspect_weight(dict(m), w["path"], catalog.get("supportMatrix", []))
         now = utc_now()
         conn.execute(
@@ -1649,6 +2396,43 @@ def update_role_binding(role_key: str, body: RoleBindingUpdate) -> dict[str, Any
         conn.close()
 
 
+@app.post("/api/ai/roles/{role_key}/reset")
+def reset_role_binding(role_key: str, body: RoleResetRequest | None = None) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        existing = conn.execute("SELECT * FROM agent_role_bindings WHERE role_key = ?", (role_key,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="未找到目标 Agent 角色")
+        now = utc_now()
+        default_cfg = dict(DEFAULT_RUNTIME_CONFIG)
+        primary_id = None
+        fallback_id = None
+        if body and body.keep_models:
+            for col, attr in (("primary_model_id", "primary"), ("fallback_model_id", "fallback")):
+                cand = existing[col]
+                if cand and conn.execute("SELECT 1 FROM ai_models WHERE id = ? AND enabled = 1", (cand,)).fetchone():
+                    if attr == "primary":
+                        primary_id = cand
+                    else:
+                        fallback_id = cand
+        conn.execute(
+            """
+            UPDATE agent_role_bindings
+            SET primary_model_id = ?, fallback_model_id = ?, runtime_config_json = ?, auto_trigger_enabled = 1, updated_at = ?
+            WHERE role_key = ?
+            """,
+            (primary_id, fallback_id, json.dumps(default_cfg, ensure_ascii=False), now, role_key),
+        )
+        conn.commit()
+        row = dict(conn.execute("SELECT * FROM agent_role_bindings WHERE role_key = ?", (role_key,)).fetchone())
+        row["ok"] = True
+        row["runtime_config"] = merge_runtime_config(row.get("runtime_config_json") or "{}")
+        row["auto_trigger_enabled"] = bool(row.get("auto_trigger_enabled", 1))
+        return row
+    finally:
+        conn.close()
+
+
 # ── 7 & 8. Receipts Vault, Import, Human Sign-off & Baseline Binding ──
 
 @app.post("/api/receipts/import")
@@ -1656,11 +2440,21 @@ def import_receipt(body: ReceiptImportRequest) -> dict[str, Any]:
     raw = body.raw_json
     schema = raw.get("schema_version", "custom.receipt")
     rid = str(raw.get("run_id") or Path(body.filename).stem)
-    fp = raw.get("fingerprint") or {}
-    gates = raw.get("gates") or {}
-    scenarios = raw.get("scenarios") or []
+    fp = raw.get("fingerprint") if isinstance(raw.get("fingerprint"), dict) else {}
+    gates = raw.get("gates") if isinstance(raw.get("gates"), dict) else {}
+    raw_scenarios = raw.get("scenarios") or []
+    if isinstance(raw_scenarios, dict):
+        scenarios = [
+            {"scenario_id": str(k), **(v if isinstance(v, dict) else {})}
+            for k, v in raw_scenarios.items()
+        ]
+    elif isinstance(raw_scenarios, list):
+        scenarios = [s for s in raw_scenarios if isinstance(s, dict)]
+    else:
+        scenarios = []
     b1 = next((s for s in scenarios if s.get("scenario_id") == "b1_128_256"), scenarios[0] if scenarios else None)
 
+    gp_val = gates.get("passed") if "passed" in gates else (gates.get("all_passed") if "all_passed" in gates else raw.get("gates_passed"))
     normalized = {
         "id": rid,
         "schema": schema,
@@ -1668,11 +2462,11 @@ def import_receipt(body: ReceiptImportRequest) -> dict[str, Any]:
         "receiptKind": raw.get("receipt_kind") or "imported",
         "createdAt": raw.get("created_at_utc") or utc_now(),
         "engine": fp.get("engine") or raw.get("engine") or "unknown",
-        "version": fp.get("version") or raw.get("run_key") or "unknown",
+        "version": fp.get("version") or raw.get("version") or raw.get("run_key") or "unknown",
         "model": fp.get("model") or raw.get("model") or "unknown",
         "hardware": fp.get("hardware") or raw.get("hardware") or "unknown",
-        "tpSize": fp.get("tp_size"),
-        "gatesPassed": gates.get("passed") if "passed" in gates else raw.get("gates_passed"),
+        "tpSize": fp.get("tp_size") if fp.get("tp_size") is not None else raw.get("tp_size"),
+        "gatesPassed": gp_val,
         "gateCaseCount": len(gates.get("cases") or []),
         "gatePassedCount": sum(1 for c in (gates.get("cases") or []) if c.get("passed") is True),
         "gateCases": [
@@ -1760,6 +2554,7 @@ def download_raw_receipt(receipt_id: str) -> PlainTextResponse:
 def signoff_receipt(receipt_id: str, body: SignoffRequest) -> dict[str, Any]:
     now = utc_now()
     stopped_sandbox_name = ""
+    kept_sandbox_expires_at = ""
     conn = get_conn()
     try:
         existing = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
@@ -1792,37 +2587,53 @@ def signoff_receipt(receipt_id: str, body: SignoffRequest) -> dict[str, Any]:
                 "UPDATE optimization_campaigns SET best_receipt_id = ?, status = 'milestone_signed', updated_at = ? WHERE id = ?",
                 (receipt_id, now, existing["campaign_id"]),
             )
+
         sb_row = None
         machine_row = None
-        if body.status == "approved" and body.stop_sandbox and existing["sandbox_id"]:
-            sb = conn.execute("SELECT * FROM sandboxes WHERE id = ? AND status = 'running'", (existing["sandbox_id"],)).fetchone()
+        sb_id = (existing["sandbox_id"] or "").strip()
+        if sb_id and body.status in ("approved", "rejected"):
+            sb = conn.execute(
+                "SELECT * FROM sandboxes WHERE id = ? AND status IN ('starting', 'running')",
+                (sb_id,),
+            ).fetchone()
             if sb:
-                sb_row = dict(sb)
-                m = conn.execute("SELECT * FROM machines WHERE id = ?", (sb["machine_id"],)).fetchone()
-                machine_row = dict(m) if m else None
+                keep_on_reject = (body.status == "rejected") and (body.keep_sandbox_30m or (not body.stop_sandbox))
+                if keep_on_reject:
+                    kept_sandbox_expires_at = compute_expiry_utc_minutes(30)
+                    conn.execute(
+                        "UPDATE sandboxes SET expires_at = ?, updated_at = ? WHERE id = ?",
+                        (kept_sandbox_expires_at, now, sb["id"]),
+                    )
+                elif body.stop_sandbox:
+                    sb_row = dict(sb)
+                    m = conn.execute("SELECT * FROM machines WHERE id = ?", (sb["machine_id"],)).fetchone()
+                    machine_row = dict(m) if m else None
         conn.commit()
     finally:
         conn.close()
 
-    if sb_row and machine_row:
-        ok_stop, _ = stop_managed_sandbox(machine_row, sb_row)
-        if ok_stop:
-            stopped_sandbox_name = sb_row["container_name"]
-            conn = get_conn()
-            try:
-                conn.execute(
-                    "UPDATE sandboxes SET status = 'stopped', health_ok = 0, stopped_at = ?, updated_at = ? WHERE id = ?",
-                    (utc_now(), utc_now(), sb_row["id"]),
-                )
-                conn.commit()
-            finally:
-                conn.close()
+    if sb_row:
+        if machine_row:
+            stop_managed_sandbox(machine_row, sb_row)
+        stopped_sandbox_name = sb_row["container_name"]
+        stop_ts = utc_now()
+        conn = get_conn()
+        try:
+            conn.execute(
+                "UPDATE sandboxes SET status = 'stopped', health_ok = 0, stopped_at = ?, updated_at = ? WHERE id = ?",
+                (stop_ts, stop_ts, sb_row["id"]),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
     conn = get_conn()
     try:
         row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
         res = _row_to_receipt(row)
         res["stoppedSandbox"] = stopped_sandbox_name
+        if kept_sandbox_expires_at:
+            res["sandboxExpiresAt"] = kept_sandbox_expires_at
         return res
     finally:
         conn.close()
@@ -1846,29 +2657,239 @@ def toggle_receipt_baseline(receipt_id: str, body: BaselineToggle) -> dict[str, 
 
 
 class ReceiptUpdate(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    phase_tag: str | None = None
+    phaseTag: str | None = None
+    campaign_id: str | None = None
+    campaignId: str | None = None
+    round_id: str | None = None
+    roundId: str | None = None
+    is_agent_baseline: bool | None = None
+    isAgentBaseline: bool | None = None
+    signoff_note: str | None = None
+    note: str | None = None
+    # Metadata fields only mutable on imported receipts (read-only on measured receipts)
     engine: str | None = None
     version: str | None = None
     model: str | None = None
     hardware: str | None = None
+    tp_size: int | None = None
+    tpSize: int | None = None
     suite_id: str | None = None
-    phase_tag: str | None = None
-    campaign_id: str | None = None
+    suiteId: str | None = None
+
+
+class ReceiptBatchDeleteRequest(BaseModel):
+    receipt_ids: list[str] = Field(default_factory=list)
+
+
+_IMMUTABLE_RECEIPT_FACT_KEYS = {
+    "raw_receipt_json",
+    "gates_passed",
+    "gatesPassed",
+    "gate_case_count",
+    "gateCaseCount",
+    "gate_passed_count",
+    "gatePassedCount",
+    "payload_json",
+    "primaryMetrics",
+    "scenarios",
+    "gateCases",
+    "logprob_ref_json",
+}
+
+_MEASURED_FINGERPRINT_KEY_MAP = {
+    "engine": "engine",
+    "version": "version",
+    "model": "model",
+    "hardware": "hardware",
+    "tp_size": "tp_size",
+    "tpSize": "tp_size",
+}
 
 
 @app.put("/api/receipts/{receipt_id}")
 def update_receipt(receipt_id: str, body: ReceiptUpdate) -> dict[str, Any]:
-    updates = body.model_dump(exclude_none=True)
+    raw_updates = body.model_dump(exclude_unset=True)
     conn = get_conn()
     try:
-        ex = conn.execute("SELECT id FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
+        ex = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
         if not ex:
             raise HTTPException(status_code=404, detail="未找到目标验证报告")
-        if updates:
-            cols = ", ".join(f"{k} = ?" for k in updates.keys())
-            conn.execute(f"UPDATE receipts SET {cols} WHERE id = ?", (*updates.values(), receipt_id))
+
+        hit_immutable = sorted(_IMMUTABLE_RECEIPT_FACT_KEYS & set(raw_updates.keys()))
+        if hit_immutable:
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"拒绝篡改验证报告 {receipt_id} 的实测事实字段（{', '.join(hit_immutable)}）",
+                    "Evalith 实测原件与门控结果（raw_receipt_json / gates_passed / gate_case_count / gate_passed_count）属于不可篡改审计证据",
+                    "请仅更新报告治理外壳字段（phase_tag、campaign_id、round_id、is_agent_baseline、signoff_note）。",
+                ),
+            )
+
+        is_imported = (ex["receipt_kind"] or "") == "imported"
+        db_updates: dict[str, Any] = {}
+
+        if not is_imported:
+            tampered_fp: list[str] = []
+            for req_key, col_name in _MEASURED_FINGERPRINT_KEY_MAP.items():
+                if req_key in raw_updates and raw_updates[req_key] is not None:
+                    new_v = raw_updates[req_key]
+                    old_v = ex[col_name]
+                    if col_name == "tp_size":
+                        if old_v is None or int(new_v) != int(old_v):
+                            tampered_fp.append(col_name)
+                    else:
+                        if str(new_v).strip() != str(old_v or "").strip():
+                            tampered_fp.append(col_name)
+            if tampered_fp:
+                uniq_fp = list(dict.fromkeys(tampered_fp))
+                raise HTTPException(
+                    status_code=409,
+                    detail=_three_part_msg(
+                        f"拒绝修改实测报告 {receipt_id} 的指纹元数据（{', '.join(uniq_fp)}）",
+                        f"该报告为平台实测产出（receipt_kind={ex['receipt_kind']}），引擎、版本、模型、硬件与并行度指纹已锁死不可篡改",
+                        "如需调整项目归属、轮次或验收备注，请仅修改 phase_tag、campaign_id、round_id、is_agent_baseline 或 signoff_note。",
+                    ),
+                )
+        else:
+            for req_key, col_name in (
+                ("engine", "engine"),
+                ("version", "version"),
+                ("model", "model"),
+                ("hardware", "hardware"),
+                ("tp_size", "tp_size"),
+                ("tpSize", "tp_size"),
+                ("suite_id", "suite_id"),
+                ("suiteId", "suite_id"),
+            ):
+                if req_key in raw_updates and raw_updates[req_key] is not None:
+                    val = raw_updates[req_key]
+                    db_updates[col_name] = int(val) if col_name == "tp_size" else str(val).strip()
+
+        # Governance shell fields (mutable on all receipts)
+        if "phase_tag" in raw_updates and raw_updates["phase_tag"] is not None:
+            db_updates["phase_tag"] = str(raw_updates["phase_tag"]).strip()
+        elif "phaseTag" in raw_updates and raw_updates["phaseTag"] is not None:
+            db_updates["phase_tag"] = str(raw_updates["phaseTag"]).strip()
+
+        if "campaign_id" in raw_updates and raw_updates["campaign_id"] is not None:
+            db_updates["campaign_id"] = str(raw_updates["campaign_id"]).strip()
+        elif "campaignId" in raw_updates and raw_updates["campaignId"] is not None:
+            db_updates["campaign_id"] = str(raw_updates["campaignId"]).strip()
+
+        if "round_id" in raw_updates and raw_updates["round_id"] is not None:
+            db_updates["round_id"] = str(raw_updates["round_id"]).strip()
+        elif "roundId" in raw_updates and raw_updates["roundId"] is not None:
+            db_updates["round_id"] = str(raw_updates["roundId"]).strip()
+
+        if "is_agent_baseline" in raw_updates and raw_updates["is_agent_baseline"] is not None:
+            db_updates["is_agent_baseline"] = 1 if bool(raw_updates["is_agent_baseline"]) else 0
+        elif "isAgentBaseline" in raw_updates and raw_updates["isAgentBaseline"] is not None:
+            db_updates["is_agent_baseline"] = 1 if bool(raw_updates["isAgentBaseline"]) else 0
+
+        if "signoff_note" in raw_updates and raw_updates["signoff_note"] is not None:
+            db_updates["signoff_note"] = str(raw_updates["signoff_note"]).strip()
+        elif "note" in raw_updates and raw_updates["note"] is not None:
+            db_updates["signoff_note"] = str(raw_updates["note"]).strip()
+
+        if db_updates:
+            cols = ", ".join(f"{k} = ?" for k in db_updates.keys())
+            conn.execute(f"UPDATE receipts SET {cols} WHERE id = ?", (*db_updates.values(), receipt_id))
             conn.commit()
         row = conn.execute("SELECT * FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
         return _row_to_receipt(row)
+    finally:
+        conn.close()
+
+
+def _delete_receipts_atomic(conn: sqlite3.Connection, target_ids: list[str]) -> list[str]:
+    """Precheck ALL target receipt IDs against releases & evolution_exports, then atomically clear back-refs and delete."""
+    uniq = [x.strip() for x in dict.fromkeys(target_ids) if str(x).strip()]
+    if not uniq:
+        return []
+    ph = ",".join("?" for _ in uniq)
+
+    rel_refs = conn.execute(
+        f"SELECT id, tag, name, receipt_id FROM releases WHERE receipt_id IN ({ph})",
+        uniq,
+    ).fetchall()
+    exp_refs = conn.execute(
+        f"SELECT id, name, receipt_id FROM evolution_exports WHERE receipt_id IN ({ph})",
+        uniq,
+    ).fetchall()
+    if rel_refs or exp_refs:
+        ref_items: list[str] = []
+        for rr in rel_refs:
+            ref_items.append(f"镜像发布 Tag「{rr['tag']}」（关联报告 {rr['receipt_id']}）")
+        for er in exp_refs:
+            ref_items.append(f"代码成果导出「{er['name']}」({er['id']}，关联报告 {er['receipt_id']})")
+        raise HTTPException(
+            status_code=409,
+            detail=_three_part_msg(
+                f"无法删除被交付产物引用的验证报告（共 {len(rel_refs) + len(exp_refs)} 处交付绑定）",
+                f"目标报告已作为正式交付审计凭据被锁定：{'；'.join(ref_items[:5])}",
+                "请取消勾选上述已交付报告，或先在「镜像与成果交付」中删除对应的镜像发布记录 / 代码成果导出记录后再执行删除。",
+            ),
+        )
+
+    existing_rows = conn.execute(f"SELECT id FROM receipts WHERE id IN ({ph})", uniq).fetchall()
+    existing_ids = [r["id"] for r in existing_rows]
+    if not existing_ids:
+        return []
+
+    eph = ",".join("?" for _ in existing_ids)
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute(f"UPDATE optimization_campaigns SET baseline_receipt_id = '' WHERE baseline_receipt_id IN ({eph})", existing_ids)
+    conn.execute(f"UPDATE optimization_campaigns SET best_receipt_id = '' WHERE best_receipt_id IN ({eph})", existing_ids)
+    conn.execute(f"UPDATE campaign_rounds SET receipt_id = '' WHERE receipt_id IN ({eph})", existing_ids)
+    conn.execute(f"UPDATE pipeline_tasks SET result_receipt_id = '' WHERE result_receipt_id IN ({eph})", existing_ids)
+    conn.execute(f"UPDATE pipeline_tasks SET baseline_receipt_id = NULL WHERE baseline_receipt_id IN ({eph})", existing_ids)
+    conn.execute(f"UPDATE issues SET receipt_id = '' WHERE receipt_id IN ({eph})", existing_ids)
+    conn.execute(f"UPDATE receipts SET incumbent_receipt_id = '' WHERE incumbent_receipt_id IN ({eph})", existing_ids)
+    conn.execute(f"DELETE FROM receipts WHERE id IN ({eph})", existing_ids)
+    conn.commit()
+    return existing_ids
+
+
+@app.post("/api/receipts/batch-delete")
+def batch_delete_receipts(body: ReceiptBatchDeleteRequest) -> dict[str, Any]:
+    uniq = [str(x).strip() for x in dict.fromkeys(body.receipt_ids or []) if str(x).strip()]
+    if not uniq:
+        raise HTTPException(
+            status_code=400,
+            detail=_three_part_msg(
+                "未执行验证报告批量删除",
+                "请求体中的 receipt_ids 列表为空",
+                "请先选择至少 1 条验证报告后再发起批量删除。",
+            ),
+        )
+    conn = get_conn()
+    try:
+        deleted_ids = _delete_receipts_atomic(conn, uniq)
+        return {
+            "ok": True,
+            "deleted": True,
+            "deleted_count": len(deleted_ids),
+            "deleted_ids": deleted_ids,
+        }
+    except HTTPException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    except sqlite3.IntegrityError as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=_three_part_msg(
+                "批量删除验证报告冲突",
+                "部分验证报告仍被交付产物外键锁定",
+                "请先清理关联的镜像发布或代码成果导出记录后再重试。",
+            ),
+        ) from exc
     finally:
         conn.close()
 
@@ -1880,14 +2901,23 @@ def delete_receipt(receipt_id: str) -> dict[str, Any]:
         ex = conn.execute("SELECT id FROM receipts WHERE id = ?", (receipt_id,)).fetchone()
         if not ex:
             raise HTTPException(status_code=404, detail="未找到目标验证报告")
-        # Clear references from campaigns / rounds / tasks cleanly
-        conn.execute("UPDATE optimization_campaigns SET baseline_receipt_id = '' WHERE baseline_receipt_id = ?", (receipt_id,))
-        conn.execute("UPDATE optimization_campaigns SET best_receipt_id = '' WHERE best_receipt_id = ?", (receipt_id,))
-        conn.execute("UPDATE campaign_rounds SET receipt_id = '' WHERE receipt_id = ?", (receipt_id,))
-        conn.execute("UPDATE pipeline_tasks SET result_receipt_id = '' WHERE result_receipt_id = ?", (receipt_id,))
-        conn.execute("DELETE FROM receipts WHERE id = ?", (receipt_id,))
-        conn.commit()
+        _delete_receipts_atomic(conn, [receipt_id])
         return {"deleted": True, "id": receipt_id}
+    except HTTPException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    except sqlite3.IntegrityError as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=_three_part_msg(
+                f"无法删除验证报告 ({receipt_id})",
+                "该报告仍被正式镜像发布或代码成果导出记录引用",
+                "请先清理关联的交付记录后再删除。",
+            ),
+        ) from exc
     finally:
         conn.close()
 
@@ -1988,6 +3018,7 @@ async def proxy_sandbox_chat(body: SandboxChatRequest) -> dict[str, Any]:
 
     # Route via SSH on target machine when targeting a managed sandbox or specified SSH machine
     if machine_dict:
+        _assert_machine_not_forbidden(machine_dict, "沙箱对话代理")
         ok, res, err = proxy_chat_via_machine(
             machine_dict,
             endpoint_url,
@@ -2071,13 +3102,30 @@ def _get_sandbox_joined(sandbox_id: str) -> dict[str, Any]:
 
 @app.post("/api/sandboxes")
 def create_managed_sandbox_api(body: SandboxCreate) -> dict[str, Any]:
+    sb_id = _new_id("sbx")
+    launch_cfg: dict[str, Any] = {
+        "max_model_len": body.max_model_len,
+        "max_seqs": body.max_seqs,
+        "kv_cache_dtype": body.kv_cache_dtype,
+        "enable_prefix_caching": body.enable_prefix_caching,
+        "extra_args": body.extra_args,
+        "auto_stop_hours": body.auto_stop_hours,
+    }
+    if body.external_cache_type and body.external_cache_type != "none":
+        launch_cfg["external_cache_type"] = body.external_cache_type
+        launch_cfg["external_cache_path"] = body.external_cache_path.strip()
+        if body.external_cache_gb is not None:
+            launch_cfg["external_cache_gb"] = body.external_cache_gb
+    if body.offload_config:
+        launch_cfg["offload_config"] = body.offload_config
+
     conn = get_conn()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="算力机器不存在")
-        if m["auth_status"] == "forbidden":
-            raise HTTPException(status_code=400, detail="该算力机器授权状态为「禁止使用」")
+        _assert_machine_not_forbidden(m, "受管推理沙箱拉起")
         w = conn.execute("SELECT * FROM model_weights WHERE id = ?", (body.weight_id,)).fetchone()
         if not w:
             raise HTTPException(status_code=404, detail="模型权重不存在")
@@ -2089,49 +3137,21 @@ def create_managed_sandbox_api(body: SandboxCreate) -> dict[str, Any]:
             xe = conn.execute("SELECT * FROM component_versions WHERE id = ?", (body.xengine_version_id,)).fetchone()
         machine_d, weight_d, bi_d = dict(m), dict(w), dict(bi)
         xe_d = dict(xe) if xe else None
-    finally:
-        conn.close()
 
-    sb_id = _new_id("sbx")
-    xengine_dir = None
-    xengine_sha = ""
-    run_dir = f"{get_work_root(machine_d)}/sandboxes/{sb_id}"
-    if xe_d:
-        if (xe_d.get("source_type") or "git") == "git":
-            ok_r, sha, _ = resolve_git_ref(xe_d["repo_url"], xe_d["git_ref"], timeout_s=12)
-            xengine_sha = sha if (ok_r and sha) else (xe_d.get("resolved_sha") or "")
-        else:
-            xengine_sha = xe_d.get("resolved_sha") or (xe_d.get("sha256") or "")[:40]
-        ok_s, xengine_dir, err_s = sync_component_version(
-            machine_d, xe_d, run_dir, locked_sha=xengine_sha
+        _validate_external_kv_cache_guardrail(
+            m,
+            external_cache_type=body.external_cache_type,
+            external_cache_path=body.external_cache_path,
+            external_cache_gb=body.external_cache_gb,
+            offload_config=body.offload_config,
         )
-        if not ok_s:
-            raise HTTPException(status_code=400, detail=err_s)
+        # L1 transactional GPU slot conflict lock
+        _check_l1_gpu_slot_conflict(conn, machine_d, body.gpu_indices)
 
-    launch_cfg = {
-        "max_model_len": body.max_model_len,
-        "max_seqs": body.max_seqs,
-        "kv_cache_dtype": body.kv_cache_dtype,
-        "enable_prefix_caching": body.enable_prefix_caching,
-        "extra_args": body.extra_args,
-        "auto_stop_hours": body.auto_stop_hours,
-    }
-    ok_sb, info, err_sb = start_managed_sandbox(
-        sandbox_id=sb_id,
-        machine=machine_d,
-        weight=weight_d,
-        base_image=bi_d,
-        xengine_checkout_dir=xengine_dir,
-        gpu_indices=body.gpu_indices,
-        served_model_name=body.served_model_name or sanitize_slug(weight_d["name"]),
-        launch_config=launch_cfg,
-    )
-    if not ok_sb:
-        raise HTTPException(status_code=400, detail=err_sb)
-
-    now = utc_now()
-    conn = get_conn()
-    try:
+        # Atomically reserve slot with status='starting' inside the same transaction
+        now_init = utc_now()
+        run_dir = f"{get_work_root(machine_d)}/sandboxes/{sb_id}"
+        served_init = body.served_model_name or sanitize_slug(weight_d["name"])
         conn.execute(
             """
             INSERT INTO sandboxes
@@ -2139,20 +3159,116 @@ def create_managed_sandbox_api(body: SandboxCreate) -> dict[str, Any]:
              gpu_indices, serve_port, served_model_name, container_name, container_id,
              endpoint_url, work_dir, launch_config_json, status, health_ok, last_health_at,
              auto_stop_hours, expires_at, started_at, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 1, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, '', ?, 0, ?, ?, '', '', ?, ?, 'starting', NULL, NULL, ?, ?, ?, ?, ?)
             """,
             (
-                sb_id, body.name.strip(), body.machine_id, body.weight_id, body.base_image_id,
-                body.xengine_version_id, xengine_sha, body.gpu_indices, info["serve_port"],
-                info["served_model_name"], info["container_name"], info["container_id"],
-                info["endpoint_url"], run_dir, json.dumps(launch_cfg, ensure_ascii=False),
-                now, body.auto_stop_hours, compute_expiry_utc(body.auto_stop_hours), now, now, now,
+                sb_id,
+                body.name.strip(),
+                body.machine_id,
+                body.weight_id,
+                body.base_image_id,
+                body.xengine_version_id,
+                body.gpu_indices.strip() or "0",
+                served_init,
+                f"{SANDBOX_PREFIX}{sb_id}",
+                run_dir,
+                json.dumps(launch_cfg, ensure_ascii=False),
+                body.auto_stop_hours,
+                compute_expiry_utc(body.auto_stop_hours),
+                now_init,
+                now_init,
+                now_init,
             ),
         )
         conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
-    return _get_sandbox_joined(sb_id)
+
+    def _cleanup_failed_starting_row() -> None:
+        c_clean = get_conn()
+        try:
+            c_clean.execute("DELETE FROM sandboxes WHERE id = ? AND status = 'starting'", (sb_id,))
+            c_clean.commit()
+        finally:
+            c_clean.close()
+
+    try:
+        # L2 physical host VRAM precheck before syncing/launching container
+        ok_l2, _, err_l2, is_vram_conflict = check_host_nvidia_vram_lock(machine_d, body.gpu_indices)
+        if not ok_l2:
+            _cleanup_failed_starting_row()
+            raise HTTPException(status_code=409 if is_vram_conflict else 400, detail=err_l2)
+
+        xengine_dir = None
+        xengine_sha = ""
+        if xe_d:
+            if (xe_d.get("source_type") or "git") == "git":
+                ok_r, sha, _ = resolve_git_ref(xe_d["repo_url"], xe_d["git_ref"], timeout_s=12)
+                xengine_sha = sha if (ok_r and sha) else (xe_d.get("resolved_sha") or "")
+            else:
+                xengine_sha = xe_d.get("resolved_sha") or (xe_d.get("sha256") or "")[:40]
+            ok_s, xengine_dir, err_s = sync_component_version(
+                machine_d, xe_d, run_dir, locked_sha=xengine_sha
+            )
+            if not ok_s:
+                _cleanup_failed_starting_row()
+                raise HTTPException(status_code=400, detail=err_s)
+
+        ok_sb, info, err_sb = start_managed_sandbox(
+            sandbox_id=sb_id,
+            machine=machine_d,
+            weight=weight_d,
+            base_image=bi_d,
+            xengine_checkout_dir=xengine_dir,
+            gpu_indices=body.gpu_indices,
+            served_model_name=body.served_model_name or sanitize_slug(weight_d["name"]),
+            launch_config=launch_cfg,
+        )
+        if not ok_sb:
+            _cleanup_failed_starting_row()
+            status_code = 409 if "物理显存预检拦截" in (err_sb or "") else 400
+            raise HTTPException(status_code=status_code, detail=err_sb)
+
+        now = utc_now()
+        conn = get_conn()
+        try:
+            conn.execute(
+                """
+                UPDATE sandboxes
+                SET xengine_sha = ?, serve_port = ?, served_model_name = ?,
+                    container_name = ?, container_id = ?, endpoint_url = ?,
+                    status = 'running', health_ok = 1, last_health_at = ?,
+                    expires_at = ?, started_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    xengine_sha,
+                    info["serve_port"],
+                    info["served_model_name"],
+                    info["container_name"],
+                    info["container_id"],
+                    info["endpoint_url"],
+                    now,
+                    compute_expiry_utc(body.auto_stop_hours),
+                    now,
+                    now,
+                    sb_id,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return _get_sandbox_joined(sb_id)
+    except HTTPException:
+        _cleanup_failed_starting_row()
+        raise
+    except Exception as exc:
+        _cleanup_failed_starting_row()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/sandboxes/{sandbox_id}/health")
@@ -2232,15 +3348,15 @@ def api_delete_sandbox(sandbox_id: str) -> dict[str, Any]:
         sb = conn.execute("SELECT * FROM sandboxes WHERE id = ?", (sandbox_id,)).fetchone()
         if not sb:
             raise HTTPException(status_code=404, detail="受管沙箱不存在")
-        m = conn.execute("SELECT * FROM machines WHERE id = ?", (sb["machine_id"],)).fetchone()
-        sb_d, m_d = dict(sb), dict(m) if m else None
-    finally:
-        conn.close()
-
-    if m_d and sb_d.get("status") in ("running", "starting"):
-        stop_managed_sandbox(m_d, sb_d)
-    conn = get_conn()
-    try:
+        if sb["status"] in ("running", "starting"):
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"拒绝直接删除活跃受管沙箱「{sb['name']} ({sandbox_id})」",
+                    f"该沙箱当前处于 {sb['status']} 占卡状态（GPU {sb['gpu_indices']}），直接删除记录会导致远端容器失管沦为僵尸进程",
+                    f"请先执行停止沙箱（POST /api/sandboxes/{sandbox_id}/stop）确认释卡成功后再删除记录。",
+                ),
+            )
         conn.execute("DELETE FROM sandboxes WHERE id = ?", (sandbox_id,))
         conn.commit()
         return {"deleted": True, "id": sandbox_id}
@@ -2276,20 +3392,96 @@ def _get_release_joined(release_id: str) -> dict[str, Any]:
 def create_release_api(body: ReleaseCreate) -> dict[str, Any]:
     now = utc_now()
     rel_id = _new_id("rel")
+    rid = (body.receipt_id or "").strip()
+    if not rid:
+        raise HTTPException(
+            status_code=400,
+            detail=_three_part_msg(
+                "拒绝发起镜像交付构建",
+                "未绑定有效的验证报告（receipt_id 为空），违反 100% Fail-Closed 交付门禁",
+                "请先选择一条门控通过且已人工签核批准的验证报告后再发起发布。",
+            ),
+        )
     conn = get_conn()
     try:
-        rcp = conn.execute("SELECT * FROM receipts WHERE id = ?", (body.receipt_id,)).fetchone()
+        rcp = conn.execute("SELECT * FROM receipts WHERE id = ?", (rid,)).fetchone()
         if not rcp:
-            raise HTTPException(status_code=404, detail="关联验证报告不存在")
-        if rcp["signoff_status"] != "approved":
-            raise HTTPException(status_code=400, detail="强门禁拦截：仅允许基于「人工已签核通过」的验证报告发起镜像交付。")
+            raise HTTPException(
+                status_code=400,
+                detail=_three_part_msg(
+                    f"拒绝发起镜像交付构建（未找到报告 {rid}）",
+                    "所绑定的验证报告不存在或已被移除，无法满足交付审计溯源要求",
+                    "请重新选择一条真实存在且已人工签核批准的验证报告。",
+                ),
+            )
         if rcp["gates_passed"] != 1:
-            raise HTTPException(status_code=400, detail="强门禁拦截：该报告 Evalith 门控未通过，禁止进入交付中心。")
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"强门禁拦截：报告 {rid} 未通过 Evalith 正确性门控",
+                    f"当前报告 gates_passed={rcp['gates_passed']}（通过 {rcp['gate_passed_count']}/{rcp['gate_case_count']} 项），未达标版本严禁构建发布镜像",
+                    "请先修复门控失败项并重新完成验证，待全部门控通过且人工签核批准后再发起镜像交付。",
+                ),
+            )
+        if rcp["signoff_status"] != "approved":
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"强门禁拦截：报告 {rid} 尚未获得人工签核批准",
+                    f"当前报告签核状态为「{rcp['signoff_status']}」，仅允许基于 signoff_status='approved' 的验证报告构建交付镜像",
+                    "请先前往「人工验收台」完成复核并将报告签核为「批准 (approved)」后再发起发布。",
+                ),
+            )
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="构建算力机不存在")
-        if m["auth_status"] == "forbidden":
-            raise HTTPException(status_code=400, detail="构建机授权状态为禁止使用")
+        _assert_machine_not_forbidden(m, "镜像交付构建")
+
+        # Fail-Closed synchronous privacy pre-gate over associated exports & generated artifacts
+        bad_exp = conn.execute(
+            "SELECT id, name, privacy_report FROM evolution_exports WHERE receipt_id = ? AND privacy_ok = 0 LIMIT 1",
+            (rid,),
+        ).fetchone()
+        if bad_exp:
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"强门禁拦截：关联代码成果导出「{bad_exp['name']}」未通过隐私脱敏检查",
+                    bad_exp["privacy_report"] or "检测到敏感凭据、内网 IP 或宿主机路径泄露风险",
+                    "请先在演化分支中彻底清理敏感信息并重新通过验证与脱敏检查后再发起发布。",
+                ),
+            )
+
+        synth_added_lines = [
+            f"+ tag={body.tag}",
+            f"+ name={body.name}",
+            f"+ registry={body.registry}",
+            f"+ base_image_uri={body.base_image_uri}",
+        ]
+        if (rcp["task_id"] or "").strip():
+            d0_row = conn.execute(
+                "SELECT generated_files_json FROM day0_runs WHERE task_id = ? ORDER BY attempt_no DESC LIMIT 1",
+                (rcp["task_id"],),
+            ).fetchone()
+            if d0_row and d0_row["generated_files_json"]:
+                try:
+                    for gf in json.loads(d0_row["generated_files_json"]):
+                        if isinstance(gf, dict) and gf.get("content"):
+                            synth_added_lines.append(f"+++ b/{gf.get('path') or 'generated.py'}")
+                            synth_added_lines.extend(f"+{ln}" for ln in str(gf["content"]).splitlines())
+                except Exception:
+                    pass
+        priv_chk = scan_diff_for_privacy("\n".join(synth_added_lines))
+        if not priv_chk["ok"]:
+            flat_rep = "；".join(ln.strip() for ln in priv_chk["report"].splitlines() if ln.strip())
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    "强门禁拦截：交付制品未通过隐私脱敏预检（privacy_ok=False）",
+                    flat_rep,
+                    "请移除代码或发布元数据中的私钥、API Key、内网敏感 IP 或宿主机个人路径后再发起镜像交付。",
+                ),
+            )
 
         payload = json.loads(rcp["payload_json"] or "{}")
         locked = payload.get("lockedVersions") or {}
@@ -2307,19 +3499,26 @@ def create_release_api(body: ReleaseCreate) -> dict[str, Any]:
             """
             INSERT INTO releases
             (id, tag, name, backend, machine_id, receipt_id, task_id, base_image_uri, registry,
-             locked_versions_json, dry_run_only, status, published_by, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+             locked_versions_json, dry_run_only, privacy_ok, privacy_report, status, published_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '提交前隐私脱敏门禁预检通过', 'queued', ?, ?, ?)
             """,
             (
                 rel_id, body.tag.strip(), (body.name or f"{rcp['model']} · {body.tag}").strip(),
-                pub_backend, body.machine_id, body.receipt_id, rcp["task_id"] or "",
+                pub_backend, body.machine_id, rid, rcp["task_id"] or "",
                 base_uri, body.registry.strip(), json.dumps(locked, ensure_ascii=False),
                 0 if body.push_now else 1, body.published_by.strip(), now, now,
             ),
         )
         conn.commit()
     except sqlite3.IntegrityError as exc:
-        raise HTTPException(status_code=409, detail=f"发布标签 {body.tag} 已存在，请使用新的不可变语义化版本 Tag（如 v1.7.5）") from exc
+        raise HTTPException(
+            status_code=409,
+            detail=_three_part_msg(
+                f"发布标签 {body.tag} 已存在冲突",
+                "同一发布标签不允许重复覆盖构建，必须保持语义化版本不可变性",
+                "请更换新的语义化版本 Tag（如递增补丁版本号）后再提交。",
+            ),
+        ) from exc
     finally:
         conn.close()
 
@@ -2335,7 +3534,37 @@ def api_publish_release_now(release_id: str) -> dict[str, Any]:
         if not rel:
             raise HTTPException(status_code=404, detail="未找到镜像发布记录")
         if rel["status"] == "building":
-            raise HTTPException(status_code=400, detail="该发布任务正在构建中")
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    "发布任务正在构建中",
+                    f"镜像发布 {rel['tag']} 当前处于 building 状态，禁止重复触发推送",
+                    "请等待当前构建作业执行完毕后再查看结果。",
+                ),
+            )
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (rel["machine_id"],)).fetchone()
+        if not m:
+            raise HTTPException(status_code=404, detail="构建算力机不存在")
+        _assert_machine_not_forbidden(m, "正式镜像推送发布")
+        rcp = conn.execute("SELECT * FROM receipts WHERE id = ?", (rel["receipt_id"],)).fetchone()
+        if not rcp or rcp["gates_passed"] != 1 or rcp["signoff_status"] != "approved":
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    "强门禁拦截：关联验证报告门控或人工签核状态不满足正式发布要求",
+                    "仅允许推送绑定有效报告且 gates_passed=True、signoff_status='approved' 的交付记录",
+                    "请核对关联验证报告的门控与人工签核状态后再执行推送。",
+                ),
+            )
+        if rel["privacy_ok"] is not None and int(rel["privacy_ok"]) != 1:
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    "强门禁拦截：该发布记录未通过隐私脱敏校验（privacy_ok=False）",
+                    (rel["privacy_report"] or "Dry-Run 隐私扫描发现敏感信息泄露风险"),
+                    "请清理源码中的敏感信息并重新创建通过脱敏预检的发布记录。",
+                ),
+            )
         conn.execute("UPDATE releases SET dry_run_only = 0, status = 'queued', updated_at = ? WHERE id = ?", (utc_now(), release_id))
         conn.commit()
     finally:
@@ -2348,10 +3577,20 @@ def api_publish_release_now(release_id: str) -> dict[str, Any]:
 def api_delete_release(release_id: str) -> dict[str, Any]:
     conn = get_conn()
     try:
-        cur = conn.execute("DELETE FROM releases WHERE id = ?", (release_id,))
-        conn.commit()
-        if cur.rowcount == 0:
+        rel = conn.execute("SELECT id, tag, status FROM releases WHERE id = ?", (release_id,)).fetchone()
+        if not rel:
             raise HTTPException(status_code=404, detail="未找到镜像发布记录")
+        if rel["status"] in ("queued", "running", "building"):
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"拒绝删除活跃镜像交付作业「{rel['tag']} ({release_id})」",
+                    f"该交付记录当前处于 {rel['status']} 构建队列或运行态，直接删除会留下后台孤儿构建进程",
+                    "请等待本次构建或 Dry-Run 结束进入终态后再清理记录。",
+                ),
+            )
+        conn.execute("DELETE FROM releases WHERE id = ?", (release_id,))
+        conn.commit()
         return {"deleted": True, "id": release_id, "remoteImageDeleted": False}
     finally:
         conn.close()
@@ -2571,6 +3810,44 @@ def delete_component_version(ver_id: str) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM component_versions WHERE id = ?", (ver_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="未找到组件版本")
+
+        ref_checks = [
+            (
+                "优化项目",
+                "SELECT COUNT(*) FROM optimization_campaigns WHERE xengine_version_id = ? OR evalith_version_id = ? OR evolith_version_id = ?",
+                (ver_id, ver_id, ver_id),
+            ),
+            (
+                "运行中流水线任务",
+                "SELECT COUNT(*) FROM pipeline_tasks WHERE (xengine_version_id = ? OR evalith_version_id = ? OR evolith_version_id = ?) AND status IN ('queued', 'running')",
+                (ver_id, ver_id, ver_id),
+            ),
+            (
+                "运行中受管沙箱",
+                "SELECT COUNT(*) FROM sandboxes WHERE xengine_version_id = ? AND status IN ('starting', 'running')",
+                (ver_id,),
+            ),
+            (
+                "代码成果导出",
+                "SELECT COUNT(*) FROM evolution_exports WHERE component_version_id = ?",
+                (ver_id,),
+            ),
+        ]
+        hit_refs: list[str] = []
+        for label, sql, params in ref_checks:
+            cnt = int(conn.execute(sql, params).fetchone()[0] or 0)
+            if cnt > 0:
+                hit_refs.append(f"{label} {cnt} 条")
+        if hit_refs:
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"无法删除组件版本「{row['name']}」({row['component']})",
+                    f"该组件版本仍被以下记录引用：{'、'.join(hit_refs)}",
+                    "请先在关联优化项目中切换其他组件版本、等待或停止运行中的任务/受管沙箱，或清理关联的代码成果导出记录后再执行删除。",
+                ),
+            )
+
         if row["source_type"] == "offline_archive" and row["artifact_path"]:
             p = Path(row["artifact_path"])
             try:
@@ -2743,6 +4020,7 @@ def api_load_docker_tar(body: LoadDockerTarRequest) -> dict[str, Any]:
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        _assert_machine_not_forbidden(m, "离线 Docker 镜像加载")
         m_dict = dict(m)
     finally:
         conn.close()
@@ -2815,10 +4093,51 @@ def update_base_image(img_id: str, body: BaseImageUpdate) -> dict[str, Any]:
 def delete_base_image(img_id: str) -> dict[str, Any]:
     conn = get_conn()
     try:
-        cur = conn.execute("DELETE FROM base_images WHERE id = ?", (img_id,))
-        conn.commit()
-        if cur.rowcount == 0:
+        row = conn.execute("SELECT * FROM base_images WHERE id = ?", (img_id,)).fetchone()
+        if not row:
             raise HTTPException(status_code=404, detail="未找到基础镜像")
+
+        like_pat = f"%{img_id}%"
+        ref_checks = [
+            ("优化项目", "SELECT COUNT(*) FROM optimization_campaigns WHERE base_image_id = ?", (img_id,)),
+            (
+                "运行中流水线任务",
+                "SELECT COUNT(*) FROM pipeline_tasks WHERE base_image_id = ? AND status IN ('queued', 'running')",
+                (img_id,),
+            ),
+            (
+                "运行中受管沙箱",
+                "SELECT COUNT(*) FROM sandboxes WHERE base_image_id = ? AND status IN ('starting', 'running')",
+                (img_id,),
+            ),
+            (
+                "构建中镜像发布",
+                "SELECT COUNT(*) FROM releases WHERE base_image_uri = ? AND status IN ('queued', 'running', 'building')",
+                (row["image_uri"],),
+            ),
+            (
+                "代码成果导出",
+                "SELECT COUNT(*) FROM evolution_exports WHERE merge_guide LIKE ?",
+                (like_pat,),
+            ),
+        ]
+        hit_refs: list[str] = []
+        for label, sql, params in ref_checks:
+            cnt = int(conn.execute(sql, params).fetchone()[0] or 0)
+            if cnt > 0:
+                hit_refs.append(f"{label} {cnt} 条")
+        if hit_refs:
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"无法删除基础运行镜像「{row['name']}」",
+                    f"该基础镜像仍被以下记录引用：{'、'.join(hit_refs)}",
+                    "请先在关联优化项目中更换基础镜像，或停止关联的活跃任务与受管沙箱后再执行删除。",
+                ),
+            )
+
+        conn.execute("DELETE FROM base_images WHERE id = ?", (img_id,))
+        conn.commit()
         return {"deleted": True, "id": img_id}
     finally:
         conn.close()
@@ -2831,6 +4150,7 @@ def api_check_images_on_machine(body: CheckImagesRequest) -> dict[str, Any]:
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        _assert_machine_not_forbidden(m, "本地镜像就绪探测")
         imgs = [r["image_uri"] for r in conn.execute("SELECT image_uri FROM base_images").fetchall()]
         ok, res, err = check_docker_images_on_machine(dict(m), imgs)
         if not ok:
@@ -2847,6 +4167,7 @@ def api_scan_images_on_machine(machine_id: str) -> dict[str, Any]:
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (machine_id,)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        _assert_machine_not_forbidden(m, "节点本地 Docker 镜像扫描")
         existing_uris = {r["image_uri"] for r in conn.execute("SELECT image_uri FROM base_images").fetchall()}
         ok, items, err = list_docker_images_on_machine(dict(m))
         if not ok:
@@ -3034,6 +4355,57 @@ def delete_offline_env(env_id: str) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM offline_envs WHERE id = ?", (env_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="未找到离线依赖环境")
+
+        like_pat = f"%{env_id}%"
+        env_mid = (row["machine_id"] or "").strip()
+        is_def = int(row["is_default"] or 0)
+        tgt_comp = (row["target_component"] or "").strip()
+
+        ref_checks = [
+            (
+                "优化项目",
+                "SELECT COUNT(*) FROM optimization_campaigns WHERE offload_config_json LIKE ? OR sizing_config_json LIKE ? OR charter_notes LIKE ?",
+                (like_pat, like_pat, like_pat),
+            ),
+            (
+                "运行中流水线任务",
+                """
+                SELECT COUNT(*) FROM pipeline_tasks
+                WHERE status IN ('queued', 'running')
+                  AND (
+                        launch_config_json LIKE ?
+                        OR (only_preflight = 0 AND (? != '' AND machine_id = ?))
+                        OR (only_preflight = 0 AND (? = '' AND ? = 1 AND ? = 'evalith'))
+                      )
+                """,
+                (like_pat, env_mid, env_mid, env_mid, is_def, tgt_comp),
+            ),
+            (
+                "运行中受管沙箱",
+                "SELECT COUNT(*) FROM sandboxes WHERE status IN ('starting', 'running') AND launch_config_json LIKE ?",
+                (like_pat,),
+            ),
+            (
+                "代码成果导出",
+                "SELECT COUNT(*) FROM evolution_exports WHERE merge_guide LIKE ? OR commits_json LIKE ?",
+                (like_pat, like_pat),
+            ),
+        ]
+        hit_refs: list[str] = []
+        for label, sql, params in ref_checks:
+            cnt = int(conn.execute(sql, params).fetchone()[0] or 0)
+            if cnt > 0:
+                hit_refs.append(f"{label} {cnt} 条")
+        if hit_refs:
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"无法删除离线运行依赖「{row['name']}」",
+                    f"该离线依赖环境当前仍被以下活跃作业或配置引用：{'、'.join(hit_refs)}",
+                    "请先等待或停止关联的运行中任务/受管沙箱，或在优化项目与导出记录中解除引用后再执行删除。",
+                ),
+            )
+
         if row["env_kind"] == "wheelhouse_archive" and row["path"]:
             p = Path(row["path"])
             try:
@@ -3055,6 +4427,10 @@ def api_verify_offline_env(env_id: str) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM offline_envs WHERE id = ?", (env_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="未找到离线依赖环境")
+        if (row["machine_id"] or "").strip():
+            m = conn.execute("SELECT * FROM machines WHERE id = ?", (row["machine_id"],)).fetchone()
+            if m:
+                _assert_machine_not_forbidden(m, "离线运行依赖探测校验")
         res = _verify_offline_env_row(conn, dict(row))
         return {"ok": bool(res.get("ok")), "detail": res.get("detail", ""), "env": _get_offline_env_joined(conn, env_id)}
     finally:
@@ -3071,6 +4447,7 @@ def api_deploy_offline_env(env_id: str, body: DeployOfflineEnvRequest) -> dict[s
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        _assert_machine_not_forbidden(m, "离线运行依赖下发部署")
         env_d, m_d = dict(row), dict(m)
     finally:
         conn.close()
@@ -3088,6 +4465,7 @@ def api_machine_offline_readiness(machine_id: str) -> dict[str, Any]:
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (machine_id,)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        _assert_machine_not_forbidden(m, "节点离线就绪度探测")
         comps = [_row_to_component_version(r) for r in conn.execute("SELECT * FROM component_versions").fetchall()]
         imgs = [_row_to_base_image(r) for r in conn.execute("SELECT * FROM base_images").fetchall()]
         oenvs = [_row_to_offline_env(r) for r in conn.execute("SELECT * FROM offline_envs").fetchall()]
@@ -3119,6 +4497,7 @@ def api_inspect_evolution_repo(body: InspectRepoRequest) -> dict[str, Any]:
             m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id.strip(),)).fetchone()
             if not m:
                 raise HTTPException(status_code=404, detail="目标算力机不存在")
+            _assert_machine_not_forbidden(m, "演化 Git 仓库检查")
             m_dict = dict(m)
         finally:
             conn.close()
@@ -3140,6 +4519,7 @@ def api_init_evolution_workspace(body: InitEvolutionWorkspaceRequest) -> dict[st
             m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id.strip(),)).fetchone()
             if not m:
                 raise HTTPException(status_code=404, detail="目标算力机不存在")
+            _assert_machine_not_forbidden(m, "演化工作区初始化")
             m_dict = dict(m)
         cv_d = dict(cv)
     finally:
@@ -3153,6 +4533,17 @@ def api_init_evolution_workspace(body: InitEvolutionWorkspaceRequest) -> dict[st
 
 @app.post("/api/evolution/exports")
 def api_create_evolution_export(body: EvolutionExportCreate) -> dict[str, Any]:
+    rid = (body.receipt_id or "").strip()
+    if not rid:
+        raise HTTPException(
+            status_code=400,
+            detail=_three_part_msg(
+                "拒绝导出演化代码成果",
+                "未绑定有效的 Evalith 验证报告（receipt_id 为空），违反 100% Fail-Closed 交付门禁",
+                "请先完成评测验证并在「人工验收台」签核批准后，绑定该验证报告再执行代码导出或推送。",
+            ),
+        )
+
     conn = get_conn()
     try:
         m_dict = None
@@ -3160,12 +4551,37 @@ def api_create_evolution_export(body: EvolutionExportCreate) -> dict[str, Any]:
             m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id.strip(),)).fetchone()
             if not m:
                 raise HTTPException(status_code=404, detail="目标算力机不存在")
+            _assert_machine_not_forbidden(m, "演化代码成果导出")
             m_dict = dict(m)
-        rcp_dict = None
-        if body.receipt_id.strip():
-            r = conn.execute("SELECT * FROM receipts WHERE id = ?", (body.receipt_id.strip(),)).fetchone()
-            if r:
-                rcp_dict = dict(r)
+        r = conn.execute("SELECT * FROM receipts WHERE id = ?", (rid,)).fetchone()
+        if not r:
+            raise HTTPException(
+                status_code=400,
+                detail=_three_part_msg(
+                    f"拒绝导出演化代码成果（未找到报告 {rid}）",
+                    "所绑定的验证报告不存在或已被移除，无法满足交付审计溯源要求",
+                    "请重新选择一条真实存在且已人工签核批准的验证报告。",
+                ),
+            )
+        if r["gates_passed"] != 1:
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"强门禁拦截：报告 {rid} 未通过 Evalith 正确性门控",
+                    f"当前报告 gates_passed={r['gates_passed']}（通过 {r['gate_passed_count']}/{r['gate_case_count']} 项），未达标代码严禁导出或推送上游",
+                    "请修复门控失败项并重新完成验证，待全部门控通过且人工签核批准后再执行导出（本地排障请使用掩码诊断补丁 diagnostic-diff）。",
+                ),
+            )
+        if r["signoff_status"] != "approved":
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"强门禁拦截：报告 {rid} 尚未获得人工签核批准",
+                    f"当前签核状态为「{r['signoff_status']}」，仅允许导出绑定 signoff_status='approved' 报告的代码成果",
+                    "请前往「人工验收台」完成实测复核并将该报告签核为「批准 (approved)」后再执行导出。",
+                ),
+            )
+        rcp_dict = dict(r)
     finally:
         conn.close()
 
@@ -3179,7 +4595,6 @@ def api_create_evolution_export(body: EvolutionExportCreate) -> dict[str, Any]:
             remote_url=body.remote_url,
             target_branch=body.target_branch,
             machine=m_dict,
-            force_ignore_privacy=body.force_ignore_privacy,
         )
     else:
         ok, res, err = create_offline_export_bundle(
@@ -3190,11 +4605,20 @@ def api_create_evolution_export(body: EvolutionExportCreate) -> dict[str, Any]:
             export_mode=body.export_mode,
             machine=m_dict,
             receipt_row=rcp_dict,
-            force_ignore_privacy=body.force_ignore_privacy,
         )
 
-    if not ok:
-        raise HTTPException(status_code=400, detail=err)
+    if not ok or not res.get("privacy_ok"):
+        is_privacy_block = bool(res.get("blocked") or (res.get("privacy_ok") is False))
+        err_detail = (
+            err
+            if (err and "现状：" in err)
+            else _three_part_msg(
+                "演化代码成果导出失败",
+                err or "仓库提交或隐私脱敏检查未通过",
+                "请核对演化工作区 Git 仓库路径、增量提交记录并确保不含任何敏感凭据后重试。",
+            )
+        )
+        raise HTTPException(status_code=409 if is_privacy_block else 400, detail=err_detail)
 
     now = utc_now()
     status = "pushed" if body.export_mode == "online_push" else "ready"
@@ -3260,6 +4684,15 @@ def api_delete_evolution_export(export_id: str) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM evolution_exports WHERE id = ?", (export_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="未找到代码成果导出记录")
+        if row["status"] in ("queued", "running", "building"):
+            raise HTTPException(
+                status_code=409,
+                detail=_three_part_msg(
+                    f"拒绝删除正在导出的代码演化记录「{row['name']} ({export_id})」",
+                    f"该记录当前处于 {row['status']} 态，直接删除会导致导出产物状态不一致",
+                    "请等待当前导出作业完成后再执行删除。",
+                ),
+            )
         if row["bundle_path"]:
             p = Path(row["bundle_path"])
             try:
@@ -3308,9 +4741,17 @@ def create_campaign(body: CampaignCreate) -> dict[str, Any]:
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="目标算力机器不存在")
+        _assert_machine_not_forbidden(m, "优化项目创建")
         w = conn.execute("SELECT * FROM model_weights WHERE id = ?", (body.weight_id,)).fetchone()
         if not w:
             raise HTTPException(status_code=404, detail="目标模型权重不存在")
+        _validate_external_kv_cache_guardrail(
+            m,
+            external_cache_type=body.external_cache_type,
+            external_cache_path=body.external_cache_path,
+            external_cache_gb=body.external_cache_gb,
+            offload_config=body.offload_config,
+        )
         conn.execute(
             """
             INSERT INTO optimization_campaigns
@@ -3354,6 +4795,25 @@ def update_campaign(campaign_id: str, body: CampaignUpdate) -> dict[str, Any]:
         ex = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
         if not ex:
             raise HTTPException(status_code=404, detail="未找到优化项目")
+        m = conn.execute("SELECT * FROM machines WHERE id = ?", (ex["machine_id"],)).fetchone()
+        if m:
+            eff_ext_type = updates.get("external_cache_type", ex["external_cache_type"])
+            eff_ext_path = updates.get("external_cache_path", ex["external_cache_path"])
+            eff_ext_gb = updates.get("external_cache_gb", ex["external_cache_gb"])
+            if "offload_config" in updates:
+                eff_offload = updates["offload_config"] or {}
+            else:
+                try:
+                    eff_offload = json.loads(ex["offload_config_json"] or "{}")
+                except Exception:
+                    eff_offload = {}
+            _validate_external_kv_cache_guardrail(
+                m,
+                external_cache_type=eff_ext_type,
+                external_cache_path=eff_ext_path,
+                external_cache_gb=eff_ext_gb,
+                offload_config=eff_offload,
+            )
         if updates:
             if "offload_config" in updates:
                 updates["offload_config_json"] = json.dumps(updates.pop("offload_config") or {}, ensure_ascii=False)
@@ -3384,7 +4844,11 @@ def _cascade_delete_tasks(conn: sqlite3.Connection, task_ids: list[str], *, chec
         if running_tasks:
             raise HTTPException(
                 status_code=409,
-                detail=f"存在运行中的执行任务（{'、'.join(running_tasks[:3])}），请先中止任务后再删除。",
+                detail=_three_part_msg(
+                    "无法删除包含活跃执行任务的记录",
+                    f"存在正在排队或运行中的流水线任务（{'、'.join(running_tasks[:3])}）",
+                    "请先中止上述任务并等待其释放资源后再执行删除。",
+                ),
             )
         sbx_ids = [r["sandbox_id"] for r in rows if r["sandbox_id"]]
         if sbx_ids:
@@ -3397,7 +4861,11 @@ def _cascade_delete_tasks(conn: sqlite3.Connection, task_ids: list[str], *, chec
                 names = "、".join(x["container_name"] for x in active_sbxs[:3])
                 raise HTTPException(
                     status_code=409,
-                    detail=f"关联的受管沙箱仍在占卡运行（{names}），请先停止沙箱释卡后再删除。",
+                    detail=_three_part_msg(
+                        "无法删除关联活跃受管沙箱的记录",
+                        f"关联的受管沙箱仍在占卡运行（{names}）",
+                        "请先在「受管沙箱」或「人工验收台」停止该沙箱释放卡槽后再执行删除。",
+                    ),
                 )
 
     run_rows = conn.execute(
@@ -3650,16 +5118,52 @@ def get_pipeline_task(task_id: str) -> dict[str, Any]:
 def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
     now = utc_now()
     tid = _new_id("task")
+    req_sb_id = (body.sandbox_id or "").strip()
+    eff_gpu_indices = (body.gpu_indices or "").strip() or "0"
+    is_preflight = _is_preflight_only_task(body.task_mode, body.only_preflight)
+
     conn = get_conn()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         m = conn.execute("SELECT * FROM machines WHERE id = ?", (body.machine_id,)).fetchone()
         if not m:
             raise HTTPException(status_code=404, detail="目标算力机器不存在")
-        if m["auth_status"] == "forbidden":
-            raise HTTPException(status_code=400, detail="目标算力机器授权状态为「禁止使用」，拒绝创建任务")
+        _assert_machine_not_forbidden(m, "流水线验证任务启动")
+        machine_d = dict(m)
+
         w = conn.execute("SELECT * FROM model_weights WHERE id = ?", (body.weight_id,)).fetchone()
         if not w:
             raise HTTPException(status_code=404, detail="目标模型权重不存在")
+
+        if req_sb_id and not is_preflight:
+            sb_ref = conn.execute("SELECT * FROM sandboxes WHERE id = ?", (req_sb_id,)).fetchone()
+            if not sb_ref:
+                raise HTTPException(
+                    status_code=404,
+                    detail=_three_part_msg(
+                        f"未找到显式绑定的受管沙箱 ({req_sb_id})",
+                        "请求传入的 sandbox_id 在数据库中不存在或已被移除",
+                        "请重新选择当前处于 running 状态的同源受管沙箱，或切换为自动创建临时受管沙箱。",
+                    ),
+                )
+            if sb_ref["machine_id"] != body.machine_id:
+                raise HTTPException(
+                    status_code=409,
+                    detail=_three_part_msg(
+                        f"受管沙箱「{sb_ref['name']}」跨节点复用被拦截",
+                        f"该沙箱运行在节点 {sb_ref['machine_id']}，与当前任务所选节点 {body.machine_id} 不属于同一同源算力机",
+                        "请将任务目标节点与复用沙箱保持一致，或清空沙箱绑定改用自动拉起沙箱。",
+                    ),
+                )
+            if sb_ref["status"] != "running":
+                raise HTTPException(
+                    status_code=409,
+                    detail=_three_part_msg(
+                        f"受管沙箱「{sb_ref['name']}」不可复用（当前状态：{sb_ref['status']}）",
+                        "仅支持显式绑定复用已启动就绪（status='running'）的目标受管沙箱",
+                        "请等待沙箱就绪、重新启动沙箱，或清空 sandbox_id 由任务自动创建临时沙箱。",
+                    ),
+                )
 
         merged_launch = dict(body.launch_config or {})
         camp_id = (body.campaign_id or "").strip()
@@ -3676,6 +5180,8 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                 if camp.get("external_cache_type") and camp.get("external_cache_type") != "none":
                     merged_launch.setdefault("external_cache_type", camp["external_cache_type"])
                     merged_launch.setdefault("external_cache_path", camp.get("external_cache_path") or "")
+                    if camp.get("external_cache_gb") is not None:
+                        merged_launch.setdefault("external_cache_gb", camp["external_cache_gb"])
                 try:
                     ocfg = json.loads(camp.get("offload_config_json") or "{}")
                     if ocfg:
@@ -3684,6 +5190,44 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                     pass
                 if not baseline_id and camp.get("baseline_receipt_id"):
                     baseline_id = camp["baseline_receipt_id"]
+
+        # Enforce two-tier external KV cache guardrail when configured
+        if not is_preflight:
+            _validate_external_kv_cache_guardrail(
+                m,
+                external_cache_type=merged_launch.get("external_cache_type"),
+                external_cache_path=merged_launch.get("external_cache_path"),
+                external_cache_gb=merged_launch.get("external_cache_gb"),
+                offload_config=merged_launch.get("offload_config"),
+            )
+            # L1 transactional GPU/NPU slot conflict check (exempts explicit reused sandbox_id & sibling tasks sharing it)
+            _check_l1_gpu_slot_conflict(
+                conn,
+                machine_d,
+                eff_gpu_indices,
+                exempt_sandbox_id=req_sb_id,
+            )
+
+        # L2 fast host physical VRAM precheck when auto-creating a new container on a live NVIDIA node
+        if (
+            not is_preflight
+            and not req_sb_id
+            and body.auto_create_sandbox
+            and not (body.sandbox_endpoint or "").strip()
+            and (machine_d.get("backend") or "sm120") == "sm120"
+            and (
+                machine_d.get("connection_mode") == "local"
+                or (bool((machine_d.get("ssh_host") or "").strip()) and machine_d.get("last_probe_ok") == 1)
+            )
+        ):
+            ok_l2, _, err_l2, is_vram_conflict = check_host_nvidia_vram_lock(machine_d, eff_gpu_indices)
+            if not ok_l2 and is_vram_conflict:
+                raise HTTPException(status_code=409, detail=err_l2)
+
+        if camp_id:
+            camp_row = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (camp_id,)).fetchone()
+            if camp_row:
+                camp = dict(camp_row)
                 if not round_id:
                     round_id = _new_id("rnd")
                     max_no = conn.execute("SELECT COALESCE(MAX(round_no), 0) FROM campaign_rounds WHERE campaign_id = ?", (camp_id,)).fetchone()[0]
@@ -3722,11 +5266,11 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '已入队，准备启动', ?, ?)
             """,
             (
-                tid, body.name.strip(), body.task_mode, body.machine_id, body.gpu_indices.strip() or "0",
+                tid, body.name.strip(), body.task_mode, body.machine_id, eff_gpu_indices,
                 body.weight_id, body.base_image_id or None,
                 body.xengine_version_id or None, body.evolith_version_id or None, body.evalith_version_id or None,
                 baseline_id, (body.suite_id or "quick_smoke").strip(),
-                (body.sandbox_id or "").strip(), body.sandbox_endpoint.strip(),
+                req_sb_id, body.sandbox_endpoint.strip(),
                 1 if body.auto_create_sandbox else 0,
                 1 if body.keep_sandbox_for_review else 0,
                 json.dumps(merged_launch, ensure_ascii=False),
@@ -3738,6 +5282,10 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
             ),
         )
         conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -4088,6 +5636,17 @@ def api_update_day0_prompt_template(body: Day0PromptTemplateIn) -> dict[str, Any
     )
 
 
+@app.post("/api/day0/prompt-template/reset")
+def api_reset_day0_prompt_template() -> dict[str, Any]:
+    tpl = save_day0_prompt_template(reset=True)
+    return {
+        "ok": True,
+        **tpl,
+        "default_system_prompt": DEFAULT_DAY0_SYSTEM_PROMPT,
+        "default_user_prompt_template": DEFAULT_DAY0_USER_PROMPT_TEMPLATE,
+    }
+
+
 @app.get("/api/tasks/{task_id}/day0-runs")
 def api_list_task_day0_runs(task_id: str) -> list[dict[str, Any]]:
     conn = get_conn()
@@ -4139,6 +5698,15 @@ def api_preview_task_day0_prompt(task_id: str, body: Day0PreviewIn | None = None
 
 @app.post("/api/tasks/{task_id}/day0-runs")
 def api_trigger_task_day0_run(task_id: str, body: Day0TriggerIn) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        tk = conn.execute("SELECT machine_id FROM pipeline_tasks WHERE id = ?", (task_id,)).fetchone()
+        if tk and tk["machine_id"]:
+            m = conn.execute("SELECT * FROM machines WHERE id = ?", (tk["machine_id"],)).fetchone()
+            if m:
+                _assert_machine_not_forbidden(m, "Day-0 Agent 触发运行")
+    finally:
+        conn.close()
     try:
         return trigger_day0_run(
             task_id=task_id,
@@ -4153,6 +5721,107 @@ def api_trigger_task_day0_run(task_id: str, body: Day0TriggerIn) -> dict[str, An
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+_DIAGNOSTIC_DIFF_WATERMARK = "# [XFORGE-WIP-UNVERIFIED] Diagnostic diff only — NOT certified for release or upstream merge"
+
+
+@app.get("/api/day0-runs/{run_id}/diagnostic-diff")
+def api_get_day0_diagnostic_diff(run_id: str) -> dict[str, Any]:
+    """Export masked WIP diagnostic diff for local debugging (strictly watermarked as uncertified)."""
+    conn = get_conn()
+    try:
+        run_row = conn.execute("SELECT * FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+        if not run_row:
+            raise HTTPException(
+                status_code=404,
+                detail=_three_part_msg(
+                    f"未找到 Agent 运行记录 ({run_id})",
+                    "指定的 day0_runs 记录不存在或已被清理",
+                    "请刷新任务详情页后选择有效的运行记录导出诊断补丁。",
+                ),
+            )
+        run_d = dict(run_row)
+        ev_rows = conn.execute(
+            """
+            SELECT step_no, title, payload_json
+            FROM agent_events
+            WHERE run_id = ? AND event_type = 'file_diff'
+            ORDER BY id ASC
+            """,
+            (run_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    diff_sections: list[str] = []
+    covered_paths: set[str] = set()
+
+    for ev in ev_rows:
+        try:
+            payload = json.loads(ev["payload_json"] or "{}")
+        except Exception:
+            payload = {}
+        fpath = str(payload.get("path") or "workspace_file").strip()
+        raw_diff = str(payload.get("diff") or "").strip()
+        if not raw_diff:
+            continue
+        covered_paths.add(fpath)
+        if not raw_diff.startswith("--- "):
+            raw_diff = f"--- a/{fpath}\n+++ b/{fpath}\n{raw_diff}"
+        diff_sections.append(f"# [step {ev['step_no']}] {ev['title'] or fpath}\n{raw_diff}")
+
+    # Include generated_files_json / toolbox_state.touched_files not already covered by file_diff events
+    extra_files: list[tuple[str, str]] = []
+    try:
+        for gf in json.loads(run_d.get("generated_files_json") or "[]"):
+            if isinstance(gf, dict) and gf.get("path") and gf.get("content") is not None:
+                extra_files.append((str(gf["path"]).strip(), str(gf["content"])))
+    except Exception:
+        pass
+    try:
+        tb = json.loads(run_d.get("toolbox_state_json") or "{}")
+        if isinstance(tb, dict) and isinstance(tb.get("touched_files"), dict):
+            for p_k, p_v in tb["touched_files"].items():
+                if p_k and p_v is not None:
+                    extra_files.append((str(p_k).strip(), str(p_v)))
+    except Exception:
+        pass
+
+    for fpath, content in extra_files:
+        if fpath in covered_paths:
+            continue
+        covered_paths.add(fpath)
+        udiff = "\n".join(
+            difflib.unified_diff(
+                [],
+                content.splitlines(),
+                fromfile="/dev/null",
+                tofile=f"b/{fpath}",
+                lineterm="",
+            )
+        )
+        if udiff.strip():
+            diff_sections.append(udiff)
+
+    body_text = (
+        "\n\n".join(diff_sections)
+        if diff_sections
+        else f"# No workspace file modifications recorded yet for run {run_id}."
+    )
+    masked_body = mask_diagnostic_secrets(body_text)
+    header_lines = [
+        _DIAGNOSTIC_DIFF_WATERMARK,
+        f"# run_id: {run_id} | task_id: {run_d.get('task_id') or ''} | status: {run_d.get('status') or ''} | exported_at: {utc_now()}",
+        "",
+    ]
+    full_diff = "\n".join(header_lines) + masked_body.rstrip() + "\n"
+    return {
+        "ok": True,
+        "run_id": run_id,
+        "filename": f"debug-{run_id}.diff",
+        "diff_text": full_diff,
+    }
 
 
 @app.post("/api/day0-runs/{run_id}/pause")

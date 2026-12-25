@@ -416,33 +416,6 @@ def inspect_offline_env(env_row: dict[str, Any], machine: dict[str, Any] | None 
             "detail": f"镜像 {image_uri} 内置 Python {py_ver} 不满足 Evalith 要求（需 >=3.11 且包含 pydantic/yaml/rich/typer，当前缺失：{', '.join(missing) or '版本过低'}）",
         }
 
-    if kind == "docker_image_python":
-        chk = inspect_offline_env(env_row, target_machine)
-        if not chk.get("ok"):
-            return False, "", chk.get("detail") or "镜像内置 Python 校验失败"
-        image_uri, py_bin = _parse_docker_python_spec(raw_path)
-        wrapper = f"{root}/evalith-docker-python.sh"
-        marker = f"{root}/evalith-python.path"
-        wrapper_body = (
-            "#!/usr/bin/env bash\n"
-            "set -e\n"
-            "ENV_ARGS=()\n"
-            'if [ -n "${PYTHONPATH:-}" ]; then ENV_ARGS+=(-e "PYTHONPATH=${PYTHONPATH}"); fi\n'
-            f"exec docker run --rm --network host -v {shlex.quote(root)}:{shlex.quote(root)} "
-            '"${ENV_ARGS[@]}" '
-            f"--entrypoint {shlex.quote(py_bin)} {shlex.quote(image_uri)} \"$@\"\n"
-        )
-        setup_cmd = (
-            f"cat <<'__XFORGE_EOF__' > {shlex.quote(wrapper)}\n"
-            f"{wrapper_body}"
-            "__XFORGE_EOF__\n"
-            f"chmod +x {shlex.quote(wrapper)} && printf '%s\\n' {shlex.quote(wrapper)} > {shlex.quote(marker)} && echo OK"
-        )
-        ok, out, err = _run_remote_or_local(target_machine, setup_cmd, timeout_s=20)
-        if not ok or "OK" not in out:
-            return False, "", f"写入镜像 Python 代理脚本失败：{(err or out)[-260:]}"
-        return True, wrapper, f"已将 {target_machine['name']} 的 Evalith 离线运行环境绑定为镜像内置 Python：{image_uri} ({py_bin})"
-
     if kind == "prebuilt_python":
         if not machine:
             return {"ok": False, "size_bytes": 0, "sha256": "", "package_count": 0, "packages_summary": "", "detail": "预装 Python 环境必须指定所属算力机"}

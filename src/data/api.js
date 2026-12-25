@@ -40,6 +40,7 @@ async function uploadBinary(path, file) {
 
 export const api = {
   bootstrap: () => request('GET', '/api/bootstrap'),
+  pollActive: () => request('GET', '/api/poll/active'),
   refreshLocalCatalog: (component = 'all') => request('POST', '/api/local-catalog/refresh', { component }),
 
   // 1. Compute Machines
@@ -71,11 +72,13 @@ export const api = {
   testAllAiModels: () => request('POST', '/api/ai/models/test-all'),
 
   updateRoleBinding: (roleKey, payload) => request('PUT', `/api/ai/roles/${encodeURIComponent(roleKey)}`, payload),
+  resetRoleBinding: (roleKey) => request('POST', `/api/ai/roles/${encodeURIComponent(roleKey)}/reset`),
 
   // 7 & 8. Receipts & Sign-off
   importReceipt: (filename, rawJson) => request('POST', '/api/receipts/import', { filename, raw_json: rawJson }),
   updateReceipt: (id, payload) => request('PUT', `/api/receipts/${encodeURIComponent(id)}`, payload),
   deleteReceipt: (id) => request('DELETE', `/api/receipts/${encodeURIComponent(id)}`),
+  batchDeleteReceipts: (receiptIds) => request('POST', '/api/receipts/batch-delete', { receipt_ids: receiptIds }),
   signoffReceipt: (id, payload) => request('POST', `/api/receipts/${encodeURIComponent(id)}/signoff`, payload),
   toggleBaseline: (id, isBaseline) => request('POST', `/api/receipts/${encodeURIComponent(id)}/baseline`, { is_agent_baseline: isBaseline }),
 
@@ -165,6 +168,7 @@ export const api = {
   // Day-0 AI Runner Auto-Generation, Prompt Editing & Manual Retry
   getDay0PromptTemplate: () => request('GET', '/api/day0/prompt-template'),
   updateDay0PromptTemplate: (payload) => request('PUT', '/api/day0/prompt-template', payload),
+  resetDay0PromptTemplate: () => request('POST', '/api/day0/prompt-template/reset'),
   listTaskDay0Runs: (taskId) => request('GET', `/api/tasks/${encodeURIComponent(taskId)}/day0-runs`),
   previewDay0Prompt: (taskId, userFeedback = '') =>
     request('POST', `/api/tasks/${encodeURIComponent(taskId)}/day0-runs/preview-prompt`, { user_feedback: userFeedback }),
@@ -172,6 +176,8 @@ export const api = {
     request('POST', `/api/tasks/${encodeURIComponent(taskId)}/day0-runs`, payload),
   promoteDay0Run: (runId) =>
     request('POST', `/api/day0-runs/${encodeURIComponent(runId)}/promote`),
+  getDay0DiagnosticDiff: (runId) =>
+    request('GET', `/api/day0-runs/${encodeURIComponent(runId)}/diagnostic-diff`),
   getDay0Events: (runId, afterId = 0) =>
     request('GET', `/api/day0-runs/${encodeURIComponent(runId)}/events?after_id=${Number(afterId || 0)}`),
   cancelDay0Run: (runId) =>

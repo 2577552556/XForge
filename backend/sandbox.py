@@ -529,32 +529,186 @@ for port in range({start}, {end + 1}):
     return True, int(out.strip()), ""
 
 
+def infer_machine_gpu_count(machine: dict[str, Any] | None) -> int | None:
+    """Infer physical accelerator count on a machine from probe telemetry or hardware_summary."""
+    if not machine:
+        return None
+    probe_obj = machine.get("last_probe")
+    if not isinstance(probe_obj, dict) and machine.get("last_probe_json"):
+        try:
+            probe_obj = json.loads(machine["last_probe_json"])
+        except Exception:
+            probe_obj = None
+    if isinstance(probe_obj, dict):
+        gpus = probe_obj.get("gpus")
+        if isinstance(gpus, list) and gpus:
+            max_idx = max((int(g.get("index", 0)) for g in gpus if isinstance(g, dict) and str(g.get("index", "")).isdigit()), default=-1)
+            return max(len(gpus), max_idx + 1)
+    hw = str(machine.get("hardware_summary") or "")
+    m = re.search(r"(\d+)\s*[×xX*]", hw)
+    if m:
+        cnt = int(m.group(1))
+        if 1 <= cnt <= 64:
+            return cnt
+    return None
+
+
+def parse_gpu_slot_set(spec: str | None, total_gpus: int | None = None) -> set[int]:
+    """Parse GPU/NPU slot specification (e.g. '0,1', '0-3', 'device=0,1', 'all') into a set of integer indices."""
+    s = (spec or "").strip().lower()
+    if not s:
+        return set()
+    for prefix in ("device=", "gpu:", "gpus:", "npu:", "npus:"):
+        if s.startswith(prefix):
+            s = s[len(prefix):].strip()
+    if s in ("all", "*"):
+        cap = total_gpus if (total_gpus is not None and total_gpus > 0) else 64
+        return set(range(min(cap, 64)))
+    slots: set[int] = set()
+    for tok in s.split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        if "-" in t:
+            parts = t.split("-", 1)
+            if parts[0].strip().isdigit() and parts[1].strip().isdigit():
+                lo, hi = int(parts[0].strip()), int(parts[1].strip())
+                if 0 <= lo <= hi < 64:
+                    slots.update(range(lo, hi + 1))
+            continue
+        if t.isdigit():
+            idx = int(t)
+            if 0 <= idx < 64:
+                slots.add(idx)
+    return slots
+
+
+def check_host_nvidia_vram_lock(
+    machine: dict[str, Any],
+    gpu_indices: str,
+    threshold_mib: int = 4096,
+) -> tuple[bool, list[dict[str, Any]], str, bool]:
+    """L2 physical VRAM precheck via fast second-level `nvidia-smi` query.
+
+    Returns `(ok, selected_gpus, error_three_part_msg, is_vram_conflict)`.
+    """
+    m_name = machine.get("name") or machine.get("id") or "目标节点"
+    if machine.get("auth_status") == "forbidden":
+        return (
+            False,
+            [],
+            f"现状：节点「{m_name}」禁止启动容器 → 原因：该算力机器授权状态为「禁止使用 (forbidden)」 → 下一步：请改选授权状态为可用的算力节点。",
+            False,
+        )
+
+    slots_probe = parse_gpu_slot_set(gpu_indices, total_gpus=infer_machine_gpu_count(machine))
+    if not slots_probe:
+        return (
+            False,
+            [],
+            "现状：加速卡槽参数无效 → 原因：未解析到合法的卡号（如 0、0,1 或 all） → 下一步：请填写有效的 GPU/NPU 卡槽编号后重试。",
+            False,
+        )
+
+    if (machine.get("backend") or "sm120") not in ("sm120", ""):
+        return True, [], "", False
+
+    fast_cmd = (
+        "if command -v nvidia-smi >/dev/null 2>&1; then "
+        "nvidia-smi --query-gpu=index,memory.used,memory.free --format=csv,noheader,nounits; "
+        "else echo '__NO_NVIDIA_SMI__'; fi"
+    )
+    ok_smi, out_smi, err_smi = _run_remote_or_local(machine, fast_cmd, timeout_s=8)
+    if not ok_smi:
+        return (
+            False,
+            [],
+            f"现状：无法在节点「{m_name}」完成宿主机物理显存预检 → 原因：{err_smi or out_smi or 'SSH/命令执行失败'} → 下一步：请检查节点网络连通性与 SSH 凭据配置。",
+            False,
+        )
+    if "__NO_NVIDIA_SMI__" in out_smi:
+        # Local non-GPU test machine or non-NVIDIA environment without nvidia-smi
+        if machine.get("connection_mode") == "local":
+            return True, [], "", False
+        return (
+            False,
+            [],
+            f"现状：节点「{m_name}」未检测到 nvidia-smi 工具 → 原因：目标 SM120 节点缺少 NVIDIA 驱动环境 → 下一步：请登录目标节点修复 NVIDIA 驱动后重新探测。",
+            False,
+        )
+
+    gpu_map: dict[int, dict[str, Any]] = {}
+    for line in out_smi.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            idx = int(float(parts[0]))
+            used_mib = int(float(parts[1]))
+            free_mib = int(float(parts[2]))
+            gpu_map[idx] = {
+                "index": idx,
+                "name": f"GPU {idx}",
+                "memUsedMiB": used_mib,
+                "memFreeMiB": free_mib,
+                "memTotalMiB": used_mib + free_mib,
+            }
+        except ValueError:
+            continue
+
+    if not gpu_map:
+        return (
+            False,
+            [],
+            f"现状：节点「{m_name}」未返回有效 GPU 显存信息 → 原因：nvidia-smi 输出为空或无法解析 → 下一步：请先在「算力机器」页面对该节点执行硬件探测确认状态。",
+            False,
+        )
+
+    req_idxs = sorted(parse_gpu_slot_set(gpu_indices, total_gpus=len(gpu_map)))
+    selected: list[dict[str, Any]] = []
+    busy_gpus: list[dict[str, Any]] = []
+    for idx in req_idxs:
+        g = gpu_map.get(idx)
+        if not g:
+            valid_str = ",".join(str(k) for k in sorted(gpu_map.keys()))
+            return (
+                False,
+                [],
+                f"现状：请求卡槽 GPU {idx} 在节点「{m_name}」上不存在 → 原因：该节点物理卡号范围为 [{valid_str}]（共 {len(gpu_map)} 卡） → 下一步：请改选上述范围内的有效卡槽编号。",
+                False,
+            )
+        if g["memUsedMiB"] >= threshold_mib:
+            busy_gpus.append(g)
+        selected.append(g)
+
+    if busy_gpus:
+        busy_desc = "、".join(
+            f"GPU {g['index']}（已占用 {g['memUsedMiB']} MiB，剩余 {g['memFreeMiB']} MiB）"
+            for g in busy_gpus
+        )
+        free_idxs = [str(k) for k, v in sorted(gpu_map.items()) if v["memUsedMiB"] < threshold_mib]
+        free_hint = (
+            f"建议改选当前物理显存空闲的卡槽：{','.join(free_idxs)}。"
+            if free_idxs
+            else "当前节点全部物理卡槽均被占用，请先释放外部占卡进程或切换其他空闲节点。"
+        )
+        return (
+            False,
+            selected,
+            f"现状：节点「{m_name}」L2 宿主机物理显存预检拦截（{busy_desc}，达到或超过阈值 {threshold_mib} MiB） → 原因：目标卡槽虽无平台沙箱登记，但已被宿主机外部非受管进程占用显存，强行启动将引发 OOM 或干扰现网进程 → 下一步：{free_hint}",
+            True,
+        )
+
+    return True, selected, "", False
+
+
 def check_gpus_available(
     machine: dict[str, Any],
     gpu_indices: str,
     max_used_mib: int = 4096,
 ) -> tuple[bool, list[dict[str, Any]], str]:
-    ok_p, pdata, perr = probe_machine(machine)
-    if not ok_p or not pdata:
-        return False, [], f"目标机硬件探测失败：{perr}"
-    gpus = pdata.get("gpus") or []
-    req_idxs = [int(x.strip()) for x in (gpu_indices or "").split(",") if x.strip().isdigit()]
-    if not req_idxs:
-        return False, [], "必须指定至少 1 个有效 GPU 卡号（如 1 或 1,2）"
-    selected = []
-    if gpus:
-        for idx in req_idxs:
-            g = next((x for x in gpus if x["index"] == idx), None)
-            if not g:
-                return False, [], f"目标机不存在 GPU {idx}（共 {len(gpus)} 卡）"
-            if g.get("memUsedMiB", 0) > max_used_mib:
-                return (
-                    False,
-                    selected,
-                    f"GPU {idx} ({g['name']}) 当前已占用 {g['memUsedMiB']}/{g['memTotalMiB']} MiB（超过空闲阈值 {max_used_mib} MiB），为防止干扰运行中服务已阻断启动。请改选空闲卡槽。",
-                )
-            selected.append(g)
-    return True, selected, ""
+    ok, selected, err, _ = check_host_nvidia_vram_lock(machine, gpu_indices, threshold_mib=max_used_mib)
+    return ok, selected, err
 
 
 def start_managed_sandbox(
@@ -587,7 +741,11 @@ def start_managed_sandbox(
         return False, {}, err_port
 
     cfg = launch_config or {}
-    req_idxs = [x.strip() for x in gpu_indices.split(",") if x.strip().isdigit()]
+    if selected_gpus:
+        req_idxs = [str(g["index"]) for g in selected_gpus]
+    else:
+        parsed_slots = sorted(parse_gpu_slot_set(gpu_indices, total_gpus=infer_machine_gpu_count(machine) or 1))
+        req_idxs = [str(i) for i in parsed_slots] or ["0"]
     world_size = max(1, len(req_idxs))
     container_name = f"{SANDBOX_PREFIX}{sandbox_id}"
     image_uri = base_image["image_uri"]
@@ -656,36 +814,6 @@ def start_managed_sandbox(
         ]
 
     # Check if a matching pre-compiled xe-server exists in checkout target/release (optional override)
-    offload_cfg = cfg.get("offload_config") if isinstance(cfg.get("offload_config"), dict) else {}
-    mounted_paths: set[str] = set()
-    if offload_cfg:
-        cpu_c = offload_cfg.get("cpu_ram") or {}
-        if cpu_c.get("enabled") and cpu_c.get("quota_gb"):
-            docker_parts += ["-e", f"XENGINE_CPU_OFFLOAD_GB={cpu_c['quota_gb']}"]
-        disk_c = offload_cfg.get("local_disk") or {}
-        if disk_c.get("enabled") and (disk_c.get("path") or "").strip():
-            dp = disk_c["path"].strip()
-            if dp not in mounted_paths:
-                docker_parts += ["-v", f"{dp}:{dp}"]
-                mounted_paths.add(dp)
-            docker_parts += ["-e", f"XENGINE_DISK_KV_DIR={dp}"]
-        sh_c = offload_cfg.get("shared_storage") or {}
-        if sh_c.get("enabled") and (sh_c.get("path") or "").strip():
-            sp = sh_c["path"].strip()
-            if sp not in mounted_paths:
-                docker_parts += ["-v", f"{sp}:{sp}"]
-                mounted_paths.add(sp)
-            docker_parts += ["-e", f"XENGINE_SHARED_KV_DIR={sp}", "-e", f"XENGINE_EXTERNAL_KV_CACHE_TYPE={sh_c.get('vendor') or 'shared'}"]
-
-    ext_cache_type = (cfg.get("external_cache_type") or "none").strip()
-    ext_cache_path = (cfg.get("external_cache_path") or "").strip()
-    if ext_cache_type != "none" and ext_cache_path and ext_cache_path not in mounted_paths:
-        docker_parts += [
-            "-v", f"{ext_cache_path}:{ext_cache_path}",
-            "-e", f"XENGINE_EXTERNAL_KV_CACHE_TYPE={ext_cache_type}",
-            "-e", f"XENGINE_EXTERNAL_KV_CACHE_DIR={ext_cache_path}",
-        ]
-
     if xengine_checkout_dir:
         ok_bin, out_bin, _ = _run_remote_or_local(
             machine,
@@ -951,6 +1079,10 @@ except Exception as e:
 
 def compute_expiry_utc(hours: int) -> str:
     return (datetime.now(timezone.utc) + timedelta(hours=max(1, hours))).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def compute_expiry_utc_minutes(minutes: int) -> str:
+    return (datetime.now(timezone.utc) + timedelta(minutes=max(1, int(minutes)))).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def reap_expired_sandboxes() -> int:

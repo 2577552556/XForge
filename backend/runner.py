@@ -30,7 +30,9 @@ from .sandbox import (
     compute_expiry_utc,
     ensure_evalith_python,
     get_work_root,
+    infer_machine_gpu_count,
     normalize_openai_origin,
+    parse_gpu_slot_set,
     sanitize_slug,
     start_managed_sandbox,
     stop_managed_sandbox,
@@ -39,6 +41,8 @@ from .sandbox import (
 from .versions import resolve_git_ref
 
 _CANCEL_FLAGS: dict[str, threading.Event] = {}
+_SANDBOX_MAP_LOCK = threading.Lock()
+_TASK_CREATED_SANDBOXES: dict[str, str] = {}
 
 
 def _ts() -> str:
@@ -126,6 +130,53 @@ def cancel_pipeline_task(task_id: str) -> bool:
     if ev:
         ev.set()
     _append_log(task_id, "收到人工取消指令，正在终止后续步骤…", status="cancelled")
+
+    # Immediately stop any temporary managed sandbox auto-created by this task to guarantee zero leaked GPU locks
+    sb_to_stop: dict[str, Any] | None = None
+    machine_to_stop: dict[str, Any] | None = None
+    with _SANDBOX_MAP_LOCK:
+        tracked_sb_id = _TASK_CREATED_SANDBOXES.get(task_id, "")
+    conn = get_conn()
+    try:
+        t_row = conn.execute(
+            "SELECT id, machine_id, sandbox_id, round_id FROM pipeline_tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if t_row:
+            cand_sb_id = tracked_sb_id or (t_row["sandbox_id"] or "").strip()
+            if cand_sb_id:
+                sb_row = conn.execute("SELECT * FROM sandboxes WHERE id = ?", (cand_sb_id,)).fetchone()
+                if sb_row:
+                    work_dir = (sb_row["work_dir"] or "").rstrip("/")
+                    is_task_temp = bool(tracked_sb_id and tracked_sb_id == sb_row["id"]) or work_dir.endswith(f"/runs/{task_id}")
+                    if is_task_temp and sb_row["status"] in ("starting", "running"):
+                        sb_to_stop = dict(sb_row)
+                        m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (sb_row["machine_id"],)).fetchone()
+                        machine_to_stop = dict(m_row) if m_row else None
+            if (t_row["round_id"] or "").strip():
+                conn.execute(
+                    "UPDATE campaign_rounds SET decision = 'rejected', updated_at = ? WHERE id = ? AND decision = 'running'",
+                    (utc_now(), t_row["round_id"]),
+                )
+                conn.commit()
+    finally:
+        conn.close()
+
+    if sb_to_stop:
+        if machine_to_stop:
+            stop_managed_sandbox(machine_to_stop, sb_to_stop)
+        now = utc_now()
+        conn = get_conn()
+        try:
+            conn.execute(
+                "UPDATE sandboxes SET status = 'stopped', health_ok = 0, stopped_at = ?, updated_at = ? WHERE id = ?",
+                (now, now, sb_to_stop["id"]),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        _append_log(task_id, f"已同步停止任务临时受管沙箱 {sb_to_stop['container_name']} 并释放卡槽。")
+
     _finish_task(task_id, "cancelled", "已取消", "任务被用户手动取消")
     return True
 
@@ -377,6 +428,7 @@ def _normalize_evalith_receipt(
 def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
     created_sandbox_id = ""
     created_sandbox_row: dict[str, Any] | None = None
+    keep_created_sandbox_alive = False
     machine: dict[str, Any] | None = None
     try:
         conn = get_conn()
@@ -423,8 +475,8 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         mode = _canonical_mode(task["task_mode"], int(task.get("only_preflight") or 0))
         suite_id = (task.get("suite_id") or "quick_smoke").strip()
         launch_cfg = json.loads(task.get("launch_config_json") or "{}")
-        req_idxs = [x.strip() for x in (task.get("gpu_indices") or "0").split(",") if x.strip().isdigit()]
-        world_size = max(1, len(req_idxs))
+        req_slots = sorted(parse_gpu_slot_set(task.get("gpu_indices") or "0", total_gpus=infer_machine_gpu_count(machine) or 1))
+        world_size = max(1, len(req_slots))
 
         _append_log(task_id, f"任务启动：{task['name']}（阶段={mode}，Suite={suite_id}）", step="1/5 锁定三组件 Commit SHA")
 
@@ -722,6 +774,8 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             finally:
                 conn.close()
             created_sandbox_id = sb_id
+            with _SANDBOX_MAP_LOCK:
+                _TASK_CREATED_SANDBOXES[task_id] = sb_id
             active_sandbox_id = sb_id
             endpoint_origin = sb_info["endpoint_url"]
             served_model = sb_info["served_model_name"]
@@ -988,12 +1042,16 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                 + "）",
             )
 
+            if _check_cancelled(task_id, cancel_ev):
+                return
+
             # Decide whether to release newly created sandbox now or keep it alive for Human Review Desk
             keep_for_review = bool(task.get("keep_sandbox_for_review", 1))
-            if mode in ("baseline_capture", "iteration_smoke") and created_sandbox_id and not keep_for_review:
-                _stop_created_sandbox(machine, created_sandbox_row, task_id, "本轮实测完毕，自动释放受管沙箱容器与 GPU。")
-
             if mode == "baseline_capture":
+                if gp and keep_for_review:
+                    keep_created_sandbox_alive = True
+                elif created_sandbox_id:
+                    _stop_created_sandbox(machine, created_sandbox_row, task_id, "首次基线实测完毕，自动释放临时受管沙箱容器与卡槽。")
                 step_lbl = "首次基线已确认入库" if gp else "首次基线门控未通过（已归档）"
                 _finish_task(
                     task_id,
@@ -1005,19 +1063,24 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
                     markdown_report=md_text,
                 )
             elif mode == "iteration_smoke":
+                if gp and keep_for_review:
+                    keep_created_sandbox_alive = True
+                elif created_sandbox_id:
+                    _stop_created_sandbox(machine, created_sandbox_row, task_id, "本轮迭代快检完毕，自动释放临时受管沙箱容器与卡槽。")
                 step_lbl = "迭代快检通过" if gp else "迭代快检未通过（建议回滚或继续调优）"
                 _finish_task(
                     task_id,
                     "completed" if gp else "failed",
                     step_lbl,
-                    "" if gp else "本轮快检门控未通过，可在优化战役中记录死胡同教训或继续改码。",
+                    "" if gp else "本轮快检门控未通过，可在优化项目中记录无效与回滚原因或继续改码。",
                     result_receipt_id=rid,
                     verdict_status=verdict_status or ("SMOKE_OK" if gp else "GATE_FAILED"),
                     markdown_report=md_text,
                 )
             else:
                 if created_sandbox_id and keep_for_review:
-                    _append_log(task_id, f"受管沙箱 {created_sandbox_row['container_name']} 已保持在线，等待人工验收台实测签核（签核通过后自动释放 GPU）。")
+                    keep_created_sandbox_alive = True
+                    _append_log(task_id, f"受管沙箱 {created_sandbox_row['container_name']} 已保持在线，等待人工验收台实测签核（签核或退回后默认自动释放卡槽）。")
                 _finish_task(
                     task_id,
                     "awaiting_review",
@@ -1041,7 +1104,18 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         _append_log(task_id, f"FATAL: 执行器异常：{exc}")
         _finish_task(task_id, "failed", "执行器异常", str(exc))
     finally:
-        _CANCEL_FLAGS.pop(task_id, None)
+        try:
+            if created_sandbox_id and created_sandbox_row and machine and not keep_created_sandbox_alive:
+                _stop_created_sandbox(
+                    machine,
+                    created_sandbox_row,
+                    task_id,
+                    "任务失败、取消或提前退出，已自动回收临时受管沙箱并释放卡槽。",
+                )
+        finally:
+            with _SANDBOX_MAP_LOCK:
+                _TASK_CREATED_SANDBOXES.pop(task_id, None)
+            _CANCEL_FLAGS.pop(task_id, None)
 
 
 def _stop_created_sandbox(
@@ -1052,6 +1126,13 @@ def _stop_created_sandbox(
 ) -> None:
     if not sb_row:
         return
+    conn = get_conn()
+    try:
+        cur = conn.execute("SELECT status FROM sandboxes WHERE id = ?", (sb_row["id"],)).fetchone()
+        if cur and cur["status"] == "stopped":
+            return
+    finally:
+        conn.close()
     stop_managed_sandbox(machine, sb_row)
     now = utc_now()
     conn = get_conn()

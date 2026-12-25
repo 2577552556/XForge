@@ -400,6 +400,101 @@ def _extract_diag_from_task(task: dict[str, Any], weight: dict[str, Any] | None,
     }
 
 
+def build_campaign_negative_memory_block(
+    conn=None,
+    campaign_id: str = "",
+    machine_name: str = "",
+) -> str:
+    """Query `decision = 'reverted_dead_end'` rounds and unresolved issues for a campaign (F3.4)."""
+    cid = (campaign_id or "").strip()
+    if not cid:
+        return ""
+    close_after = conn is None
+    if conn is None:
+        conn = get_conn()
+    try:
+        camp_row = conn.execute(
+            "SELECT id, name, baseline_receipt_id, best_receipt_id FROM optimization_campaigns WHERE id = ?",
+            (cid,),
+        ).fetchone()
+        if not camp_row:
+            return ""
+
+        dead_end_rows = conn.execute(
+            """
+            SELECT round_no, ladder_level, title, hypothesis, dead_end_reason
+            FROM campaign_rounds
+            WHERE campaign_id = ? AND decision = 'reverted_dead_end'
+            ORDER BY round_no ASC, created_at ASC
+            """,
+            (cid,),
+        ).fetchall()
+
+        camp_receipt_ids: set[str] = set()
+        for rid_col in (camp_row["baseline_receipt_id"], camp_row["best_receipt_id"]):
+            if rid_col:
+                camp_receipt_ids.add(str(rid_col).strip())
+        for rr in conn.execute("SELECT receipt_id FROM campaign_rounds WHERE campaign_id = ? AND receipt_id != ''", (cid,)).fetchall():
+            camp_receipt_ids.add(str(rr["receipt_id"]).strip())
+        for tr in conn.execute(
+            "SELECT result_receipt_id, baseline_receipt_id FROM pipeline_tasks WHERE campaign_id = ?",
+            (cid,),
+        ).fetchall():
+            if tr["result_receipt_id"]:
+                camp_receipt_ids.add(str(tr["result_receipt_id"]).strip())
+            if tr["baseline_receipt_id"]:
+                camp_receipt_ids.add(str(tr["baseline_receipt_id"]).strip())
+        for rcp in conn.execute("SELECT id FROM receipts WHERE campaign_id = ?", (cid,)).fetchall():
+            camp_receipt_ids.add(str(rcp["id"]).strip())
+        camp_receipt_ids.discard("")
+
+        open_issues: list[dict[str, Any]] = []
+        for iss in conn.execute(
+            "SELECT * FROM issues WHERE status NOT IN ('resolved', 'wontfix') ORDER BY date DESC, created_at DESC"
+        ).fetchall():
+            iss_d = dict(iss)
+            rcp_ref = (iss_d.get("receipt_id") or "").strip()
+            tags_str = iss_d.get("tags_json") or ""
+            title_str = iss_d.get("title") or ""
+            sum_str = iss_d.get("summary") or ""
+            srv_str = (iss_d.get("server") or "").strip()
+            if (
+                (rcp_ref and rcp_ref in camp_receipt_ids)
+                or (cid in tags_str)
+                or (cid in title_str or cid in sum_str)
+                or (machine_name and srv_str == machine_name and not rcp_ref)
+            ):
+                open_issues.append(iss_d)
+
+        if not dead_end_rows and not open_issues:
+            return ""
+
+        lines: list[str] = [
+            "### 【历史无效方案与待决问题负样本约束（严禁重复踏入同一劣化路径）】",
+            f"当前任务归属优化项目「{camp_row['name']}」({cid})。以下为已实测证伪的无效与回滚记录及未解决缺陷，生成代码或调优策略时严禁重复采用相同劣化路径：",
+        ]
+        if dead_end_rows:
+            lines.append("#### 1. 历史无效与回滚轮次（reverted_dead_end）")
+            for rd in dead_end_rows:
+                r_no = rd["round_no"]
+                lvl = (rd["ladder_level"] or "").strip()
+                lvl_tag = f" · {lvl}" if lvl else ""
+                title = (rd["title"] or "未命名轮次").strip()
+                hyp = (rd["hypothesis"] or "未记录").strip()
+                reason = (rd["dead_end_reason"] or "实测门控未通过或性能劣化，已执行回滚").strip()
+                lines.append(f"- [第 {r_no} 轮{lvl_tag}] 标题：{title} | 原假设：{hyp} | 无效与回滚原因：{reason}")
+        if open_issues:
+            lines.append("#### 2. 关联未解决问题单（Open / In-Progress Issues）")
+            for iss_d in open_issues[:12]:
+                summary = (iss_d.get("summary") or "").strip()
+                sum_seg = f" | 现象摘要：{summary[:220]}" if summary else ""
+                lines.append(f"- [{iss_d['id']} · {iss_d['status']}] {iss_d['title']}{sum_seg}")
+        return "\n".join(lines)
+    finally:
+        if close_after:
+            conn.close()
+
+
 def build_rendered_day0_prompt(
     task: dict[str, Any],
     machine: dict[str, Any] | None,
@@ -452,6 +547,14 @@ def build_rendered_day0_prompt(
     user_prompt = tpl["user_prompt_template"]
     for k, v in replacements.items():
         user_prompt = user_prompt.replace(k, v)
+
+    neg_memory = build_campaign_negative_memory_block(
+        campaign_id=str(task.get("campaign_id") or ""),
+        machine_name=str((machine or {}).get("name") or ""),
+    )
+    if neg_memory:
+        user_prompt = f"{user_prompt}\n\n{neg_memory}"
+
     return tpl["system_prompt"], user_prompt, d
 
 
@@ -1226,6 +1329,15 @@ def trigger_day0_run(
         )
         final_sys = (system_prompt or "").strip() or rendered_sys
         final_usr = (user_prompt or "").strip() or rendered_usr
+        neg_header = "【历史无效方案与待决问题负样本约束（严禁重复踏入同一劣化路径）】"
+        if neg_header not in final_usr and (task_d.get("campaign_id") or "").strip():
+            neg_blk = build_campaign_negative_memory_block(
+                conn=conn,
+                campaign_id=str(task_d.get("campaign_id") or ""),
+                machine_name=str((machine_d or {}).get("name") or ""),
+            )
+            if neg_blk:
+                final_usr = f"{final_usr}\n\n{neg_blk}"
 
         if save_as_default_prompt and (system_prompt.strip() or user_prompt.strip()):
             save_day0_prompt_template(

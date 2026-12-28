@@ -10,8 +10,9 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-ROOT = Path("/Users/yangjiawei/xengine")
-OUT_PATH = ROOT / "XForge" / "src" / "data" / "realData.json"
+REPO_DIR = Path(__file__).resolve().parents[1]
+ROOT = REPO_DIR.parent
+OUT_PATH = REPO_DIR / "src" / "data" / "realData.json"
 
 
 def parse_support_matrix() -> list[dict]:

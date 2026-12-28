@@ -5,7 +5,7 @@ Produces clean .tar.gz archives (excluding macOS ._* metadata, .venv, __pycache_
 node_modules/, build/) while preserving .git history so offline Git evolution works out of the box.
 
 Usage:
-  python3 scripts/build_builtin_bundle.py --workspace /Users/yangjiawei/xengine --out /tmp/xforge-builtin
+  python3 scripts/build_builtin_bundle.py --workspace /Users/yangjiawei/xforge --out /tmp/xforge-builtin
 """
 from __future__ import annotations
 
@@ -108,9 +108,12 @@ def pack_repo(src_dir: Path, out_tar: Path, top_name: str, include_git: bool = T
 
 
 def main() -> None:
+    repo_dir = Path(__file__).resolve().parents[1]
+    default_ws = str(repo_dir.parent)
+    default_out = str(repo_dir / "data" / "builtin")
     parser = argparse.ArgumentParser(description="Build XForge air-gapped built-in bundle")
-    parser.add_argument("--workspace", default="/Users/yangjiawei/xengine", help="Workspace root containing XEngine/evolith/evalith")
-    parser.add_argument("--out", default="/Users/yangjiawei/xengine/XForge/data/builtin", help="Output directory")
+    parser.add_argument("--workspace", default=default_ws, help="Workspace root containing XEngine/evolith/evalith")
+    parser.add_argument("--out", default=default_out, help="Output directory")
     parser.add_argument("--no-git", action="store_true", help="Exclude .git directories for smaller archives")
     args = parser.parse_args()
 

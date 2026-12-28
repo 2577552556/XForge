@@ -1590,11 +1590,22 @@ echo "__EVO_SYNC_OK__"
         ]
         if incumbent_remote_path:
             eval_cmd_parts += ["--incumbent", shlex.quote(incumbent_remote_path)]
-        eval_cmd = " ".join(eval_cmd_parts) + " 2>&1"
-        _append_log(task_id, f"开始执行 evalith run（suite={suite_id}，endpoint={endpoint_origin}）…")
+        evalith_log_path = f"{run_dir}/evalith.log"
+        eval_cmd = (
+            f"({' '.join(eval_cmd_parts)}) > {shlex.quote(evalith_log_path)} 2>&1; "
+            f"ev_rc=$?; tail -n 35 {shlex.quote(evalith_log_path)} 2>/dev/null || true; exit $ev_rc"
+        )
+        _append_log(task_id, f"开始执行 evalith run（suite={suite_id}，endpoint={endpoint_origin}，TP={world_size}）…")
         ok_ev, out_ev, err_ev = _run_remote_or_local(machine, eval_cmd, timeout_s=1800)
 
-        for ln in (out_ev or "").splitlines()[-25:]:
+        ev_tail_text = out_ev or ""
+        if not ev_tail_text.strip():
+            ok_el, out_el, _ = _run_remote_or_local(
+                machine, f"tail -n 30 {shlex.quote(evalith_log_path)} 2>/dev/null || true", timeout_s=10
+            )
+            if ok_el and out_el.strip():
+                ev_tail_text = out_el
+        for ln in ev_tail_text.splitlines()[-25:]:
             if ln.strip():
                 _append_log(task_id, f"[evalith] {ln[:240]}")
 
@@ -1838,7 +1849,20 @@ echo "__EVO_SYNC_OK__"
         # No receipt generated -> clean up newly created sandbox so GPU isn't stranded
         if created_sandbox_id and machine:
             _stop_created_sandbox(machine, created_sandbox_row, task_id, "Evalith 执行异常未产出报告，自动清理沙箱释放 GPU。")
-        err_msg = (err_ev or out_ev or "Evalith 未能产出 ReceiptV1 JSON")[-400:]
+        base_err = (err_ev or out_ev or "Evalith 未能产出 ReceiptV1 JSON").strip()
+        if "执行超时" in base_err:
+            last_progress = ""
+            for ln in reversed(ev_tail_text.splitlines()):
+                if ln.strip():
+                    last_progress = ln.strip()[:140]
+                    break
+            err_msg = (
+                f"Evalith 套件 {suite_id}（TP={world_size}）{base_err}"
+                + (f"；中止前进度：{last_progress}" if last_progress else "")
+                + "（请核对套件是否超出当前单卡/上下文能力，建议改选 quick_smoke）"
+            )[:450]
+        else:
+            err_msg = base_err[-400:]
         _append_log(task_id, f"ERROR: {err_msg}")
         _finish_task(task_id, "failed", "Evalith 执行失败", err_msg)
     except Exception as exc:

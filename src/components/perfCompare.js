@@ -178,6 +178,9 @@ export function describeXengineVersion(v, ctx) {
   else if (originKind === 'builtin') sortRank = 40;
   else if (originKind === 'upstream_git') sortRank = 60;
 
+  const createdShort = v.created_at ? String(v.created_at).replace('T', ' ').slice(5, 16) : '';
+  const isUntested = (originKind === 'round_opt' || originKind === 'day0') && !v.origin_receipt_id;
+
   return {
     originKind,
     badge,
@@ -193,6 +196,8 @@ export function describeXengineVersion(v, ctx) {
     campaignName: v.origin_campaign_name || '',
     receiptId: v.origin_receipt_id || '',
     sourceText,
+    createdShort,
+    isUntested,
     sortRank,
   };
 }
@@ -267,11 +272,11 @@ export function renderXengineVersionPicker({
             <div class="xe-ver-top">
               <div class="flex-row flex-wrap" style="gap:5px;min-width:0;">
                 ${statusTag(d.badge, d.badgeTone, false)}
-                ${d.gainText ? statusTag(d.gainText, d.gainTone, false) : ''}
+                ${d.gainText ? statusTag(d.gainText, d.gainTone, false) : (d.isUntested ? statusTag('待评测', 'warning', false) : '')}
                 ${isReverted ? statusTag('已回滚', 'error', false) : ''}
                 ${v.is_default ? neutralTag('默认') : ''}
               </div>
-              <span class="font-mono text-xs text-subtle" style="flex-shrink:0;">${escapeHtml(d.shortSha)}</span>
+              <span class="font-mono text-xs text-subtle" style="flex-shrink:0;">${escapeHtml(d.shortSha)}${d.createdShort ? ` · ${escapeHtml(d.createdShort)}` : ''}</span>
             </div>
             <div class="xe-ver-title truncate" title="${escapeHtml(v.name)}">${escapeHtml(v.name)}</div>
             <div class="xe-ver-meta">
@@ -283,6 +288,69 @@ export function renderXengineVersionPicker({
       }).join('')}
     </div>
   `;
+}
+
+// ── Evalith Suite Hardware & Baseline Compatibility Analysis ──
+
+export function analyzeSuiteCompatibility(suite, gpuCount = 1, maxModelLen = 32768, maxSeqs = 16, baselineReceipt = null) {
+  const sid = String(suite?.id || '').trim();
+  const sidLower = sid.toLowerCase();
+  const tpMatch = sidLower.match(/(?:^|[_\-])tp(\d+)(?:$|[_\-])/);
+  const reqTp = tpMatch ? Math.max(1, Number(tpMatch[1])) : 1;
+
+  let reqMaxCtx = 0;
+  let reqMaxConc = 0;
+  for (const sc of (suite?.scenariosSpec || [])) {
+    const scId = String(sc.scenario_id || sc.id || '').toLowerCase();
+    for (const k of ['prompt_tokens', 'context_len', 'max_context_len', 'input_tokens']) {
+      if (sc[k] != null && !Number.isNaN(Number(sc[k]))) {
+        reqMaxCtx = Math.max(reqMaxCtx, Number(sc[k]));
+      }
+    }
+    const km = scId.match(/(?:^|[_\-])(\d+)k(?:$|[_\-])/);
+    if (km) reqMaxCtx = Math.max(reqMaxCtx, Number(km[1]) * 1024);
+    if (sc.concurrency != null && !Number.isNaN(Number(sc.concurrency))) {
+      reqMaxConc = Math.max(reqMaxConc, Number(sc.concurrency));
+    }
+  }
+  if (!reqMaxCtx && sidLower.includes('dsv41') && reqTp >= 8) reqMaxCtx = 131072;
+
+  const blockers = [];
+  const warnings = [];
+  if (reqTp >= 2 && gpuCount < reqTp) {
+    blockers.push(`该套件面向 ${reqTp} 卡（TP=${reqTp}）设计，当前仅选 ${gpuCount} 卡，强行运行极易超时（>1800s）`);
+  }
+  if (reqMaxCtx > 0 && maxModelLen > 0 && reqMaxCtx > maxModelLen * 2) {
+    blockers.push(`套件含 ${Math.round(reqMaxCtx / 1024)}K 超长场景，超出当前最大上下文（${Math.round(maxModelLen / 1024)}K）`);
+  } else if (reqMaxCtx > 0 && maxModelLen > 0 && reqMaxCtx > maxModelLen) {
+    warnings.push(`套件最高场景上下文为 ${Math.round(reqMaxCtx / 1024)}K，略高于当前配置 ${Math.round(maxModelLen / 1024)}K`);
+  }
+  if (reqMaxConc > 0 && maxSeqs > 0 && reqMaxConc > maxSeqs) {
+    warnings.push(`套件最高并发 C=${reqMaxConc} 大于当前 max_seqs=${maxSeqs}`);
+  }
+
+  const baseSuiteId = String(baselineReceipt?.suiteId || '').trim();
+  const baselineMismatch = Boolean(baseSuiteId && sid && baseSuiteId !== sid);
+  if (baselineMismatch) {
+    warnings.push(`所选对比基线为 ${baseSuiteId}，异口径套件将无法直接执行 --incumbent 同口径对比`);
+  }
+
+  const tagParts = [];
+  if (reqTp >= 2) tagParts.push(`需 ${reqTp} 卡`);
+  if (reqMaxCtx >= 32768) tagParts.push(`${Math.round(reqMaxCtx / 1024)}K`);
+  if (baseSuiteId && baseSuiteId === sid) tagParts.push('★ 基线同口径');
+
+  return {
+    reqTp,
+    reqMaxCtx,
+    reqMaxConc,
+    blockers,
+    warnings,
+    isBlocked: blockers.length > 0,
+    baselineMismatch,
+    recommendedSuite: baseSuiteId || 'quick_smoke',
+    metaHint: tagParts.join(' · '),
+  };
 }
 
 // ── Automatic Baseline Performance Comparison ──

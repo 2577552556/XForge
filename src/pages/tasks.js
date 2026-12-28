@@ -4,6 +4,7 @@
 // 全量可视化列举选择、单视口唯一 .btn-primary（选中项目时顶栏新建自动降级为线框 .btn）、行内动作 <= 3、零裸色与未定义变量
 import { icon } from '../components/icons.js';
 import {
+  analyzeSuiteCompatibility,
   computeReceiptComparison,
   describeReceiptOrigin,
   describeXengineVersion,
@@ -620,11 +621,26 @@ export function initTaskForm(ctx, opts = {}) {
     }
   }
 
+  const sameModelBaselineId = defaultWeight?.name
+    ? (
+      receipts.find((r) => r.isAgentBaseline && r.hasRawReceipt && r.model === defaultWeight.name)?.id
+      || receipts.find((r) => r.isAgentBaseline && r.model === defaultWeight.name)?.id
+      || ''
+    )
+    : '';
+  const effBaselineId = opts.baseline_receipt_id !== undefined
+    ? opts.baseline_receipt_id
+    : (boundCamp?.baseline_receipt_id || sameModelBaselineId || '');
+  const effBaselineRcp = effBaselineId ? receipts.find((r) => r.id === effBaselineId) : null;
+
   const targetCtxLen = Number(boundCamp?.target_context_len || 32768);
   const campSuiteId = boundCamp?.default_suite_id
     || (boundCamp ? suites.find((s) => s.isCustom && s.campaignId === boundCamp.id)?.id : '')
     || '';
   const autoDefaultSuiteId = (() => {
+    if (effBaselineRcp?.suiteId && suites.some((s) => s.id === effBaselineRcp.suiteId)) {
+      return effBaselineRcp.suiteId;
+    }
     if (campSuiteId) return campSuiteId;
     if (mode === 'iteration_smoke') return 'quick_smoke';
     if (reqCount >= 8 && targetCtxLen >= 131072 && suites.some((s) => s.id === 'dsv41_sm120_tp8')) {
@@ -633,14 +649,6 @@ export function initTaskForm(ctx, opts = {}) {
     if (suites.some((s) => s.id === 'quick_smoke')) return 'quick_smoke';
     return suites[0]?.id || 'quick_smoke';
   })();
-
-  const sameModelBaselineId = defaultWeight?.name
-    ? (
-      receipts.find((r) => r.isAgentBaseline && r.hasRawReceipt && r.model === defaultWeight.name)?.id
-      || receipts.find((r) => r.isAgentBaseline && r.model === defaultWeight.name)?.id
-      || ''
-    )
-    : '';
 
   return {
     campaign_id: boundCamp?.id || '',
@@ -662,9 +670,7 @@ export function initTaskForm(ctx, opts = {}) {
     xengine_version_id: opts.xengine_version_id || boundCamp?.xengine_version_id || cvs.find((c) => c.component === 'xengine' && c.is_default)?.id || cvs.find((c) => c.component === 'xengine')?.id || '',
     evolith_version_id: opts.evolith_version_id || boundCamp?.evolith_version_id || cvs.find((c) => c.component === 'evolith' && c.is_default)?.id || cvs.find((c) => c.component === 'evolith')?.id || '',
     evalith_version_id: opts.evalith_version_id || boundCamp?.evalith_version_id || cvs.find((c) => c.component === 'evalith' && c.is_default)?.id || cvs.find((c) => c.component === 'evalith')?.id || '',
-    baseline_receipt_id: opts.baseline_receipt_id !== undefined ? opts.baseline_receipt_id : (
-      boundCamp?.baseline_receipt_id || sameModelBaselineId || ''
-    ),
+    baseline_receipt_id: effBaselineId,
     suite_id: opts.suite_id || autoDefaultSuiteId,
     auto_create_sandbox: true,
     keep_sandbox_for_review: opts.keep_sandbox_for_review !== undefined ? Boolean(opts.keep_sandbox_for_review) : modeCard.defaultKeepSandbox,
@@ -1472,6 +1478,7 @@ function renderTaskQueue(ctx) {
                       <td>
                         <div class="flex-row flex-wrap" style="gap:5px;">${taskStatusTag(t.status, latestD0, t)} ${d0Tag} ${verdictBadge(t.verdict_status)}</div>
                         <div class="text-xs text-muted" style="margin-top:2px;">${escapeHtml(t.current_step || '')}</div>
+                        ${t.status === 'failed' && t.error_message ? `<div class="text-xs truncate" style="max-width:260px;margin-top:2px;color:var(--c-error-ink);" title="${escapeHtml(t.error_message)}">原因：${escapeHtml(t.error_message)}</div>` : ''}
                       </td>
                       <td class="font-mono text-xs text-subtle">${fmtDate(t.updated_at)}</td>
                       <td class="col-actions">
@@ -2034,6 +2041,17 @@ function renderTaskCreateSubpage(ctx) {
   const evolithVers = cvs.filter((c) => c.component === 'evolith').map((v) => ({ value: v.id, label: v.name }));
 
   const busySelectedGpus = probedGpus.filter((g) => selectedGpuList.includes(String(g.index)) && (g.memUsedMiB || 0) >= 4096);
+  const selSuiteObj = suites.find((s) => s.id === f.suite_id) || null;
+  const selBaselineRcp = f.baseline_receipt_id ? receipts.find((r) => r.id === f.baseline_receipt_id) : null;
+  const suiteCompat = showEval
+    ? analyzeSuiteCompatibility(
+      selSuiteObj,
+      Math.max(1, selectedGpuList.length),
+      Number(f.max_model_len || 32768),
+      Number(f.max_seqs || 16),
+      selBaselineRcp,
+    )
+    : { isBlocked: false, blockers: [], warnings: [], baselineMismatch: false, recommendedSuite: 'quick_smoke' };
 
   return `
     <div class="page-body">
@@ -2230,12 +2248,21 @@ function renderTaskCreateSubpage(ctx) {
                     value: f.suite_id,
                     actionAttr: 'pick-task',
                     actionPrefix: 'suite_id:',
-                    options: suites.map((s) => ({
-                      value: s.id,
-                      title: s.id,
-                      meta: s.isCustom ? '自定义' : '内置',
-                      desc: `${s.gates || 0} 门控 · ${s.scenarios || 0} 场景${s.agentTrace ? ' · Agent轨迹' : ''}`,
-                    })),
+                    options: suites.map((s) => {
+                      const sc = analyzeSuiteCompatibility(
+                        s,
+                        Math.max(1, selectedGpuList.length),
+                        Number(f.max_model_len || 32768),
+                        Number(f.max_seqs || 16),
+                        selBaselineRcp,
+                      );
+                      return {
+                        value: s.id,
+                        title: s.id,
+                        meta: sc.metaHint || (s.isCustom ? '自定义' : '内置'),
+                        desc: `${s.gates || 0} 门控 · ${s.scenarios || 0} 场景${sc.isBlocked ? ' · ⚠ 超出当前卡数/上下文' : (s.agentTrace ? ' · Agent轨迹' : '')}`,
+                      };
+                    }),
                   }) : renderAdaptivePills({
                     pickerId: 'task-create-suite',
                     options: suites.map((s) => ({ value: s.id, label: `${s.id} (${s.gates || 0}门控/${s.scenarios || 0}场景)`, sub: s.name })),
@@ -2245,6 +2272,30 @@ function renderTaskCreateSubpage(ctx) {
                     mode: 'inline',
                     pickerState: ctx.ui.pickers,
                   })}
+                  ${suiteCompat.isBlocked ? `
+                    <div style="margin-top:8px;">
+                      ${alertBanner({
+                        tone: 'error',
+                        title: `评测套件「${f.suite_id}」与当前硬件/上下文不匹配（启动将被拦截）`,
+                        fact: suiteCompat.blockers.join('；'),
+                        actionText: `建议立即切换为与当前卡数及基线匹配的「${suiteCompat.recommendedSuite}」套件，避免 30 分钟超时失败。`,
+                        actionHtml: suites.some((s) => s.id === suiteCompat.recommendedSuite)
+                          ? `<button type="button" class="btn btn-sm" data-pick-task="suite_id:${escapeHtml(suiteCompat.recommendedSuite)}">一键切换为 ${escapeHtml(suiteCompat.recommendedSuite)}</button>`
+                          : '',
+                      })}
+                    </div>
+                  ` : suiteCompat.warnings.length ? `
+                    <div style="margin-top:8px;">
+                      ${alertBanner({
+                        tone: 'warning',
+                        title: '评测口径与运行约束提醒',
+                        fact: suiteCompat.warnings.join('；'),
+                        actionHtml: suiteCompat.baselineMismatch && suites.some((s) => s.id === suiteCompat.recommendedSuite)
+                          ? `<button type="button" class="btn btn-sm" data-pick-task="suite_id:${escapeHtml(suiteCompat.recommendedSuite)}">对齐基线同口径套件 (${escapeHtml(suiteCompat.recommendedSuite)})</button>`
+                          : '',
+                      })}
+                    </div>
+                  ` : ''}
                 </div>
 
                 <div class="field-group">
@@ -2374,7 +2425,9 @@ function renderTaskCreateSubpage(ctx) {
         <div class="eng-section" style="margin:0;position:sticky;top:16px;">
           <div class="eng-section-head">
             <strong class="text-xs">执行清单与卡槽风险核对</strong>
-            ${busySelectedGpus.length && !f.sandbox_id ? statusTag('卡槽显存已占', 'warning', false) : statusTag('就绪可执行', 'success', false)}
+            ${suiteCompat.isBlocked
+              ? statusTag('套件与硬件不匹配', 'error', false)
+              : (busySelectedGpus.length && !f.sandbox_id ? statusTag('卡槽显存已占', 'warning', false) : statusTag('就绪可执行', 'success', false))}
           </div>
           <div class="eng-section-body flex-col" style="gap:12px;font-size:12.5px;">
             ${kvGrid([
@@ -2406,7 +2459,7 @@ function renderTaskCreateSubpage(ctx) {
       </div>
 
       ${renderSubpageFooter({
-        primaryHtml: `<button type="button" class="btn btn-primary" ${!machineWeights.length || !f.weight_id ? 'disabled' : ''} data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>`,
+        primaryHtml: `<button type="button" class="btn btn-primary" ${!machineWeights.length || !f.weight_id || suiteCompat.isBlocked ? 'disabled' : ''} data-submit-task="1">${icon('play', 14)} 立即启动真实执行</button>`,
         cancelAttr: 'close-task-create',
       })}
     </div>

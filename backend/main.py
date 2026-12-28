@@ -6193,6 +6193,86 @@ def get_pipeline_task(task_id: str) -> dict[str, Any]:
         conn.close()
 
 
+def _extract_suite_requirements(
+    suite_id: str,
+    custom_scenarios: list[dict[str, Any]] | None = None,
+) -> tuple[int, int]:
+    """Return (required_tp_size, max_scenario_context_tokens) inferred from suite id and spec."""
+    sid = (suite_id or "").strip().lower()
+    req_tp = 1
+    m_tp = re.search(r"(?:^|[_\-])tp(\d+)(?:$|[_\-])", sid)
+    if m_tp:
+        req_tp = max(1, int(m_tp.group(1)))
+
+    max_ctx = 0
+    for sc in (custom_scenarios or []):
+        sc_id = str(sc.get("scenario_id") or sc.get("id") or "").lower()
+        for k in ("prompt_tokens", "context_len", "max_context_len", "input_tokens"):
+            v = sc.get(k)
+            if v is not None:
+                try:
+                    max_ctx = max(max_ctx, int(v))
+                except Exception:
+                    pass
+        m_k = re.search(r"(?:^|[_\-])(\d+)k(?:$|[_\-])", sc_id)
+        if m_k:
+            max_ctx = max(max_ctx, int(m_k.group(1)) * 1024)
+    if not max_ctx and "dsv41" in sid and req_tp >= 8:
+        max_ctx = 131072
+    return req_tp, max_ctx
+
+
+def _validate_suite_hardware_compatibility(
+    conn: sqlite3.Connection,
+    suite_id: str,
+    gpu_indices: str,
+    max_model_len: int,
+    recommended_suite: str = "quick_smoke",
+) -> None:
+    """Fail-fast on obvious suite/hardware mismatch (e.g. TP=8 128K suite on 1x GPU 32K) before burning 1800s."""
+    sid = (suite_id or "").strip()
+    if not sid:
+        return
+    tp_size = max(1, len([g for g in str(gpu_indices or "0").split(",") if g.strip()]))
+    scenarios_spec: list[dict[str, Any]] = []
+    cs_row = conn.execute("SELECT scenarios_json FROM custom_evalith_suites WHERE id = ?", (sid,)).fetchone()
+    if cs_row:
+        try:
+            scenarios_spec = json.loads(cs_row["scenarios_json"] or "[]")
+        except Exception:
+            scenarios_spec = []
+    else:
+        try:
+            cat = build_local_catalog(conn)
+            for s in (cat.get("evalithSuites") or []):
+                if s.get("id") == sid:
+                    scenarios_spec = s.get("scenariosSpec") or []
+                    break
+        except Exception:
+            scenarios_spec = []
+
+    req_tp, req_max_ctx = _extract_suite_requirements(sid, scenarios_spec)
+    rec = recommended_suite or "quick_smoke"
+    if req_tp >= 2 and tp_size < req_tp:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"现状：当前仅分配 {tp_size} 张加速卡（GPU {gpu_indices}），但所选评测套件「{sid}」面向 {req_tp} 卡（TP={req_tp}）设计。"
+                f" 原因：在少卡上强行运行多卡重型压测矩阵会导致高并发/长上下文请求超时（>1800s）且与单卡基线不同口径。"
+                f" 下一步动作：请改选与当前卡数匹配的套件（推荐「{rec}」），或勾选满 {req_tp} 张空闲卡后再启动。"
+            ),
+        )
+    if req_max_ctx > 0 and max_model_len > 0 and req_max_ctx > max_model_len * 2:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"现状：当前沙箱最大上下文为 {max_model_len // 1024}K，但评测套件「{sid}」包含高达 {req_max_ctx // 1024}K 的压测场景。"
+                f" 原因：超长上下文请求超过沙箱 max_model_len 上限，将直接报错或长时间超时。"
+                f" 下一步动作：请改选短上下文套件（推荐「{rec}」），或调高最大上下文长度后再启动。"
+            ),
+        )
+
+
 @app.post("/api/tasks")
 def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
     now = utc_now()
@@ -6325,6 +6405,18 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
 
         # Enforce two-tier external KV cache guardrail when configured
         if not is_preflight:
+            rec_suite = "quick_smoke"
+            if baseline_id:
+                br_s = conn.execute("SELECT suite_id FROM receipts WHERE id = ?", (baseline_id,)).fetchone()
+                if br_s and (br_s["suite_id"] or "").strip():
+                    rec_suite = str(br_s["suite_id"]).strip()
+            _validate_suite_hardware_compatibility(
+                conn,
+                suite_id=(body.suite_id or "quick_smoke").strip(),
+                gpu_indices=eff_gpu_indices,
+                max_model_len=int(merged_launch.get("max_model_len") or 32768),
+                recommended_suite=rec_suite,
+            )
             _validate_external_kv_cache_guardrail(
                 m,
                 external_cache_type=merged_launch.get("external_cache_type"),

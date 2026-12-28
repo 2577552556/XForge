@@ -926,8 +926,10 @@ def _enrich_component_versions(
                 matched_camp = camp_by_id[matched_task["campaign_id"]]
             if not matched_rcp and matched_task.get("result_receipt_id"):
                 matched_rcp = receipt_by_id.get(matched_task["result_receipt_id"])
-            if not matched_rcp and matched_round and matched_round.get("receipt_id"):
-                matched_rcp = receipt_by_id.get(matched_round["receipt_id"])
+            if not matched_rcp and matched_round and matched_round.get("receipt_id") and matched_round.get("task_id") == matched_task.get("id"):
+                cand_r = receipt_by_id.get(matched_round["receipt_id"])
+                if cand_r and (cand_r.get("taskId") == matched_task.get("id")):
+                    matched_rcp = cand_r
 
         # 3) Fallback: infer round_no from branch/name when task/round was removed or unlinked
         round_no: int | None = int(matched_round["round_no"]) if matched_round and matched_round.get("round_no") else None

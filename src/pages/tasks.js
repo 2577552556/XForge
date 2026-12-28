@@ -828,10 +828,19 @@ export function renderCampaignActiveSlot(ctx, campArg = null) {
       </button>
     `;
   }
-  if (campLatestTask && d0Ready) {
+  if (campLatestTask && d0Ready && campLatestTask.status === 'failed') {
+    const failHint = campLatestTask.error_message ? `（${campLatestTask.error_message.slice(0, 18)}）` : '';
+    return `
+      <button type="button" class="choice-pill font-mono" style="height:32px;gap:6px;border-color:var(--c-error-border);background:var(--c-error-bg);color:var(--c-error-ink);" data-reeval-task="${escapeHtml(campLatestTask.id)}" title="${escapeHtml(campLatestTask.error_message || '代码已通过 L0–L2 门控，点击重新评测')}">
+        <span>代码已过门控 · 评测失败${escapeHtml(failHint)}</span>
+        <span>· 重新评测 →</span>
+      </button>
+    `;
+  }
+  if (campLatestTask && d0Ready && campLatestTask.status !== 'completed' && !campLatestTask.result_receipt_id) {
     return `
       <button type="button" class="choice-pill font-mono" style="height:32px;gap:6px;border-color:var(--c-success-border);color:var(--c-success-ink);" data-open-task-detail="${escapeHtml(campLatestTask.id)}">
-        <span>✓ Day-0 L0–L2 已验证</span>
+        <span>✓ L0–L2 门控已通过</span>
         <span>· 工作台 →</span>
       </button>
     `;
@@ -1281,6 +1290,17 @@ function renderCampaignOverview(ctx) {
                     const rdTasks = (rd.tasks && rd.tasks.length)
                       ? rd.tasks
                       : tasks.filter((t) => t.round_id === rd.id || (rd.task_id && t.id === rd.task_id));
+                    const latestRdTask = rdTasks[0] || null;
+                    const latestRdD0 = latestRdTask
+                      ? (ctx.data.day0Runs || []).find((dr) => dr.task_id === latestRdTask.id)
+                      : null;
+                    const latestEvalFailedAfterCodePass = Boolean(
+                      latestRdTask
+                      && latestRdTask.status === 'failed'
+                      && (latestRdD0?.validation_ok || String(latestRdTask.xengine_version_id || '').startsWith('ver-opt-') || String(latestRdTask.xengine_version_id || '').startsWith('ver-day0-')),
+                    );
+                    const latestFailedNoReceipt = Boolean(latestRdTask && latestRdTask.status === 'failed' && !latestRdTask.result_receipt_id);
+                    const reevalTargetTask = latestRdTask && !['queued', 'running'].includes(latestRdTask.status) ? latestRdTask : null;
                     const linkedRcp = receipts.find((r) => r.id === rd.receipt_id);
                     const delLabel = `第 ${rd.round_no} 轮「${rd.title}」`;
                     return `
@@ -1302,6 +1322,8 @@ function renderCampaignOverview(ctx) {
                             <div class="choice-pills choice-pills-sm" style="gap:4px;">
                               ${rdTasks.slice(0, 3).map((rt) => {
                                 const rtD0 = (ctx.data.day0Runs || []).find((dr) => dr.task_id === rt.id);
+                                const isCodePassEvalFail = rt.status === 'failed' && Boolean(rtD0?.validation_ok);
+                                const isFailed = rt.status === 'failed';
                                 const stTxt = (rt.status === 'running' || (rtD0 && ['queued', 'running'].includes(rtD0.status)))
                                   ? '执行中'
                                   : rt.status === 'queued'
@@ -1310,15 +1332,21 @@ function renderCampaignOverview(ctx) {
                                       ? '已完成'
                                       : rt.status === 'awaiting_review'
                                         ? '待验收'
-                                        : (rt.status === 'failed' && rtD0?.validation_ok)
-                                          ? 'Day-0通过'
-                                          : rt.status === 'failed'
+                                        : isCodePassEvalFail
+                                          ? '代码已过/评测失败'
+                                          : isFailed
                                             ? '失败'
                                             : rt.status === 'cancelled'
                                               ? '已取消'
                                               : rt.status;
+                                const pillStyle = isFailed
+                                  ? 'border-color:var(--c-error-border);background:var(--c-error-bg);color:var(--c-error-ink);'
+                                  : '';
+                                const tipTxt = isFailed && rt.error_message
+                                  ? `${rt.name} — 失败原因：${rt.error_message}`
+                                  : rt.name;
                                 return `
-                                  <button type="button" class="choice-pill font-mono" data-open-task-detail="${escapeHtml(rt.id)}" title="${escapeHtml(rt.name)}">
+                                  <button type="button" class="choice-pill font-mono" style="${pillStyle}" data-open-task-detail="${escapeHtml(rt.id)}" title="${escapeHtml(tipTxt)}">
                                     ${escapeHtml(rt.id.slice(-6))} · ${escapeHtml(stTxt)}
                                   </button>
                                 `;
@@ -1336,15 +1364,25 @@ function renderCampaignOverview(ctx) {
                             const gainChip = gainPct != null
                               ? `<div style="margin-top:3px;"><button type="button" class="perf-delta-chip font-mono ${gainPct >= 0 ? 'perf-delta-good' : 'perf-delta-bad'}" style="cursor:pointer;" data-open-compare-pair="${escapeHtml(baseInfo.baseline.id)}:${escapeHtml(linkedRcp.id)}" title="点击查看与测试基线的逐场景对比">vs 基线 ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(1)}%</button></div>`
                               : (linkedRcp && camp.baseline_receipt_id === linkedRcp.id ? `<div style="margin-top:3px;">${neutralTag('项目测试基线')}</div>` : '');
+                            const failNote = latestFailedNoReceipt
+                              ? `<div style="margin-top:4px;color:var(--c-error-ink);" title="${escapeHtml(latestRdTask.error_message || latestRdTask.current_step || '评测失败')}">最新 ${escapeHtml(latestRdTask.id.slice(-6))} 评测失败：${escapeHtml((latestRdTask.error_message || latestRdTask.current_step || '执行失败').slice(0, 22))}</div>`
+                              : '';
                             return hasSnap
-                              ? `<div>${snap.ttftMs ?? '—'}ms / ${snap.tpotMs ?? '—'}ms / ${snap.throughputTps ?? '—'}</div>${gainChip}`
-                              : (rdTasks[0] ? `<span class="text-muted">${escapeHtml(rdTasks[0].current_step || rdTasks[0].status)}</span>` : '—');
+                              ? `<div>${snap.ttftMs ?? '—'}ms / ${snap.tpotMs ?? '—'}ms / ${snap.throughputTps ?? '—'}</div>${gainChip}${failNote}`
+                              : (latestFailedNoReceipt
+                                ? `<div style="color:var(--c-error-ink);">${escapeHtml(latestRdTask.current_step || '评测失败')}</div>${failNote}`
+                                : (rdTasks[0] ? `<span class="text-muted">${escapeHtml(rdTasks[0].current_step || rdTasks[0].status)}</span>` : '—'));
                           })()}
                         </td>
-                        <td>${statusTag(dLbl, dTone, rd.decision === 'running')}</td>
+                        <td>
+                          ${statusTag(dLbl, dTone, rd.decision === 'running')}
+                          ${latestEvalFailedAfterCodePass ? `<div style="margin-top:3px;">${statusTag('最新待重测', 'warning', false)}</div>` : ''}
+                        </td>
                         <td class="col-actions">
                           <div class="row-actions">
-                            <button type="button" class="btn btn-sm" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-round="${escapeHtml(rd.id)}" data-launch-mode="${rd.round_type === 'onboarding_baseline' ? 'onboarding_baseline' : 'iteration_smoke'}">${rdTasks.length ? '+ 新执行' : '发起执行'}</button>
+                            ${latestEvalFailedAfterCodePass
+                              ? `<button type="button" class="btn btn-sm" data-reeval-task="${escapeHtml(latestRdTask.id)}" title="保留已通过门控的代码版本，直接重新执行 Evalith 评测">重新评测</button>`
+                              : `<button type="button" class="btn btn-sm" data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-round="${escapeHtml(rd.id)}" data-launch-mode="${rd.round_type === 'onboarding_baseline' ? 'onboarding_baseline' : 'iteration_smoke'}">${rdTasks.length ? '+ 新执行' : '发起执行'}</button>`}
                             ${rdTasks[0]
                               ? `<button type="button" class="btn btn-sm" data-open-task-detail="${escapeHtml(rdTasks[0].id)}">工作台</button>`
                               : (linkedRcp ? `<button type="button" class="btn btn-sm" data-goto-review="${escapeHtml(linkedRcp.id)}">验收</button>` : '')}
@@ -1352,6 +1390,8 @@ function renderCampaignOverview(ctx) {
                               menuId: `round:${rd.id}`,
                               openMenuId: ctx.ui.openRowMenuId,
                               items: [
+                                reevalTargetTask ? { label: '更新评测（对当前代码重新评测）', attrs: `data-reeval-task="${escapeHtml(reevalTargetTask.id)}"` } : null,
+                                latestEvalFailedAfterCodePass ? { label: '+ 新执行（发起新一轮 AI 调优）', attrs: `data-launch-campaign-task="${escapeHtml(camp.id)}" data-launch-round="${escapeHtml(rd.id)}" data-launch-mode="iteration_smoke"` } : null,
                                 linkedRcp ? { label: '进入人工验收台', attrs: `data-goto-review="${escapeHtml(linkedRcp.id)}"` } : null,
                                 { label: '编辑轮次信息', attrs: `data-edit-round="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}"` },
                                 rd.decision !== 'reverted_dead_end' ? { label: '标记无效方案并归档回滚原因', attrs: `data-mark-dead-end="${escapeHtml(camp.id)}:${escapeHtml(rd.id)}"` } : null,
@@ -1488,12 +1528,13 @@ function renderTaskQueue(ctx) {
                             ? `<button type="button" class="btn btn-sm" data-goto-review="${escapeHtml(t.result_receipt_id)}">验收</button>`
                             : isRunning
                               ? `<button type="button" class="btn btn-sm btn-danger-soft" data-cancel-task="${escapeHtml(t.id)}">终止</button>`
-                              : ''}
+                              : `<button type="button" class="btn btn-sm" data-reeval-task="${escapeHtml(t.id)}" title="保留当前锁定代码版本，直接重新评测">重新评测</button>`}
                           ${renderRowMoreMenu({
                             menuId: `task:${t.id}`,
                             openMenuId: ctx.ui.openRowMenuId,
                             items: [
-                              !isRunning ? { label: '克隆参数重跑任务', attrs: `data-retry-task="${escapeHtml(t.id)}"` } : null,
+                              !isRunning ? { label: '更新评测（对当前代码重新评测）', attrs: `data-reeval-task="${escapeHtml(t.id)}"` } : null,
+                              !isRunning ? { label: '克隆全部参数重跑任务', attrs: `data-retry-task="${escapeHtml(t.id)}"` } : null,
                               !isRunning && t.status === 'failed' ? { label: '建档至问题知识库', attrs: `data-jump-task-issue="${escapeHtml(t.id)}"` } : null,
                               isRunning ? { label: '终止并释放临时沙箱', danger: true, attrs: `data-cancel-task="${escapeHtml(t.id)}"` } : null,
                               !isRunning ? { label: '删除任务及过程事件', danger: true, attrs: `data-confirm-delete="task:${escapeHtml(t.id)}" data-delete-label="${escapeHtml(t.name)}"` } : null,

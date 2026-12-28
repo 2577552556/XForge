@@ -8,6 +8,7 @@ import {
   renderOverlays,
   showToast,
 } from './components/overlays.js';
+import { analyzeSuiteCompatibility } from './components/perfCompare.js';
 import { codeBlock, escapeHtml } from './components/primitives.js';
 import { api } from './data/api.js';
 import { computeLiveSizing } from './data/sizingEngine.js';
@@ -3122,11 +3123,104 @@ async function dispatchClickAction(el) {
     showToast('已发送任务终止与释卡指令', 'warning');
     return true;
   }
+  if (ds.reevalTask) {
+    closeTransientMenus();
+    const t = (ctx.data.tasks || []).find((x) => x.id === ds.reevalTask);
+    if (t) {
+      const lc = t.launch_config || {};
+      const camp = t.campaign_id ? (ctx.data.campaigns || []).find((c) => c.id === t.campaign_id) : null;
+      const rd = camp && t.round_id ? (camp.rounds || []).find((r) => r.id === t.round_id) : null;
+      const suites = ctx.data.evalithSuites || [];
+      const receipts = ctx.data.receipts || [];
+      const gpuList = String(t.gpu_indices || '0').split(',').map((s) => s.trim()).filter(Boolean);
+      const maxLen = Number(lc.max_model_len || camp?.target_context_len || 32768);
+      const maxSeqs = Number(lc.max_seqs || camp?.target_concurrency || 16);
+      const isBaselineTask = ['onboarding_baseline', 'baseline_capture'].includes(t.task_mode);
+      const effBaselineId = isBaselineTask
+        ? ''
+        : (camp?.baseline_receipt_id && camp.baseline_receipt_id !== t.result_receipt_id
+          ? camp.baseline_receipt_id
+          : (t.baseline_receipt_id || ''));
+      const baseRcp = effBaselineId ? receipts.find((r) => r.id === effBaselineId) : null;
+      const origSuite = suites.find((s) => s.id === t.suite_id) || null;
+      const compat = analyzeSuiteCompatibility(origSuite, Math.max(1, gpuList.length), maxLen, maxSeqs, baseRcp);
+      let nextSuiteId = t.suite_id || 'quick_smoke';
+      let autoSwitchedSuite = false;
+      if (compat.isBlocked) {
+        nextSuiteId = suites.some((s) => s.id === compat.recommendedSuite) ? compat.recommendedSuite : 'quick_smoke';
+        autoSwitchedSuite = nextSuiteId !== t.suite_id;
+      }
+      const wName = t.weight_name || (ctx.data.weights || []).find((w) => w.id === t.weight_id)?.name || '';
+      const roundLabel = rd ? `第 ${rd.round_no} 轮 ` : '';
+      const reevalName = `${wName ? `${wName} · ` : ''}${roundLabel}更新评测`;
+
+      ctx.ui.formDirty = false;
+      ctx.ui.taskForm = initTaskForm(ctx, {
+        name: reevalName,
+        campaign_id: t.campaign_id || '',
+        round_id: t.round_id || '',
+        round_title: rd?.title || t.round_title || '',
+        round_hypothesis: rd?.hypothesis || t.round_hypothesis || '',
+        round_ladder_level: rd?.ladder_level || t.round_ladder_level || '',
+        task_mode: isBaselineTask ? 'onboarding_baseline' : (t.task_mode === 'candidate_verify' ? 'candidate_verify' : 'iteration_smoke'),
+        machine_id: t.machine_id || '',
+        gpu_indices: t.gpu_indices || '0',
+        weight_id: t.weight_id || '',
+        base_image_id: t.base_image_id || '',
+        xengine_version_id: t.xengine_version_id || camp?.xengine_version_id || '',
+        evalith_version_id: t.evalith_version_id || '',
+        evolith_version_id: t.evolith_version_id || '',
+        suite_id: nextSuiteId,
+        baseline_receipt_id: effBaselineId,
+        only_preflight: false,
+        keep_sandbox_for_review: t.keep_sandbox_for_review !== undefined
+          ? Boolean(t.keep_sandbox_for_review)
+          : (lc.keep_sandbox_for_review !== undefined ? Boolean(lc.keep_sandbox_for_review) : false),
+        enable_greedy_probe: Boolean(t.enable_greedy_probe),
+        enable_logprob_probe: Boolean(t.enable_logprob_probe),
+        max_model_len: maxLen,
+        max_seqs: maxSeqs,
+        kv_cache_dtype: lc.kv_cache_dtype || t.kv_cache_dtype,
+        external_cache_type: lc.external_cache_type || t.external_cache_type,
+        external_cache_path: lc.external_cache_path ?? t.external_cache_path,
+        sizing_config: lc.sizing_config || t.sizing_config,
+        extra_args: lc.extra_args || '',
+        enable_coding_agent: false,
+        agent_instruction: '',
+      });
+      stopDay0EventStream();
+      ctx.ui.taskView = 'create';
+      ctx.ui.route = 'tasks';
+      renderAll();
+      showToast(
+        autoSwitchedSuite
+          ? `已锁定当前代码版本（不重跑 AI 编码），并自动将超限套件切回「${nextSuiteId}」，确认后即可启动评测`
+          : '已锁定当前代码版本（不重跑 AI 编码），可自由更换评测套件、基线或探针后启动更新评测',
+        autoSwitchedSuite ? 'warning' : 'info',
+      );
+    }
+    return true;
+  }
   if (ds.retryTask) {
     closeTransientMenus();
     const t = (ctx.data.tasks || []).find((x) => x.id === ds.retryTask);
     if (t) {
       const lc = t.launch_config || {};
+      const camp = t.campaign_id ? (ctx.data.campaigns || []).find((c) => c.id === t.campaign_id) : null;
+      const suites = ctx.data.evalithSuites || [];
+      const receipts = ctx.data.receipts || [];
+      const gpuList = String(t.gpu_indices || '0').split(',').map((s) => s.trim()).filter(Boolean);
+      const maxLen = Number(lc.max_model_len || camp?.target_context_len || 32768);
+      const maxSeqs = Number(lc.max_seqs || camp?.target_concurrency || 16);
+      const baseRcp = (t.baseline_receipt_id || camp?.baseline_receipt_id)
+        ? receipts.find((r) => r.id === (t.baseline_receipt_id || camp?.baseline_receipt_id))
+        : null;
+      const origSuite = suites.find((s) => s.id === t.suite_id) || null;
+      const compat = analyzeSuiteCompatibility(origSuite, Math.max(1, gpuList.length), maxLen, maxSeqs, baseRcp);
+      const effSuite = compat.isBlocked
+        ? (suites.some((s) => s.id === compat.recommendedSuite) ? compat.recommendedSuite : 'quick_smoke')
+        : (t.suite_id || 'quick_smoke');
+      const hasValidatedRun = (ctx.data.day0Runs || []).some((r) => r.task_id === t.id && r.validation_ok === true);
       ctx.ui.formDirty = false;
       ctx.ui.taskForm = initTaskForm(ctx, {
         campaign_id: t.campaign_id || '',
@@ -3142,7 +3236,7 @@ async function dispatchClickAction(el) {
         xengine_version_id: t.xengine_version_id || '',
         evalith_version_id: t.evalith_version_id || '',
         evolith_version_id: t.evolith_version_id || '',
-        suite_id: t.suite_id || 'quick_smoke',
+        suite_id: effSuite,
         baseline_receipt_id: t.baseline_receipt_id || '',
         only_preflight: Boolean(t.only_preflight),
         keep_sandbox_for_review: t.keep_sandbox_for_review !== undefined
@@ -3150,16 +3244,17 @@ async function dispatchClickAction(el) {
           : (lc.keep_sandbox_for_review !== undefined ? Boolean(lc.keep_sandbox_for_review) : undefined),
         enable_greedy_probe: Boolean(t.enable_greedy_probe),
         enable_logprob_probe: Boolean(t.enable_logprob_probe),
-        max_model_len: lc.max_model_len || t.max_model_len,
-        max_seqs: lc.max_seqs || t.max_seqs,
+        max_model_len: maxLen,
+        max_seqs: maxSeqs,
         kv_cache_dtype: lc.kv_cache_dtype || t.kv_cache_dtype,
         external_cache_type: lc.external_cache_type || t.external_cache_type,
         external_cache_path: lc.external_cache_path ?? t.external_cache_path,
         sizing_config: lc.sizing_config || t.sizing_config,
         extra_args: lc.extra_args || '',
-        enable_coding_agent: lc.enable_coding_agent !== undefined ? Boolean(lc.enable_coding_agent) : undefined,
+        enable_coding_agent: hasValidatedRun ? false : (lc.enable_coding_agent !== undefined ? Boolean(lc.enable_coding_agent) : undefined),
         agent_instruction: lc.agent_instruction || '',
       });
+      stopDay0EventStream();
       ctx.ui.taskView = 'create';
       ctx.ui.route = 'tasks';
       renderAll();

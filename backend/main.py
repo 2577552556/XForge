@@ -6454,34 +6454,80 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
             camp_row = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (camp_id,)).fetchone()
             if camp_row:
                 camp = dict(camp_row)
+                is_coding_opt = bool(merged_launch.get("enable_coding_agent")) and body.task_mode not in ("onboarding_baseline", "baseline_capture", "deploy_preflight")
+
+                # Guard against overlapping a brand-new AI coding optimization onto a round that already produced a receipt
+                if round_id and is_coding_opt:
+                    rd_chk = conn.execute(
+                        "SELECT id, receipt_id FROM campaign_rounds WHERE id = ? AND campaign_id = ?",
+                        (round_id, camp_id),
+                    ).fetchone()
+                    if rd_chk and (rd_chk["receipt_id"] or "").strip():
+                        has_rcp = conn.execute("SELECT 1 FROM receipts WHERE id = ?", (rd_chk["receipt_id"],)).fetchone()
+                        if has_rcp:
+                            round_id = ""
+
                 if not round_id:
-                    round_id = _new_id("rnd")
-                    max_no = conn.execute("SELECT COALESCE(MAX(round_no), 0) FROM campaign_rounds WHERE campaign_id = ?", (camp_id,)).fetchone()[0]
-                    is_base_mode = body.task_mode in ("onboarding_baseline", "baseline_capture", "deploy_preflight")
-                    ladder = body.round_ladder_level.strip() or ("Baseline" if is_base_mode else "")
-                    type_by_lvl = {
-                        "Baseline": "onboarding_baseline",
-                        "L1": "l1_config",
-                        "L2": "l2_cache_storage",
-                        "L3": "l3_kernel_runtime",
-                        "L4": "l4_algorithm",
-                        "Day0": "day0_bringup",
-                    }
-                    r_type = type_by_lvl.get(ladder, "onboarding_baseline" if is_base_mode else "general")
-                    r_title = body.round_title.strip() or body.name.strip()
-                    conn.execute(
+                    # Prefer reusing an empty planned round (no tasks bound yet) instead of skipping round numbers
+                    empty_planned = conn.execute(
                         """
-                        INSERT INTO campaign_rounds
-                        (id, campaign_id, round_no, round_type, ladder_level, title, hypothesis,
-                         git_branch, task_id, decision, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)
+                        SELECT r.id, r.round_no, r.title, r.ladder_level, r.hypothesis
+                        FROM campaign_rounds r
+                        WHERE r.campaign_id = ?
+                          AND r.decision = 'planned'
+                          AND COALESCE(r.task_id, '') = ''
+                          AND COALESCE(r.receipt_id, '') = ''
+                          AND NOT EXISTS (SELECT 1 FROM pipeline_tasks pt WHERE pt.round_id = r.id)
+                        ORDER BY r.round_no ASC
+                        LIMIT 1
                         """,
-                        (
-                            round_id, camp_id, int(max_no) + 1, r_type, ladder, r_title,
-                            body.round_hypothesis.strip(), camp.get("evo_branch") or "",
-                            tid, now, now,
-                        ),
-                    )
+                        (camp_id,),
+                    ).fetchone()
+                    if empty_planned:
+                        round_id = empty_planned["id"]
+                        eff_title = (
+                            body.round_title.strip()
+                            or (empty_planned["title"] if empty_planned["title"] and not re.match(r"^第\s*\d+\s*轮优化$", empty_planned["title"].strip()) else "")
+                            or body.name.strip()
+                        )
+                        eff_hyp = body.round_hypothesis.strip() or (empty_planned["hypothesis"] or "")
+                        eff_lvl = body.round_ladder_level.strip() or (empty_planned["ladder_level"] or "")
+                        conn.execute(
+                            """
+                            UPDATE campaign_rounds
+                            SET task_id = ?, decision = 'running', title = ?, hypothesis = ?, ladder_level = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (tid, eff_title, eff_hyp, eff_lvl, now, round_id),
+                        )
+                    else:
+                        round_id = _new_id("rnd")
+                        max_no = conn.execute("SELECT COALESCE(MAX(round_no), 0) FROM campaign_rounds WHERE campaign_id = ?", (camp_id,)).fetchone()[0]
+                        is_base_mode = body.task_mode in ("onboarding_baseline", "baseline_capture", "deploy_preflight")
+                        ladder = body.round_ladder_level.strip() or ("Baseline" if is_base_mode else "")
+                        type_by_lvl = {
+                            "Baseline": "onboarding_baseline",
+                            "L1": "l1_config",
+                            "L2": "l2_cache_storage",
+                            "L3": "l3_kernel_runtime",
+                            "L4": "l4_algorithm",
+                            "Day0": "day0_bringup",
+                        }
+                        r_type = type_by_lvl.get(ladder, "onboarding_baseline" if is_base_mode else "general")
+                        r_title = body.round_title.strip() or body.name.strip()
+                        conn.execute(
+                            """
+                            INSERT INTO campaign_rounds
+                            (id, campaign_id, round_no, round_type, ladder_level, title, hypothesis,
+                             git_branch, task_id, decision, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)
+                            """,
+                            (
+                                round_id, camp_id, int(max_no) + 1, r_type, ladder, r_title,
+                                body.round_hypothesis.strip(), camp.get("evo_branch") or "",
+                                tid, now, now,
+                            ),
+                        )
                 else:
                     conn.execute(
                         "UPDATE campaign_rounds SET task_id = ?, decision = 'running', updated_at = ? WHERE id = ?",

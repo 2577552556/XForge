@@ -2060,6 +2060,23 @@ function renderTaskCreateSubpage(ctx) {
   const weightOpts = machineWeights.map((w) => ({ value: w.id, label: w.name, sub: w.path }));
   const selWeight = machineWeights.find((w) => w.id === f.weight_id) || null;
   const selCamp = campaigns.find((c) => c.id === f.campaign_id);
+  const campRounds = selCamp?.rounds || [];
+  const selRoundObj = campRounds.find((r) => r.id === f.round_id) || null;
+  const emptyPlannedRound = campRounds.find((r) => r.decision === 'planned' && !r.task_id && !r.receipt_id && !(r.tasks && r.tasks.length)) || null;
+  const nextAutoRoundNo = emptyPlannedRound
+    ? emptyPlannedRound.round_no
+    : (campRounds.reduce((mx, r) => Math.max(mx, Number(r.round_no || 0)), 0) + 1);
+  const willAutoSplitRound = Boolean(
+    selRoundObj
+    && selRoundObj.receipt_id
+    && f.enable_coding_agent
+    && f.task_mode !== 'onboarding_baseline',
+  );
+  const effectiveRoundSummary = !selCamp
+    ? '独立任务（不挂轮次）'
+    : (!selRoundObj || willAutoSplitRound)
+      ? (emptyPlannedRound ? `复用第 ${emptyPlannedRound.round_no} 轮（待执行）` : `自动新建第 ${nextAutoRoundNo} 轮`)
+      : `第 ${selRoundObj.round_no} 轮 · ${selRoundObj.title}`;
   const activeSandboxes = (ctx.data.sandboxes || []).filter(
     (s) => s.status === 'running' && s.machine_id === f.machine_id && (!f.weight_id || s.weight_id === f.weight_id),
   );
@@ -2124,6 +2141,37 @@ function renderTaskCreateSubpage(ctx) {
                     allOption: { value: '', label: '不关联（独立任务）' },
                   })}
                 </div>
+                ${selCamp ? `
+                  <div class="field-group">
+                    <label class="field-label">
+                      <span>所属迭代轮次</span>
+                      <span class="text-xs" style="color:${willAutoSplitRound ? 'var(--c-warning-ink)' : 'var(--c-ink-3)'};">
+                        ${willAutoSplitRound
+                          ? `第 ${selRoundObj.round_no} 轮已有成果，开启 AI 编码将自动归入第 ${nextAutoRoundNo} 轮（避免两代重叠）`
+                          : effectiveRoundSummary}
+                      </span>
+                    </label>
+                    ${renderAdaptivePills({
+                      pickerId: 'task-create-round',
+                      options: campRounds.map((rd) => ({
+                        value: rd.id,
+                        label: `第 ${rd.round_no} 轮${rd.receipt_id ? ' · 已有成果' : (rd.decision === 'planned' ? ' · 待执行' : '')}`,
+                        sub: rd.title,
+                      })),
+                      value: f.round_id || '',
+                      actionAttr: 'pick-task',
+                      actionPrefix: 'round_id:',
+                      mode: 'inline',
+                      pickerState: ctx.ui.pickers,
+                      allOption: {
+                        value: '',
+                        label: emptyPlannedRound
+                          ? `自动复用第 ${emptyPlannedRound.round_no} 轮（空计划轮）`
+                          : `自动开启第 ${nextAutoRoundNo} 轮（推荐）`,
+                      },
+                    })}
+                  </div>
+                ` : ''}
               ` : ''}
 
               ${renderChoiceCards({
@@ -2475,6 +2523,7 @@ function renderTaskCreateSubpage(ctx) {
               { key: '算力机', val: selMachine?.name || '未选', mono: true },
               { key: '模型权重', val: selWeight?.name || '未选' },
               { key: 'GPU / TP', val: `GPU ${f.gpu_indices || '0'} (TP=${Math.max(1, selectedGpuList.length)})`, mono: true },
+              { key: '所属轮次', val: effectiveRoundSummary },
               { key: '评测套件', val: showEval ? (f.suite_id || 'quick_smoke') : '仅能力预检', mono: true },
               { key: 'XEngine 版本', val: selXengineVer ? `${selXengineInfo.badge} · ${selXengineVer.name}` : '默认版本' },
               { key: '对比基线', val: f.baseline_receipt_id ? describeReceiptOrigin(receipts.find((r) => r.id === f.baseline_receipt_id), ctx).label : '首次实测（无基线）' },

@@ -3016,6 +3016,13 @@ async function dispatchClickAction(el) {
     const boolFields = new Set(['enable_coding_agent']);
     const parsed = boolFields.has(field) ? (val === 'true') : (numFields.has(field) ? Number(val) : val);
     f[field] = numFields.has(field) && f[field] === parsed ? null : parsed;
+    if (field === 'round_id') {
+      const c = (ctx.data.campaigns || []).find((x) => x.id === f.campaign_id);
+      const rd = c ? (c.rounds || []).find((r) => r.id === val) : null;
+      f.round_title = rd?.title || '';
+      f.round_hypothesis = rd?.hypothesis || '';
+      f.round_ladder_level = rd?.ladder_level || '';
+    }
     if (field === 'machine_id') {
       const mw = (ctx.data.weights || []).filter((w) => w.machine_id === val);
       f.weight_id = mw.length ? (mw.some((w) => w.id === f.weight_id) ? f.weight_id : mw[0].id) : '';

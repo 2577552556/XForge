@@ -7,9 +7,11 @@ reuses `TargetWorkspaceToolbox`, emits live `file_diff` / `gate_check` events to
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -119,12 +121,45 @@ MCP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+_WRITE_LOCK = threading.Lock()
+_MCP_OUT = sys.stdout
+
+
 def _send(msg: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(msg, ensure_ascii=False) + "\n"
+    with _WRITE_LOCK:
+        _MCP_OUT.write(line)
+        _MCP_OUT.flush()
+
+
+def _isolate_stdio_protocol_fds():
+    """Duplicate fd 0/1 onto private non-inheritable fds, redirect fd 0 -> /dev/null and fd 1 -> stderr.
+
+    Prevents child processes (especially ssh) from reading OpenCode's JSON-RPC stdin stream
+    and prevents accidental print() calls from corrupting JSON-RPC stdout.
+    """
+    global _MCP_OUT
+    in_fd = os.dup(0)
+    out_fd = os.dup(1)
+    try:
+        os.set_inheritable(in_fd, False)
+        os.set_inheritable(out_fd, False)
+    except Exception:
+        pass
+    devnull_fd = os.open(os.devnull, os.O_RDONLY)
+    try:
+        os.dup2(devnull_fd, 0)
+    finally:
+        os.close(devnull_fd)
+    os.dup2(2, 1)
+    mcp_in = os.fdopen(in_fd, "r", encoding="utf-8", buffering=1)
+    _MCP_OUT = os.fdopen(out_fd, "w", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr
+    return mcp_in
 
 
 def main() -> None:
+    mcp_in = _isolate_stdio_protocol_fds()
     ctx_file = os.environ.get("XFORGE_MCP_CONTEXT_FILE") or ""
     state_file = os.environ.get("XFORGE_MCP_STATE_FILE") or ""
     if not ctx_file or not Path(ctx_file).is_file():
@@ -152,98 +187,125 @@ def main() -> None:
         gpu_indices=ctx.get("gpu_indices") or "0",
         restored_state=restored,
     )
+    counter_lock = threading.Lock()
+    mutate_lock = threading.Lock()
+    state_lock = threading.Lock()
     call_counter = int(restored.get("mcp_call_counter") or 0)
+
+    def _next_call_id() -> int:
+        nonlocal call_counter
+        with counter_lock:
+            call_counter += 1
+            return call_counter
 
     def _save_state() -> None:
         if not state_file:
             return
-        st = toolbox.export_state()
-        st["mcp_call_counter"] = call_counter
-        Path(state_file).write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+        with state_lock:
+            st = toolbox.export_state()
+            st["mcp_call_counter"] = call_counter
+            target = Path(state_file)
+            tmp = target.with_suffix(".tmp")
+            tmp.write_text(json.dumps(st, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, target)
 
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
+    def _handle_tool_call(req_id: Any, params: dict[str, Any]) -> None:
+        name = params.get("name") or ""
+        args = params.get("arguments") or {}
+        seq_no = _next_call_id()
         try:
-            req = json.loads(line)
-        except Exception:
-            continue
-
-        req_id = req.get("id")
-        method = req.get("method") or ""
-        params = req.get("params") or {}
-
-        if method == "initialize":
-            _send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": params.get("protocolVersion") or "2024-11-05",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "xforge-remote-tools", "version": "1.0.0"},
-                },
-            })
-        elif method in ("notifications/initialized", "initialized"):
-            continue
-        elif method == "ping":
-            _send({"jsonrpc": "2.0", "id": req_id, "result": {}})
-        elif method == "tools/list":
-            _send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}})
-        elif method == "tools/call":
-            name = params.get("name") or ""
-            args = params.get("arguments") or {}
-            call_counter += 1
-            try:
-                if name == "xforge_list_files":
-                    ok, out = toolbox.list_files(args.get("scope", "xengine"), args.get("rel_path", ""))
-                elif name == "xforge_read_file":
-                    ok, out = toolbox.read_file(
-                        args.get("scope", "xengine"),
-                        args.get("rel_path", ""),
-                        args.get("start_line", 1),
-                        args.get("end_line"),
-                    )
-                elif name == "xforge_grep_search":
-                    ok, out = toolbox.grep_search(args.get("pattern", ""), args.get("rel_path", "worker/xengine_worker"))
-                elif name == "xforge_write_file":
-                    ok, out = toolbox.write_file(call_counter, args.get("rel_path", ""), args.get("content", ""))
-                elif name == "xforge_edit_file":
-                    ok, out = toolbox.edit_file(call_counter, args.get("rel_path", ""), args.get("old_str", ""), args.get("new_str", ""))
-                elif name == "xforge_register_capability":
+            if name == "xforge_list_files":
+                ok, out = toolbox.list_files(args.get("scope", "xengine"), args.get("rel_path", ""))
+            elif name == "xforge_read_file":
+                ok, out = toolbox.read_file(
+                    args.get("scope", "xengine"),
+                    args.get("rel_path", ""),
+                    args.get("start_line", 1),
+                    args.get("end_line"),
+                )
+            elif name == "xforge_grep_search":
+                ok, out = toolbox.grep_search(args.get("pattern", ""), args.get("rel_path", "worker/xengine_worker"))
+            elif name == "xforge_run_container_python":
+                ok, out = toolbox.run_container_python(
+                    args.get("code", ""),
+                    bool(args.get("use_gpu", False)),
+                    int(args.get("timeout_s", 45)),
+                )
+            elif name == "xforge_write_file":
+                with mutate_lock:
+                    ok, out = toolbox.write_file(seq_no, args.get("rel_path", ""), args.get("content", ""))
+            elif name == "xforge_edit_file":
+                with mutate_lock:
+                    ok, out = toolbox.edit_file(seq_no, args.get("rel_path", ""), args.get("old_str", ""), args.get("new_str", ""))
+            elif name == "xforge_register_capability":
+                with mutate_lock:
                     ok, out = toolbox.register_capability(
-                        call_counter,
+                        seq_no,
                         args.get("capability_code", ""),
                         args.get("runner_class", ""),
                         args.get("module_stem", ""),
                     )
-                elif name == "xforge_run_container_python":
-                    ok, out = toolbox.run_container_python(
-                        args.get("code", ""),
-                        bool(args.get("use_gpu", False)),
-                        int(args.get("timeout_s", 45)),
-                    )
-                elif name == "xforge_verify_ladder":
-                    ok, out = toolbox.verify_ladder(call_counter, args.get("level", "L2"))
-                else:
-                    ok, out = False, f"未知工具：{name}"
-            except Exception as exc:
-                ok, out = False, f"工具执行异常：{exc}"
-            _save_state()
-            _send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "content": [{"type": "text", "text": str(out)}],
-                    "isError": not ok,
-                },
-            })
-        elif req_id is not None:
-            _send({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32601, "message": f"Method not found: {method}"},
-            })
+            elif name == "xforge_verify_ladder":
+                with mutate_lock:
+                    ok, out = toolbox.verify_ladder(seq_no, args.get("level", "L2"))
+            else:
+                ok, out = False, f"未知工具：{name}"
+        except Exception as exc:
+            ok, out = False, f"工具执行异常：{exc}"
+        _save_state()
+        _send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "content": [{"type": "text", "text": str(out)}],
+                "isError": not ok,
+            },
+        })
+
+    executor = ThreadPoolExecutor(max_workers=6, thread_name_prefix="xf-mcp")
+    try:
+        while True:
+            raw_line = mcp_in.readline()
+            if not raw_line:
+                break
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except Exception:
+                continue
+
+            req_id = req.get("id")
+            method = req.get("method") or ""
+            params = req.get("params") or {}
+
+            if method == "initialize":
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": params.get("protocolVersion") or "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "xforge-remote-tools", "version": "1.1.0"},
+                    },
+                })
+            elif method in ("notifications/initialized", "initialized"):
+                continue
+            elif method == "ping":
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif method == "tools/list":
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}})
+            elif method == "tools/call":
+                executor.submit(_handle_tool_call, req_id, params)
+            elif req_id is not None:
+                _send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                })
+    finally:
+        executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":

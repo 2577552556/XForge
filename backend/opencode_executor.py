@@ -176,6 +176,7 @@ def run_opencode_day0_agent(
         "mcp": {
             "xforge": {
                 "type": "local",
+                "timeout": 180000,
                 "command": [sys.executable, "-m", "backend.xforge_mcp_server"],
                 "environment": {
                     "PYTHONPATH": str(REPO_ROOT),

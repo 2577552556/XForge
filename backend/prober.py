@@ -33,6 +33,7 @@ def build_ssh_command(machine: dict[str, Any], remote_cmd: str) -> tuple[list[st
     target = f"{user}@{host}" if user else host
     ssh_cmd = [
         "ssh",
+        "-n",
         "-o", "ConnectTimeout=8",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ControlMaster=auto",
@@ -66,6 +67,7 @@ def _run_remote_or_local(machine: dict[str, Any], remote_cmd: str, timeout_s: in
         try:
             proc = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,

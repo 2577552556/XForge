@@ -6384,7 +6384,7 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
 
         # Auto-attach same-model baseline receipt for optimization / candidate verification tasks
         if not baseline_id and body.task_mode in ("iteration_smoke", "candidate_verify"):
-            w_name_auto = (w.get("name") or "").strip()
+            w_name_auto = (w["name"] or "").strip()
             eff_suite_auto = (body.suite_id or "quick_smoke").strip()
             if w_name_auto:
                 auto_br = conn.execute(

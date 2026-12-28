@@ -3,7 +3,7 @@
 ## 代码变更与 GitHub 同步规范
 
 - **每次修改 `XForge` 代码并完成验证后，必须立即 `git commit` 并同步推送到 GitHub（`origin/main`，仓库 `2577552556/XForge`）**，不得只停留在本地或仅部署到远端服务器而遗漏推送。
-- 若同时更新线上运行实例（如 `ws-200:/data/xforge`），须保证本地工作区、`ws-200` 与 GitHub `origin/main` 三处代码版本一致。
+- 若同时更新线上运行实例（`ws-200:/data/xforge`，默认通过 SSH 别名 **`ws-200-ali`** 经阿里云转发连接），须保证本地工作区、`ws-200` 与 GitHub `origin/main` 三处代码版本一致。
 - **严禁将私钥、明文 API Key、SQLite 数据库文件（`data/*.db`）或 `data/keys/` 提交至 Git 仓库**。
 - **严禁拟造任何评测指标、硬件遥测、AI 回复或构建产物数据**，未采集/未接入后端时必须如实展示空态或 `—`。
 - 所有功能与前端界面改动必须以 [`docs/xforge-design-standards.md`](./docs/xforge-design-standards.md) 为**最高唯一权威规范**（原 [`docs/design.md`](./docs/design.md) v4.0 与 [`docs/frontend-architecture.md`](./docs/frontend-architecture.md) 仅作底层视觉原子参考，冲突处一律以 `docs/xforge-design-standards.md` 为准）。

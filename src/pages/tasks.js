@@ -4,6 +4,13 @@
 // 全量可视化列举选择、单视口唯一 .btn-primary（选中项目时顶栏新建自动降级为线框 .btn）、行内动作 <= 3、零裸色与未定义变量
 import { icon } from '../components/icons.js';
 import {
+  computeReceiptComparison,
+  describeReceiptOrigin,
+  describeXengineVersion,
+  renderXengineVersionPicker,
+  resolveBaselineReceipt,
+} from '../components/perfCompare.js';
+import {
   alertBanner,
   emptyState,
   escapeHtml,
@@ -1315,9 +1322,18 @@ function renderCampaignOverview(ctx) {
                           `}
                         </td>
                         <td class="col-num font-mono text-xs">
-                          ${snap.ttftMs != null || snap.tpotMs != null || snap.throughputTps != null
-                            ? `${snap.ttftMs ?? '—'}ms / ${snap.tpotMs ?? '—'}ms / ${snap.throughputTps ?? '—'}`
-                            : (rdTasks[0] ? `<span class="text-muted">${escapeHtml(rdTasks[0].current_step || rdTasks[0].status)}</span>` : '—')}
+                          ${(() => {
+                            const hasSnap = snap.ttftMs != null || snap.tpotMs != null || snap.throughputTps != null;
+                            const baseInfo = linkedRcp ? resolveBaselineReceipt(linkedRcp, ctx) : { baseline: null };
+                            const cmp = (linkedRcp && baseInfo.baseline) ? computeReceiptComparison(linkedRcp, baseInfo.baseline) : null;
+                            const gainPct = cmp?.headlineGainPct;
+                            const gainChip = gainPct != null
+                              ? `<div style="margin-top:3px;"><button type="button" class="perf-delta-chip font-mono ${gainPct >= 0 ? 'perf-delta-good' : 'perf-delta-bad'}" style="cursor:pointer;" data-open-compare-pair="${escapeHtml(baseInfo.baseline.id)}:${escapeHtml(linkedRcp.id)}" title="点击查看与测试基线的逐场景对比">vs 基线 ${gainPct >= 0 ? '+' : ''}${gainPct.toFixed(1)}%</button></div>`
+                              : (linkedRcp && camp.baseline_receipt_id === linkedRcp.id ? `<div style="margin-top:3px;">${neutralTag('项目测试基线')}</div>` : '');
+                            return hasSnap
+                              ? `<div>${snap.ttftMs ?? '—'}ms / ${snap.tpotMs ?? '—'}ms / ${snap.throughputTps ?? '—'}</div>${gainChip}`
+                              : (rdTasks[0] ? `<span class="text-muted">${escapeHtml(rdTasks[0].current_step || rdTasks[0].status)}</span>` : '—');
+                          })()}
                         </td>
                         <td>${statusTag(dLbl, dTone, rd.decision === 'running')}</td>
                         <td class="col-actions">
@@ -1683,16 +1699,14 @@ function renderSandboxFormSubpage(ctx) {
               </div>
 
               <div class="field-group">
-                <label class="field-label">挂载覆盖 XEngine 源码版本（可选）</label>
-                ${renderAdaptivePills({
+                <label class="field-label"><span>挂载覆盖 XEngine 源码版本（可选）</span>${f.xengine_version_id ? `<button type="button" class="btn btn-sm" style="height:22px;padding:0 8px;font-size:11px;" data-sbx-pick="xengine_version_id:">改用基础镜像内置 Worker</button>` : '<span class="text-xs text-subtle">当前使用基础镜像内置 Worker</span>'}</label>
+                ${renderXengineVersionPicker({
                   pickerId: 'sbx-xengine-picker',
-                  options: xeOpts,
+                  versions: xes,
                   value: f.xengine_version_id,
                   actionAttr: 'sbx-pick',
                   actionPrefix: 'xengine_version_id:',
-                  mode: 'inline',
-                  pickerState: ctx.ui.pickers,
-                  allOption: { value: '', label: '使用基础镜像内置 Worker' },
+                  ctx,
                 })}
               </div>
 
@@ -2013,7 +2027,9 @@ function renderTaskCreateSubpage(ctx) {
   const isOnlyPreflight = Boolean(f.only_preflight) || f.task_mode === 'deploy_preflight';
   const showEval = !isOnlyPreflight;
 
-  const xengineVers = cvs.filter((c) => c.component === 'xengine').map((v) => ({ value: v.id, label: `${v.name} (${v.source_type || 'git'})` }));
+  const xengineVerObjs = cvs.filter((c) => c.component === 'xengine');
+  const selXengineVer = xengineVerObjs.find((v) => v.id === f.xengine_version_id) || null;
+  const selXengineInfo = describeXengineVersion(selXengineVer, ctx);
   const evalithVers = cvs.filter((c) => c.component === 'evalith').map((v) => ({ value: v.id, label: v.name }));
   const evolithVers = cvs.filter((c) => c.component === 'evolith').map((v) => ({ value: v.id, label: v.name }));
 
@@ -2232,10 +2248,17 @@ function renderTaskCreateSubpage(ctx) {
                 </div>
 
                 <div class="field-group">
-                  <label class="field-label">对比基线报告 (--incumbent)</label>
+                  <label class="field-label"><span>对比基线报告 (--incumbent)</span><span class="text-xs text-subtle">优化完成后将自动与所选基线生成性能对比表</span></label>
                   ${renderAdaptivePills({
                     pickerId: 'task-create-incumbent',
-                    options: compatibleReceipts.map((r) => ({ value: r.id, label: `${r.isAgentBaseline ? '★ ' : ''}${r.id} · ${r.model}` })),
+                    options: compatibleReceipts.map((r) => {
+                      const ro = describeReceiptOrigin(r, ctx);
+                      return {
+                        value: r.id,
+                        label: `${r.isAgentBaseline ? '★ ' : ''}${ro.shortTag ? `[${ro.shortTag}] ` : ''}${r.id}${ro.metricText ? ` · ${ro.metricText}` : ` · ${r.model}`}`,
+                        sub: `${r.version || r.engine || ''} · ${r.suiteId || ''}`,
+                      };
+                    }),
                     value: f.baseline_receipt_id || '',
                     actionAttr: 'pick-task',
                     actionPrefix: 'baseline_receipt_id:',
@@ -2306,15 +2329,15 @@ function renderTaskCreateSubpage(ctx) {
             </div>
             <div class="eng-section-body flex-col" style="gap:12px;">
               <div class="field-group">
-                <label class="field-label">XEngine 版本</label>
-                ${renderAdaptivePills({
+                <label class="field-label"><span>XEngine 版本（按轮次成果与谱系清晰区分）</span><span class="text-xs text-subtle">${selXengineVer ? `已选：${selXengineInfo.badge}` : '请选择版本'}</span></label>
+                ${renderXengineVersionPicker({
                   pickerId: 'task-create-xe',
-                  options: xengineVers,
+                  versions: xengineVerObjs,
                   value: f.xengine_version_id,
                   actionAttr: 'pick-task',
                   actionPrefix: 'xengine_version_id:',
-                  mode: 'inline',
-                  pickerState: ctx.ui.pickers,
+                  ctx,
+                  campaignId: f.campaign_id,
                 })}
               </div>
               <div class="form-grid-2">
@@ -2359,6 +2382,8 @@ function renderTaskCreateSubpage(ctx) {
               { key: '模型权重', val: selWeight?.name || '未选' },
               { key: 'GPU / TP', val: `GPU ${f.gpu_indices || '0'} (TP=${Math.max(1, selectedGpuList.length)})`, mono: true },
               { key: '评测套件', val: showEval ? (f.suite_id || 'quick_smoke') : '仅能力预检', mono: true },
+              { key: 'XEngine 版本', val: selXengineVer ? `${selXengineInfo.badge} · ${selXengineVer.name}` : '默认版本' },
+              { key: '对比基线', val: f.baseline_receipt_id ? describeReceiptOrigin(receipts.find((r) => r.id === f.baseline_receipt_id), ctx).label : '首次实测（无基线）' },
             ], 2)}
 
             ${busySelectedGpus.length && !f.sandbox_id ? `
@@ -2844,17 +2869,15 @@ function renderCampaignFormSubpage(ctx) {
               </div>
               <div class="eng-section-body flex-col" style="gap:14px;">
                 <div class="field-group">
-                  <label class="field-label">XEngine 组件版本（含 Git 谱系分叉 / Day-0 快照）</label>
-                  ${renderAdaptivePills({
+                  <label class="field-label"><span>XEngine 组件版本（按轮次成果与谱系清晰区分）</span>${f.xengine_version_id ? `<button type="button" class="btn btn-sm" style="height:22px;padding:0 8px;font-size:11px;" data-pick-subform="campaign:xengine_version_id:">取消绑定</button>` : '<span class="text-xs text-subtle">未绑定（使用基础镜像内置）</span>'}</label>
+                  ${renderXengineVersionPicker({
                     pickerId: 'camp-form-xe-ver',
-                    options: xeVerOpts,
+                    versions: cvs.filter((v) => v.component === 'xengine'),
                     value: f.xengine_version_id || '',
                     actionAttr: 'pick-subform',
                     actionPrefix: 'campaign:xengine_version_id:',
-                    mode: 'inline',
-                    pickerState: ctx.ui.pickers,
-                    allOption: { value: '', label: '未绑定（使用基础镜像内置）' },
-                    placeholder: '检索 XEngine 组件版本、谱系分叉或 Day-0 快照…',
+                    ctx,
+                    campaignId: isEdit ? f.editId : '',
                   })}
                 </div>
                 <div class="field-group">

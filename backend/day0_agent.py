@@ -1349,16 +1349,25 @@ def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
         )
 
         m_type = r.get("model_type") or "custom"
+        attempt_idx = r.get("attempt_no") or 1
         if is_opt_ver:
             r_tag = f"R{round_no}" if round_no >= 2 else "Opt"
             ver_id = f"ver-opt-{run_id[-6:]}"
-            ver_name = f"XEngine {r_tag} AI ({m_type} · #{r.get('attempt_no') or 1})"
+            ver_name = (
+                f"XEngine 第 {round_no} 轮优化 ({m_type} · #{attempt_idx})"
+                if round_no >= 2
+                else f"XEngine AI 优化 ({m_type} · #{attempt_idx})"
+            )
             resolved_sha = f"opt-{run_id[-8:]}"
             git_ref_val = f"opt/{r_tag.lower()}/{m_type}"
             det_ver = f"1.7.4+opt.{r_tag.lower()}.{m_type}"
         else:
             ver_id = f"ver-day0-{run_id[-6:]}"
-            ver_name = f"XEngine Day-0 AI ({m_type} · #{r.get('attempt_no') or 1})"
+            ver_name = (
+                f"XEngine 第 {round_no} 轮 Day-0 ({m_type} · #{attempt_idx})"
+                if round_no >= 1
+                else f"XEngine Day-0 适配 ({m_type} · #{attempt_idx})"
+            )
             resolved_sha = f"day0-{run_id[-8:]}"
             git_ref_val = f"day0/{m_type}"
             det_ver = f"1.7.4+day0.{m_type}"

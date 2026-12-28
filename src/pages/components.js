@@ -2,6 +2,7 @@
 // 4 大 Tab + 6 个全宽独立子界面（组件包 / 演化分支初始化 / 基础镜像 / 镜像扫描 / tar 加载 / 离线运行依赖含编辑）
 // 全量可视化列举选择、单视口唯一 .btn-primary、表格行内动作 <= 3、零裸色
 import { icon } from '../components/icons.js';
+import { describeXengineVersion } from '../components/perfCompare.js';
 import {
   alertBanner,
   emptyState,
@@ -1105,16 +1106,23 @@ function renderPackagesTab(ctx) {
                 const parentNode = item.parentNode || (v.parent_version_id ? versions.find((x) => x.id === v.parent_version_id) : null);
                 const parentSha = parentNode ? shortGitSha(parentNode) : '';
 
-                // Single concise status tag per row (U4.2: <= 3 tags)
+                // Up to 2 concise badges per row: round provenance + status/gain (U4.2: <= 3 tags)
+                const vInfo = describeXengineVersion(v, ctx);
+                const originPill = v.component === 'xengine'
+                  ? statusTag(vInfo.badge, vInfo.badgeTone, false)
+                  : '';
+                const gainPill = v.component === 'xengine' && vInfo.gainText
+                  ? statusTag(vInfo.gainText, vInfo.gainTone, false)
+                  : '';
                 const primaryBadge = item.isReverted
                   ? statusTag('无效方案 · 已回滚', 'error')
                   : item.boundCamps.length > 0
                     ? statusTag('当前项目绑定', 'success')
-                    : v.is_default
+                    : (!originPill && v.is_default)
                       ? statusTag('默认基线', 'navy', false)
-                      : st === 'git'
+                      : (!originPill && st === 'git')
                         ? neutralTag('远端 Git')
-                        : item.childrenCount > 1
+                        : (!originPill && item.childrenCount > 1)
                           ? statusTag(`1→${item.childrenCount} 分叉锚点`, 'info', false)
                           : (v.verify_status === 'error' ? statusTag('校验异常', 'error') : '');
 
@@ -1144,8 +1152,9 @@ function renderPackagesTab(ctx) {
                         ${renderLineageRowSvg(item)}
                         <div style="min-width:0;flex:1;">
                           <div class="flex-row" style="gap:6px;min-width:0;">
+                            ${originPill}
                             <button type="button" class="cell-primary-link fw-600 truncate" data-open-comp-detail="${escapeHtml(v.id)}" title="${escapeHtml(v.name)}">${escapeHtml(v.name)}</button>
-                            ${primaryBadge}
+                            ${gainPill || primaryBadge}
                           </div>
                           <div class="cell-sub font-mono truncate" title="${escapeHtml(`${branchText} · ${hostTag}`)}">
                             ⎇ ${escapeHtml(branchText)} · ${escapeHtml(hostTag)}

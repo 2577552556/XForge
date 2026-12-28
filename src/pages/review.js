@@ -2,6 +2,7 @@
 // 签核通过与退回默认均自动释卡 (stop_sandbox: true)，退回支持可选勾选保留沙箱 30 分钟排障
 // 100% 受控输入、单视口唯一 .btn-primary、全量可视化列举选择、零裸色与未定义变量
 import { icon } from '../components/icons.js';
+import { renderBaselineComparisonPanel } from '../components/perfCompare.js';
 import {
   codeBlock,
   emptyState,
@@ -305,9 +306,14 @@ export function renderReview(ctx) {
                       </div>
                     </div>
 
+                    ${renderBaselineComparisonPanel(active, ctx, {
+                      title: '优化前后逐场景性能对比（vs 测试基线）',
+                      compact: false,
+                    })}
+
                     ${active.markdownReport ? `
-                      <details open>
-                        <summary class="text-xs fw-600" style="cursor:pointer;color:var(--c-primary);">Evalith 对比报告 (report.md)</summary>
+                      <details>
+                        <summary class="text-xs fw-600" style="cursor:pointer;color:var(--c-primary);">展开原始 Evalith 对比报告 (report.md)</summary>
                         <div style="margin-top:8px;">${codeBlock({ title: 'Evalith Report', lang: 'markdown', content: active.markdownReport })}</div>
                       </details>
                     ` : `<div class="text-xs text-muted">该报告无附加 Markdown 对比正文，可点击右上角「原件」查看完整不可变 ReceiptV1 JSON。</div>`}

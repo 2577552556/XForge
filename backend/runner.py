@@ -873,6 +873,43 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             if task.get("baseline_receipt_id"):
                 br = conn.execute("SELECT * FROM receipts WHERE id = ?", (task["baseline_receipt_id"],)).fetchone()
                 baseline_receipt = dict(br) if br else None
+            # Auto-resolve project or same-model baseline for optimization/candidate tasks when unspecified
+            if baseline_receipt is None and (task.get("task_mode") or "") in ("iteration_smoke", "candidate_verify"):
+                auto_base_id = ""
+                if (task.get("campaign_id") or "").strip():
+                    cr_b = conn.execute(
+                        "SELECT baseline_receipt_id FROM optimization_campaigns WHERE id = ?",
+                        (task["campaign_id"],),
+                    ).fetchone()
+                    if cr_b and (cr_b["baseline_receipt_id"] or "").strip():
+                        auto_base_id = str(cr_b["baseline_receipt_id"]).strip()
+                if auto_base_id:
+                    br2 = conn.execute("SELECT * FROM receipts WHERE id = ?", (auto_base_id,)).fetchone()
+                    if br2:
+                        baseline_receipt = dict(br2)
+                if baseline_receipt is None and (weight.get("name") or "").strip():
+                    br3 = conn.execute(
+                        """
+                        SELECT * FROM receipts
+                        WHERE lower(model) = lower(?)
+                          AND (is_agent_baseline = 1 OR phase_tag = 'baseline')
+                        ORDER BY
+                          CASE WHEN suite_id = ? THEN 0 ELSE 1 END,
+                          CASE WHEN phase_tag = 'baseline' THEN 0 ELSE 1 END,
+                          created_at_utc ASC
+                        LIMIT 1
+                        """,
+                        (weight["name"].strip(), (task.get("suite_id") or "quick_smoke").strip()),
+                    ).fetchone()
+                    if br3:
+                        baseline_receipt = dict(br3)
+                if baseline_receipt is not None:
+                    task["baseline_receipt_id"] = baseline_receipt["id"]
+                    conn.execute(
+                        "UPDATE pipeline_tasks SET baseline_receipt_id = ?, updated_at = ? WHERE id = ?",
+                        (baseline_receipt["id"], utc_now(), task_id),
+                    )
+                    conn.commit()
             comp_rows: dict[str, dict[str, Any]] = {}
             for key, col in (
                 ("xengine", "xengine_version_id"),
@@ -1607,6 +1644,11 @@ echo "__EVO_SYNC_OK__"
             raw_obj = json.loads(raw_rcp_text)
             verdict_status, gain_pct = _parse_verdict_from_markdown(md_text or out_ev)
             phase_tag = "baseline" if mode == "baseline_capture" else ("smoke" if mode == "iteration_smoke" else "candidate")
+            eff_incumbent_id = incumbent_receipt_id or (
+                baseline_receipt["id"]
+                if (baseline_receipt and mode in ("candidate_verify", "iteration_smoke"))
+                else ""
+            )
             normalized = _normalize_evalith_receipt(
                 raw_obj,
                 fallback_id=f"run-{task_id}",
@@ -1618,13 +1660,36 @@ echo "__EVO_SYNC_OK__"
                 task_id=task_id,
                 sandbox_id=active_sandbox_id,
                 phase_tag=phase_tag,
-                incumbent_receipt_id=incumbent_receipt_id,
+                incumbent_receipt_id=eff_incumbent_id,
                 verdict_status=verdict_status,
                 weighted_tps_gain_pct=gain_pct,
                 markdown_report=md_text,
                 extra_probes=extra_probes,
             )
             rid = normalized["id"]
+            if eff_incumbent_id == rid:
+                eff_incumbent_id = ""
+                normalized["incumbentReceiptId"] = ""
+            # Compute honest real-measurement gain % from matched scenarios when Evalith --incumbent did not emit one
+            if gain_pct is None and baseline_receipt and eff_incumbent_id:
+                try:
+                    base_payload = json.loads(baseline_receipt.get("payload_json") or "{}")
+                    base_scens = {
+                        str(s.get("scenarioId") or ""): s
+                        for s in (base_payload.get("scenarios") or [])
+                        if s.get("scenarioId")
+                    }
+                    ratios: list[float] = []
+                    for sc in (normalized.get("scenarios") or []):
+                        sid = str(sc.get("scenarioId") or "")
+                        bsc = base_scens.get(sid)
+                        if bsc and bsc.get("outputTps") and sc.get("outputTps") and float(bsc["outputTps"]) > 0:
+                            ratios.append(((float(sc["outputTps"]) - float(bsc["outputTps"])) / float(bsc["outputTps"])) * 100.0)
+                    if ratios:
+                        gain_pct = round(sum(ratios) / len(ratios), 2)
+                        normalized["weightedTpsGainPct"] = gain_pct
+                except Exception:
+                    pass
             gp = normalized["gatesPassed"]
             auto_baseline = 1 if (mode == "baseline_capture" and gp is True) else 0
             initial_signoff_status = "pending" if phase_tag == "candidate" else "auto_archived"
@@ -1648,6 +1713,7 @@ echo "__EVO_SYNC_OK__"
                       gate_passed_count=excluded.gate_passed_count,
                       payload_json=excluded.payload_json,
                       raw_receipt_json=excluded.raw_receipt_json,
+                      incumbent_receipt_id=excluded.incumbent_receipt_id,
                       verdict_status=excluded.verdict_status,
                       weighted_tps_gain_pct=excluded.weighted_tps_gain_pct,
                       markdown_report=excluded.markdown_report,
@@ -1664,7 +1730,7 @@ echo "__EVO_SYNC_OK__"
                         normalized["gateCaseCount"], normalized["gatePassedCount"],
                         normalized["sourceFile"], auto_baseline, initial_signoff_status,
                         json.dumps(normalized, ensure_ascii=False), raw_rcp_text.strip(),
-                        task_id, phase_tag, incumbent_receipt_id, verdict_status, gain_pct,
+                        task_id, phase_tag, eff_incumbent_id, verdict_status, gain_pct,
                         md_text, active_sandbox_id, logprob_ref_saved,
                         task.get("campaign_id") or "", task.get("round_id") or "", now_imp,
                     ),
@@ -1685,8 +1751,39 @@ echo "__EVO_SYNC_OK__"
                 task_id,
                 f"真实 ReceiptV1 已永久入库：{rid}（门控={'通过' if gp else '未通过'} {normalized['gatePassedCount']}/{normalized['gateCaseCount']}"
                 + (f"，Verdict={verdict_status}" if verdict_status else "")
+                + (f"，综合吞吐变化={gain_pct:+.2f}%" if gain_pct is not None else "")
                 + "）",
             )
+            if baseline_receipt and eff_incumbent_id:
+                try:
+                    base_payload = json.loads(baseline_receipt.get("payload_json") or "{}")
+                    base_scens = {
+                        str(s.get("scenarioId") or ""): s
+                        for s in (base_payload.get("scenarios") or [])
+                        if s.get("scenarioId")
+                    }
+                    cmp_lines: list[str] = []
+                    for sc in (normalized.get("scenarios") or []):
+                        sid = str(sc.get("scenarioId") or "")
+                        bsc = base_scens.get(sid)
+                        if not bsc:
+                            continue
+                        parts = [sid]
+                        if bsc.get("ttftMeanMs") and sc.get("ttftMeanMs"):
+                            parts.append(f"TTFT {bsc['ttftMeanMs']:.1f}->{sc['ttftMeanMs']:.1f}ms")
+                        if bsc.get("tpotMeanMs") and sc.get("tpotMeanMs"):
+                            parts.append(f"TPOT {bsc['tpotMeanMs']:.2f}->{sc['tpotMeanMs']:.2f}ms")
+                        if bsc.get("outputTps") and sc.get("outputTps"):
+                            sp = float(sc["outputTps"]) / max(1e-6, float(bsc["outputTps"]))
+                            parts.append(f"TPS {bsc['outputTps']:.1f}->{sc['outputTps']:.1f} ({sp:.2f}x)")
+                        cmp_lines.append(" | ".join(parts))
+                    if cmp_lines:
+                        _append_log(
+                            task_id,
+                            f"自动基线性能对比（vs {eff_incumbent_id}）：\n  - " + "\n  - ".join(cmp_lines),
+                        )
+                except Exception:
+                    pass
 
             if _check_cancelled(task_id, cancel_ev):
                 return

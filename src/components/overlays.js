@@ -2,6 +2,11 @@
 // Zero create/edit form drawers (all migrated to full-width subpages, U3.3), zero native dropdowns, zero hardcoded colors
 import { icon } from './icons.js';
 import {
+  computeReceiptComparison,
+  describeReceiptOrigin,
+  renderBaselineComparisonPanel,
+} from './perfCompare.js';
+import {
   alertBanner,
   codeBlock,
   escapeHtml,
@@ -454,6 +459,7 @@ function buildReceiptDrawer(ctx, d) {
   if (activeTab === 'summary') {
     bodyHtml = `
       ${r.certificationBlockReasons?.length ? alertBanner({ tone: 'error', title: '认证 / 门控阻断原因', fact: r.certificationBlockReasons.join('；') }) : ''}
+      ${renderBaselineComparisonPanel(r, ctx, { compact: true, showOpenPairBtn: true })}
       ${kvGrid([
         { key: 'Run ID', val: r.id, mono: true, copy: r.id },
         { key: 'Schema', val: r.schema, mono: true },
@@ -528,31 +534,70 @@ function buildCompareDrawer(ctx, d) {
   const b = (ctx.data.receipts || []).find((r) => r.id === idB);
   if (!a || !b) return { titleHtml: '双报告并排对比', size: 'xl', tabs: [], bodyHtml: '', footerHtml: '<button type="button" class="btn" data-close-overlay="drawer">关闭</button>' };
 
-  const allSids = Array.from(new Set([...(a.scenarios || []).map((s) => s.scenarioId), ...(b.scenarios || []).map((s) => s.scenarioId)]));
+  const cmp = computeReceiptComparison(b, a);
+  const aOrigin = describeReceiptOrigin(a, ctx);
+  const bOrigin = describeReceiptOrigin(b, ctx);
+  const fmtChip = (delta) => {
+    if (!delta || delta.pct === null) return '<span class="text-subtle">—</span>';
+    const sign = delta.pct > 0 ? '+' : '';
+    const cls = delta.improved === true ? 'perf-delta-good' : delta.improved === false ? 'perf-delta-bad' : 'perf-delta-flat';
+    const sp = delta.speedup != null && delta.speedup >= 1.05 ? ` · ${delta.speedup.toFixed(2)}×` : '';
+    return `<span class="perf-delta-chip font-mono ${cls}">${sign}${delta.pct.toFixed(1)}%${sp}</span>`;
+  };
   return {
     size: 'xl',
-    titleHtml: `<span>双报告实测指标对比</span> ${neutralTag(`${a.id} vs ${b.id}`)}`,
+    titleHtml: `<span>双报告实测指标对比</span> ${neutralTag(`${a.id} vs ${b.id}`)} ${cmp?.headlineGainPct != null ? statusTag(`综合吞吐 ${cmp.headlineGainPct >= 0 ? '+' : ''}${cmp.headlineGainPct.toFixed(1)}%`, cmp.headlineGainPct >= 0 ? 'success' : 'error', false) : ''}`,
     tabs: [],
     bodyHtml: `
       <div class="kv-grid cols-2">
-        <div class="kv-item"><div class="kv-key">报告 A（基线）</div><div class="font-mono fw-600">${escapeHtml(a.id)}</div><div class="text-xs text-muted">${escapeHtml(a.engine)} · ${escapeHtml(a.version)}</div></div>
-        <div class="kv-item"><div class="kv-key">报告 B（候选）</div><div class="font-mono fw-600">${escapeHtml(b.id)}</div><div class="text-xs text-muted">${escapeHtml(b.engine)} · ${escapeHtml(b.version)}</div></div>
+        <div class="kv-item">
+          <div class="kv-key">报告 A（对比基线${aOrigin.shortTag ? ` · ${escapeHtml(aOrigin.shortTag)}` : ''}）</div>
+          <div class="font-mono fw-600">${escapeHtml(a.id)}</div>
+          <div class="text-xs text-muted">${escapeHtml(a.engine)} · ${escapeHtml(a.version)}</div>
+        </div>
+        <div class="kv-item">
+          <div class="kv-key">报告 B（优化候选${bOrigin.shortTag ? ` · ${escapeHtml(bOrigin.shortTag)}` : ''}）</div>
+          <div class="font-mono fw-600">${escapeHtml(b.id)}</div>
+          <div class="text-xs text-muted">${escapeHtml(b.engine)} · ${escapeHtml(b.version)}</div>
+        </div>
       </div>
-      ${allSids.length ? `
+      ${cmp?.rows?.length ? `
         <div class="card-l2">
           <table class="data-table">
-            <thead><tr><th>场景</th><th class="col-num">A TTFT</th><th class="col-num">B TTFT</th><th class="col-num">A TPS</th><th class="col-num">B TPS</th><th class="col-num">TPS 变化</th></tr></thead>
+            <thead>
+              <tr>
+                <th>场景</th>
+                <th class="col-num">TTFT (A → B)</th>
+                <th class="col-num">TPOT (A → B)</th>
+                <th class="col-num">ITL p99 (A → B)</th>
+                <th class="col-num">Output TPS (A → B)</th>
+                <th class="col-num">吞吐变化</th>
+              </tr>
+            </thead>
             <tbody>
-              ${allSids.map((sid) => {
-                const sa = (a.scenarios || []).find((s) => s.scenarioId === sid);
-                const sb = (b.scenarios || []).find((s) => s.scenarioId === sid);
-                let delta = '<span class="text-subtle">—</span>';
-                if (sa?.outputTps && sb?.outputTps) {
-                  const pct = ((sb.outputTps - sa.outputTps) / sa.outputTps) * 100;
-                  delta = `<span class="font-mono fw-500" style="color:${pct >= 0 ? 'var(--c-success-ink)' : 'var(--c-error-ink)'};">${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%</span>`;
-                }
-                return `<tr><td class="font-mono text-xs">${escapeHtml(sid)}</td><td class="col-num font-mono">${fmtNum(sa?.ttftMeanMs)}</td><td class="col-num font-mono">${fmtNum(sb?.ttftMeanMs)}</td><td class="col-num font-mono">${fmtNum(sa?.outputTps)}</td><td class="col-num font-mono">${fmtNum(sb?.outputTps)}</td><td class="col-num">${delta}</td></tr>`;
-              }).join('')}
+              ${cmp.rows.map((row) => `
+                <tr>
+                  <td>
+                    <div class="text-xs fw-600">${escapeHtml(row.title)}</div>
+                    <div class="font-mono text-xs text-subtle">${escapeHtml(row.scenarioId)}</div>
+                  </td>
+                  <td class="col-num font-mono text-xs">
+                    <span class="text-subtle">${fmtNum(row.ttftBase, '', 1)}</span> → <strong>${fmtNum(row.ttftCur, 'ms', 1)}</strong>
+                    ${row.ttftDelta.pct !== null ? `<div style="margin-top:2px;">${fmtChip(row.ttftDelta)}</div>` : ''}
+                  </td>
+                  <td class="col-num font-mono text-xs">
+                    <span class="text-subtle">${fmtNum(row.tpotBase, '', 2)}</span> → <strong>${fmtNum(row.tpotCur, 'ms', 2)}</strong>
+                    ${row.tpotDelta.pct !== null ? `<div style="margin-top:2px;">${fmtChip(row.tpotDelta)}</div>` : ''}
+                  </td>
+                  <td class="col-num font-mono text-xs">
+                    <span class="text-subtle">${fmtNum(row.itlBase, '', 2)}</span> → <strong>${fmtNum(row.itlCur, 'ms', 2)}</strong>
+                  </td>
+                  <td class="col-num font-mono text-xs">
+                    <span class="text-subtle">${fmtNum(row.tpsBase, '', 1)}</span> → <strong>${fmtNum(row.tpsCur, ' tok/s', 1)}</strong>
+                  </td>
+                  <td class="col-num">${fmtChip(row.tpsDelta)}</td>
+                </tr>
+              `).join('')}
             </tbody>
           </table>
         </div>

@@ -235,6 +235,9 @@ const ctx = {
     agentEventsFinalSynced: {},
     agentVisibleLimitByRun: {},
     agentUnreadByRun: {},
+    wsFollowTimeline: true,
+    wsFollowTaskLogs: true,
+    compareBaselineByReceipt: {},
     sseRetryCount: 0,
     liveCounts: null,
   },
@@ -655,16 +658,41 @@ function isTimelineNearBottom(tl) {
   return (tl.scrollHeight - tl.scrollTop - tl.clientHeight) <= 48;
 }
 
+function updateFollowBtnDom(kind, runId = '') {
+  const btn = document.querySelector(`[data-toggle-ws-follow="${kind}"]`);
+  if (!btn) return;
+  const isOn = kind === 'timeline'
+    ? ctx.ui.wsFollowTimeline !== false
+    : ctx.ui.wsFollowTaskLogs !== false;
+  btn.classList.toggle('is-on', isOn);
+  btn.classList.toggle('is-paused', !isOn);
+  btn.setAttribute('aria-pressed', String(isOn));
+  const lbl = btn.querySelector(`[data-ws-follow-label="${kind}"]`);
+  if (lbl) {
+    if (isOn) {
+      lbl.textContent = '跟随最新：开';
+    } else if (kind === 'timeline') {
+      const rid = runId || btn.getAttribute('data-follow-run-id') || '';
+      const unread = rid ? Number((ctx.ui.agentUnreadByRun || {})[rid] || 0) : 0;
+      lbl.textContent = unread > 0 ? `跟随最新：关 (+${unread})` : '跟随最新：关';
+    } else {
+      lbl.textContent = '跟随最新：关';
+    }
+  }
+}
+
 function updateUnreadPillDom(runId) {
   const pill = document.querySelector(`[data-agent-scroll-bottom="${CSS.escape(runId)}"]`);
-  if (!pill) return;
-  const unread = Number((ctx.ui.agentUnreadByRun || {})[runId] || 0);
-  if (unread > 0) {
-    pill.textContent = `↓ 回到最新事件 (+${unread})`;
-    pill.style.display = '';
-  } else {
-    pill.style.display = 'none';
+  if (pill) {
+    const unread = Number((ctx.ui.agentUnreadByRun || {})[runId] || 0);
+    if (unread > 0) {
+      pill.textContent = `↓ 回到最新事件 (+${unread})`;
+      pill.style.display = '';
+    } else {
+      pill.style.display = 'none';
+    }
   }
+  updateFollowBtnDom('timeline', runId);
 }
 
 function flushAgentEventQueue(runId) {
@@ -675,7 +703,7 @@ function flushAgentEventQueue(runId) {
 
   const list = ctx.ui.agentEventsByRun[runId] || [];
   const tl = document.querySelector(`[data-agent-timeline="${CSS.escape(runId)}"]`);
-  const stickBottom = isTimelineNearBottom(tl);
+  const stickBottom = (ctx.ui.wsFollowTimeline !== false) && isTimelineNearBottom(tl);
 
   if (tl) {
     // Clear placeholder text if first events arriving
@@ -754,14 +782,30 @@ function appendAgentEventToDom(runId, ev) {
   }
 }
 
-// Capture scroll on timeline to clear unread pill when user manually scrolls back within 48px of bottom
+// Capture scroll on timeline & task log viewport to sync follow-latest toggle & unread pill
 document.addEventListener('scroll', (e) => {
   const target = e.target;
-  if (target instanceof Element && target.hasAttribute('data-agent-timeline')) {
+  if (!(target instanceof Element)) return;
+  if (target.hasAttribute('data-agent-timeline')) {
     const runId = target.getAttribute('data-agent-timeline');
-    if (runId && isTimelineNearBottom(target) && (ctx.ui.agentUnreadByRun || {})[runId] > 0) {
+    if (!runId) return;
+    const nearBottom = isTimelineNearBottom(target);
+    if (!nearBottom && ctx.ui.wsFollowTimeline !== false) {
+      ctx.ui.wsFollowTimeline = false;
+      updateFollowBtnDom('timeline', runId);
+    } else if (nearBottom && (ctx.ui.agentUnreadByRun || {})[runId] > 0) {
       ctx.ui.agentUnreadByRun[runId] = 0;
+      ctx.ui.wsFollowTimeline = true;
       updateUnreadPillDom(runId);
+    }
+  } else if (target.hasAttribute('data-task-log-scroll')) {
+    const nearBottom = isTimelineNearBottom(target);
+    if (!nearBottom && ctx.ui.wsFollowTaskLogs !== false) {
+      ctx.ui.wsFollowTaskLogs = false;
+      updateFollowBtnDom('logs');
+    } else if (nearBottom && ctx.ui.wsFollowTaskLogs === false && target.scrollTop > 0) {
+      ctx.ui.wsFollowTaskLogs = true;
+      updateFollowBtnDom('logs');
     }
   }
 }, true);
@@ -909,14 +953,16 @@ function patchLiveSlotsOnly() {
     if (t) {
       const stepSlot = document.querySelector('[data-live-slot="ws-task-step"]');
       if (stepSlot) stepSlot.textContent = t.current_step || '—';
-      const logSlot = document.querySelector('[data-live-slot="ws-task-logs"]');
-      if (logSlot) {
-        const isActive = ['queued', 'running'].includes(t.status);
-        logSlot.innerHTML = codeBlock({
-          title: `任务真实执行日志（${isActive ? '自动增量刷新中' : '已结束'}）`,
-          lang: 'log',
-          content: t.log_text || '等待日志输出…',
-        });
+      const logPre = document.querySelector('[data-live-slot="ws-task-logs-pre"]');
+      if (logPre) {
+        const prevTop = logPre.scrollTop;
+        const shouldFollow = ctx.ui.wsFollowTaskLogs !== false;
+        logPre.textContent = t.log_text || '等待日志输出…';
+        if (shouldFollow) {
+          logPre.scrollTop = logPre.scrollHeight;
+        } else {
+          logPre.scrollTop = prevTop;
+        }
       }
     }
   }
@@ -1186,25 +1232,39 @@ function repositionOpenPopovers(ev) {
 }
 
 let _initialScrolledTimelineKey = '';
+let _initialScrolledLogKey = '';
 
 function autoScrollWorkspaceTimelineOnEnter() {
   if (!(ctx.ui.route === 'tasks' && ctx.ui.taskView === 'task-detail')) {
     _initialScrolledTimelineKey = '';
+    _initialScrolledLogKey = '';
     return;
   }
   const tl = document.querySelector('#page-root [data-agent-timeline]');
-  if (!tl) return;
-  const runId = tl.getAttribute('data-agent-timeline') || '';
-  const hasEvents = Boolean(tl.querySelector('.agent-ev'));
-  if (!runId || !hasEvents) return;
-  const key = `${runId}:${ctx.ui.taskWsEvFilter || 'all'}`;
-  if (_initialScrolledTimelineKey !== key) {
-    _initialScrolledTimelineKey = key;
-    requestAnimationFrame(() => {
-      tl.scrollTop = tl.scrollHeight;
-      if (ctx.ui.agentUnreadByRun) ctx.ui.agentUnreadByRun[runId] = 0;
-      updateUnreadPillDom(runId);
-    });
+  if (tl) {
+    const runId = tl.getAttribute('data-agent-timeline') || '';
+    const hasEvents = Boolean(tl.querySelector('.agent-ev'));
+    if (runId && hasEvents) {
+      const key = `${runId}:${ctx.ui.taskWsEvFilter || 'all'}`;
+      if (_initialScrolledTimelineKey !== key && ctx.ui.wsFollowTimeline !== false) {
+        _initialScrolledTimelineKey = key;
+        requestAnimationFrame(() => {
+          tl.scrollTop = tl.scrollHeight;
+          if (ctx.ui.agentUnreadByRun) ctx.ui.agentUnreadByRun[runId] = 0;
+          updateUnreadPillDom(runId);
+        });
+      }
+    }
+  }
+  const logPre = document.querySelector('#page-root [data-task-log-scroll]');
+  if (logPre && ctx.ui.wsFollowTaskLogs !== false) {
+    const logKey = `${ctx.ui.activeTaskId || ''}:${ctx.ui.taskWsTab || ''}`;
+    if (_initialScrolledLogKey !== logKey) {
+      _initialScrolledLogKey = logKey;
+      requestAnimationFrame(() => {
+        logPre.scrollTop = logPre.scrollHeight;
+      });
+    }
   }
 }
 
@@ -1517,7 +1577,7 @@ async function dispatchClickAction(el) {
   }
   if (ds.copy !== undefined) {
     const text = ds.copy === '__pre__'
-      ? (el.closest('.code-block')?.querySelector('pre')?.textContent ?? '')
+      ? (el.closest('.code-block, .eng-ws-log-box')?.querySelector('pre')?.textContent ?? '')
       : ds.copy;
     if (!text) { showToast('没有可复制的内容', 'warning'); return true; }
     const ok = await copyTextToClipboard(text, el);
@@ -3196,8 +3256,56 @@ async function dispatchClickAction(el) {
     }
     return true;
   }
+  if (ds.toggleWsFollow) {
+    const kind = ds.toggleWsFollow;
+    if (kind === 'timeline') {
+      const next = !(ctx.ui.wsFollowTimeline !== false);
+      ctx.ui.wsFollowTimeline = next;
+      const rid = ds.followRunId || '';
+      if (next) {
+        const tl = rid
+          ? document.querySelector(`[data-agent-timeline="${CSS.escape(rid)}"]`)
+          : document.querySelector('[data-agent-timeline]');
+        if (tl) tl.scrollTop = tl.scrollHeight;
+        if (rid && ctx.ui.agentUnreadByRun) ctx.ui.agentUnreadByRun[rid] = 0;
+        if (rid) updateUnreadPillDom(rid);
+      }
+      updateFollowBtnDom('timeline', rid);
+    } else if (kind === 'logs') {
+      const next = !(ctx.ui.wsFollowTaskLogs !== false);
+      ctx.ui.wsFollowTaskLogs = next;
+      if (next) {
+        const logPre = document.querySelector('[data-task-log-scroll]');
+        if (logPre) logPre.scrollTop = logPre.scrollHeight;
+      }
+      updateFollowBtnDom('logs');
+    }
+    return true;
+  }
+  if (ds.pickCompareBaseline) {
+    const [curId, baseId] = ds.pickCompareBaseline.split(':');
+    if (curId && baseId) {
+      ctx.ui.compareBaselineByReceipt = ctx.ui.compareBaselineByReceipt || {};
+      ctx.ui.compareBaselineByReceipt[curId] = baseId;
+      renderWithPreservation(() => {
+        renderPage();
+        if (ctx.ui.drawer) renderOverlays(ctx);
+      });
+    }
+    return true;
+  }
+  if (ds.openComparePair) {
+    const [baseId, curId] = ds.openComparePair.split(':');
+    if (baseId && curId) {
+      closeTransientMenus();
+      ctx.ui.drawer = { type: 'compare', ids: [baseId, curId] };
+      renderWithPreservation(() => renderOverlays(ctx));
+    }
+    return true;
+  }
   if (ds.agentScrollBottom) {
     const rid = ds.agentScrollBottom;
+    ctx.ui.wsFollowTimeline = true;
     const tl = document.querySelector(`[data-agent-timeline="${CSS.escape(rid)}"]`);
     if (tl) tl.scrollTop = tl.scrollHeight;
     ctx.ui.agentUnreadByRun[rid] = 0;

@@ -829,6 +829,154 @@ def _row_to_component_version(row: sqlite3.Row) -> dict[str, Any]:
     return d
 
 
+def _enrich_component_versions(
+    component_versions: list[dict[str, Any]],
+    campaigns: list[dict[str, Any]],
+    tasks: list[dict[str, Any]],
+    receipts: list[dict[str, Any]],
+    day0_runs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Attach read-only round provenance & measured receipt metrics onto each component version."""
+    camp_by_id = {c["id"]: c for c in campaigns if c.get("id")}
+    round_by_id: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    round_by_task_id: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    for camp in campaigns:
+        for rd in (camp.get("rounds") or []):
+            if rd.get("id"):
+                round_by_id[rd["id"]] = (camp, rd)
+            if rd.get("task_id"):
+                round_by_task_id[rd["task_id"]] = (camp, rd)
+            for rt in (rd.get("tasks") or []):
+                if rt.get("id"):
+                    round_by_task_id[rt["id"]] = (camp, rd)
+
+    receipt_by_id = {r["id"]: r for r in receipts if r.get("id")}
+    task_by_id = {t["id"]: t for t in tasks if t.get("id")}
+    runs_by_suffix: dict[str, list[dict[str, Any]]] = {}
+    for dr in day0_runs:
+        rid = str(dr.get("id") or "")
+        if len(rid) >= 6:
+            runs_by_suffix.setdefault(rid[-6:], []).append(dr)
+
+    tasks_by_xe_ver: dict[str, list[dict[str, Any]]] = {}
+    for t in tasks:
+        xvid = str(t.get("xengine_version_id") or "").strip()
+        if xvid:
+            tasks_by_xe_ver.setdefault(xvid, []).append(t)
+
+    def _pick_receipt_metrics(rcp: dict[str, Any] | None) -> dict[str, Any] | None:
+        if not rcp:
+            return None
+        pm = rcp.get("primaryMetrics") or {}
+        scenarios = rcp.get("scenarios") or []
+        s0 = scenarios[0] if scenarios else {}
+        ttft = pm.get("ttftP50Ms") if pm.get("ttftP50Ms") is not None else (pm.get("ttftMeanMs") if pm.get("ttftMeanMs") is not None else s0.get("ttftMeanMs"))
+        tpot = pm.get("tpotP50Ms") if pm.get("tpotP50Ms") is not None else (pm.get("tpotMeanMs") if pm.get("tpotMeanMs") is not None else s0.get("tpotMeanMs"))
+        tps = pm.get("throughputTps") if pm.get("throughputTps") is not None else (pm.get("outputTps") if pm.get("outputTps") is not None else s0.get("outputTps"))
+        return {
+            "receiptId": rcp.get("id") or "",
+            "suiteId": rcp.get("suiteId") or "",
+            "ttftMs": ttft,
+            "tpotMs": tpot,
+            "outputTps": tps,
+            "weightedTpsGainPct": rcp.get("weightedTpsGainPct"),
+            "gatesPassed": rcp.get("gatesPassed"),
+            "verdictStatus": rcp.get("verdictStatus") or "",
+            "incumbentReceiptId": rcp.get("incumbentReceiptId") or "",
+            "signoffStatus": (rcp.get("signoff") or {}).get("status") or "",
+        }
+
+    for cv in component_versions:
+        vid = str(cv.get("id") or "")
+        st = str(cv.get("source_type") or "")
+        branch = str(cv.get("git_branch") or "")
+        name = str(cv.get("name") or "")
+
+        matched_task: dict[str, Any] | None = None
+        matched_camp: dict[str, Any] | None = None
+        matched_round: dict[str, Any] | None = None
+        matched_rcp: dict[str, Any] | None = None
+
+        # 1) Direct day0/opt agent run match via ver-day0-<6> or ver-opt-<6>
+        if vid.startswith(("ver-day0-", "ver-opt-")):
+            suf = vid.rsplit("-", 1)[-1]
+            cands = runs_by_suffix.get(suf) or []
+            for dr in cands:
+                mt = task_by_id.get(dr.get("task_id") or "")
+                if mt:
+                    matched_task = mt
+                    break
+
+        # 2) Tasks referencing this version (prefer tasks that produced a receipt)
+        rel_tasks = tasks_by_xe_ver.get(vid) or []
+        if not matched_task and rel_tasks:
+            with_rcp = [t for t in rel_tasks if t.get("result_receipt_id")]
+            matched_task = (with_rcp or rel_tasks)[0]
+        elif matched_task and not matched_task.get("result_receipt_id"):
+            with_rcp = [t for t in rel_tasks if t.get("result_receipt_id")]
+            if with_rcp:
+                matched_rcp = receipt_by_id.get(with_rcp[0]["result_receipt_id"])
+
+        if matched_task:
+            if matched_task.get("round_id") and matched_task["round_id"] in round_by_id:
+                matched_camp, matched_round = round_by_id[matched_task["round_id"]]
+            elif matched_task["id"] in round_by_task_id:
+                matched_camp, matched_round = round_by_task_id[matched_task["id"]]
+            elif matched_task.get("campaign_id") and matched_task["campaign_id"] in camp_by_id:
+                matched_camp = camp_by_id[matched_task["campaign_id"]]
+            if not matched_rcp and matched_task.get("result_receipt_id"):
+                matched_rcp = receipt_by_id.get(matched_task["result_receipt_id"])
+            if not matched_rcp and matched_round and matched_round.get("receipt_id"):
+                matched_rcp = receipt_by_id.get(matched_round["receipt_id"])
+
+        # 3) Fallback: infer round_no from branch/name when task/round was removed or unlinked
+        round_no: int | None = int(matched_round["round_no"]) if matched_round and matched_round.get("round_no") else None
+        if round_no is None:
+            m_br = re.search(r"(?:^|/|\b)r(\d+)(?:/|\b)", f"{branch} {name}", re.IGNORECASE)
+            if m_br:
+                round_no = int(m_br.group(1))
+            else:
+                m_cn = re.search(r"第\s*(\d+)\s*轮", name)
+                if m_cn:
+                    round_no = int(m_cn.group(1))
+
+        # Classify origin_kind & human-readable badge
+        if vid.startswith("ver-opt-"):
+            origin_kind = "round_opt"
+            origin_badge = f"第 {round_no} 轮优化成果" if round_no else "AI 优化成果"
+        elif vid.startswith("ver-day0-"):
+            origin_kind = "day0"
+            origin_badge = f"第 {round_no} 轮 · Day-0 适配" if round_no else "Day-0 架构适配"
+        elif vid.startswith("ver-builtin-") or branch == "builtin":
+            origin_kind = "builtin"
+            origin_badge = "内置离线基线"
+        elif vid.startswith("ver-fork-") or cv.get("parent_version_id"):
+            origin_kind = "fork"
+            origin_badge = f"第 {round_no} 轮分叉" if round_no else "演化分叉"
+        elif st == "git":
+            origin_kind = "upstream_git"
+            origin_badge = "上游 Git 主干"
+        elif st == "offline_archive":
+            origin_kind = "archive"
+            origin_badge = "离线归档包"
+        else:
+            origin_kind = "custom"
+            origin_badge = "本地路径版本"
+
+        cv["origin_kind"] = origin_kind
+        cv["origin_badge"] = origin_badge
+        cv["origin_round_no"] = round_no
+        cv["origin_round_title"] = (matched_round.get("title") or "") if matched_round else ""
+        cv["origin_round_decision"] = (matched_round.get("decision") or "") if matched_round else ""
+        cv["origin_campaign_id"] = (matched_camp.get("id") or "") if matched_camp else ""
+        cv["origin_campaign_name"] = (matched_camp.get("name") or "") if matched_camp else ""
+        cv["origin_task_id"] = (matched_task.get("id") or "") if matched_task else ""
+        cv["origin_receipt_id"] = (matched_rcp.get("id") or "") if matched_rcp else ""
+        cv["origin_metrics"] = _pick_receipt_metrics(matched_rcp)
+
+    return component_versions
+
+
 def _row_to_base_image(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
     d["is_default"] = bool(d["is_default"])
@@ -1821,6 +1969,13 @@ def api_bootstrap() -> dict[str, Any]:
         conn.close()
 
     merged_suites = _merge_evalith_suites(catalog.get("evalithSuites", []), custom_suites_rows)
+    component_versions = _enrich_component_versions(
+        component_versions,
+        campaigns=campaigns,
+        tasks=tasks,
+        receipts=receipts,
+        day0_runs=day0_runs,
+    )
 
     return {
         "serverTimeUtc": utc_now(),
@@ -6146,6 +6301,27 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                     pass
                 if not baseline_id and camp.get("baseline_receipt_id"):
                     baseline_id = camp["baseline_receipt_id"]
+
+        # Auto-attach same-model baseline receipt for optimization / candidate verification tasks
+        if not baseline_id and body.task_mode in ("iteration_smoke", "candidate_verify"):
+            w_name_auto = (w.get("name") or "").strip()
+            eff_suite_auto = (body.suite_id or "quick_smoke").strip()
+            if w_name_auto:
+                auto_br = conn.execute(
+                    """
+                    SELECT id FROM receipts
+                    WHERE lower(model) = lower(?)
+                      AND (is_agent_baseline = 1 OR phase_tag = 'baseline')
+                    ORDER BY
+                      CASE WHEN suite_id = ? THEN 0 ELSE 1 END,
+                      CASE WHEN phase_tag = 'baseline' THEN 0 ELSE 1 END,
+                      created_at_utc ASC
+                    LIMIT 1
+                    """,
+                    (w_name_auto, eff_suite_auto),
+                ).fetchone()
+                if auto_br:
+                    baseline_id = auto_br["id"]
 
         # Enforce two-tier external KV cache guardrail when configured
         if not is_preflight:

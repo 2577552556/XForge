@@ -4,6 +4,11 @@
 import { icon } from '../components/icons.js';
 import { renderAgentEventItem, renderAgentGateBar } from '../components/overlays.js';
 import {
+  describeXengineVersion,
+  renderBaselineComparisonPanel,
+  renderXengineVersionBadge,
+} from '../components/perfCompare.js';
+import {
   alertBanner,
   codeBlock,
   escapeHtml,
@@ -58,7 +63,11 @@ export function renderTaskWorkspace(ctx) {
 
   const lv = t.locked_versions || {};
   const boundXeVer = (ctx.data.componentVersions || []).find((v) => v.id === t.xengine_version_id);
+  const xeVerInfo = describeXengineVersion(boundXeVer, ctx);
   const xeDisplayName = boundXeVer?.name || lv.xengine?.name || '默认';
+  const xeDisplayWithBadge = boundXeVer ? `${xeVerInfo.badge} · ${xeDisplayName}` : xeDisplayName;
+  const followTimeline = ctx.ui.wsFollowTimeline !== false;
+  const followTaskLogs = ctx.ui.wsFollowTaskLogs !== false;
   const isActive = ['queued', 'running'].includes(t.status);
   const sbx = t.sandbox_id ? (ctx.data.sandboxes || []).find((s) => s.id === t.sandbox_id) : null;
   const camp = t.campaign_id ? (ctx.data.campaigns || []).find((c) => c.id === t.campaign_id) : null;
@@ -235,18 +244,24 @@ export function renderTaskWorkspace(ctx) {
                 </button>
               `).join('')}
             </div>
-            ${renderChoicePills({
-              size: 'sm',
-              value: evFilter,
-              actionAttr: 'ws-ev-filter',
-              options: [
-                { value: 'all', label: '全部', count: activeRunEvents.length },
-                { value: 'diff', label: '代码 Diff' },
-                { value: 'tool', label: '工具调用' },
-                { value: 'gate', label: '真机门控' },
-                { value: 'think', label: '思考推理' },
-              ],
-            })}
+            <div class="flex-row flex-wrap" style="gap:8px;align-items:center;">
+              ${renderChoicePills({
+                size: 'sm',
+                value: evFilter,
+                actionAttr: 'ws-ev-filter',
+                options: [
+                  { value: 'all', label: '全部', count: activeRunEvents.length },
+                  { value: 'diff', label: '代码 Diff' },
+                  { value: 'tool', label: '工具调用' },
+                  { value: 'gate', label: '真机门控' },
+                  { value: 'think', label: '思考推理' },
+                ],
+              })}
+              <button type="button" class="ws-follow-btn ${followTimeline ? 'is-on' : 'is-paused'}" data-toggle-ws-follow="timeline" data-follow-run-id="${escapeHtml(activeRun.id)}" aria-pressed="${followTimeline}" title="${followTimeline ? '已开启自动跟随最新日志，点击暂停跟随' : '已暂停自动跟随，点击开启并滚至最新'}">
+                <span class="ws-follow-dot" aria-hidden="true"></span>
+                <span data-ws-follow-label="timeline">${followTimeline ? '跟随最新：开' : (unreadCount > 0 ? `跟随最新：关 (+${unreadCount})` : '跟随最新：关')}</span>
+              </button>
+            </div>
           </div>
 
           <div style="position:relative;">
@@ -277,9 +292,9 @@ export function renderTaskWorkspace(ctx) {
               <div class="flex-col" style="gap:3px;min-width:0;">
                 <strong class="text-xs" style="color:var(--c-ink);">
                   ${isActive
-                    ? `✓ ${isOptRoundTask ? 'AI 性能优化补丁' : 'Day-0 新架构适配'}已通过门控并升级至「${escapeHtml(xeDisplayName)}」，正在自动接续执行沙箱部署与真机评测…`
+                    ? `✓ ${isOptRoundTask ? 'AI 性能优化补丁' : 'Day-0 新架构适配'}已通过门控并升级至「${escapeHtml(xeDisplayWithBadge)}」，正在自动接续执行沙箱部署与真机评测…`
                     : hasCurrentReceipt
-                      ? `✓ ${isOptRoundTask ? 'AI 性能优化' : 'Day-0 适配'}与真机评测已全链路完成（组件版本：${escapeHtml(xeDisplayName)}）`
+                      ? `✓ ${isOptRoundTask ? 'AI 性能优化' : 'Day-0 适配'}与真机评测已全链路完成（${escapeHtml(xeDisplayWithBadge)}）`
                       : hasNewerValidatedRun
                         ? '新代码已通过门控并固化，请发起评测生成新收据'
                         : `✓ ${isOptRoundTask ? '优化后源码' : 'Day-0 StepRunner'} 已通过 L0–L2 真机门控，可立即升级 XEngine 版本并拉起沙箱完成验证`}
@@ -314,6 +329,7 @@ export function renderTaskWorkspace(ctx) {
                 ) : ''}
               </div>
             </div>
+            ${hasCurrentReceipt && linkedReceipt ? renderBaselineComparisonPanel(linkedReceipt, ctx, { compact: true }) : ''}
           ` : activeRun.can_resume ? `
             <div class="eng-soft-block flex-col" style="gap:10px;padding:12px 14px;border:1px solid var(--c-primary-20);">
               <div class="flex-between flex-wrap" style="gap:8px;">
@@ -387,16 +403,30 @@ export function renderTaskWorkspace(ctx) {
     `;
   } else if (wsTab === 'report') {
     leftBodyHtml = `
-      <div class="eng-section-body">
+      <div class="eng-section-body flex-col" style="gap:12px;">
+        ${linkedReceipt ? renderBaselineComparisonPanel(linkedReceipt, ctx, { compact: false }) : ''}
         ${t.markdown_report
           ? codeBlock({ title: 'Evalith 对比报告 (report.md)', lang: 'markdown', content: t.markdown_report })
-          : `<div class="text-xs text-muted">该任务尚未生成 Evalith 对比报告。</div>`}
+          : (!linkedReceipt ? `<div class="text-xs text-muted">该任务尚未生成 Evalith 对比报告。</div>` : '')}
       </div>
     `;
   } else {
     leftBodyHtml = `
-      <div class="eng-section-body flex-col" style="gap:10px;" data-live-slot="ws-task-logs">
-        ${codeBlock({ title: `任务真实执行日志（${isActive ? '自动增量刷新中' : '已结束'}）`, lang: 'log', content: t.log_text || '等待日志输出…' })}
+      <div class="eng-section-body flex-col" style="gap:10px;">
+        ${hasCurrentReceipt && linkedReceipt ? renderBaselineComparisonPanel(linkedReceipt, ctx, { compact: true }) : ''}
+        <div class="eng-ws-log-box">
+          <div class="eng-ws-log-head">
+            <span class="font-mono">任务真实执行日志（${isActive ? '自动增量刷新中' : '已结束'}）<span class="text-subtle"> · log</span></span>
+            <div class="flex-row" style="gap:6px;align-items:center;">
+              <button type="button" class="ws-follow-btn ${followTaskLogs ? 'is-on' : 'is-paused'}" data-toggle-ws-follow="logs" aria-pressed="${followTaskLogs}" title="${followTaskLogs ? '已开启自动跟随最新日志，点击暂停跟随' : '已暂停自动跟随，点击开启并滚至底部'}">
+                <span class="ws-follow-dot" aria-hidden="true"></span>
+                <span data-ws-follow-label="logs">${followTaskLogs ? '跟随最新：开' : '跟随最新：关'}</span>
+              </button>
+              <button type="button" class="btn btn-sm" data-copy="__pre__">${icon('copy', 13)} 复制</button>
+            </div>
+          </div>
+          <pre class="eng-ws-log-scroll" data-live-slot="ws-task-logs-pre" data-task-log-scroll="1" data-scroll-key="ws-task-log:${escapeHtml(t.id)}">${escapeHtml(t.log_text || '等待日志输出…')}</pre>
+        </div>
         ${activeRun?.validation_log ? codeBlock({ title: 'L0–L2 真机校验日志', lang: 'log', content: activeRun.validation_log }) : ''}
       </div>
     `;
@@ -449,7 +479,7 @@ export function renderTaskWorkspace(ctx) {
                 { value: 'timeline', label: '实时 Agent 时间轴', count: activeRunEvents.length || undefined },
                 { value: 'logs', label: '任务执行日志' },
                 ...(genFiles.length ? [{ value: 'code', label: '变更源码', count: genFiles.length }] : []),
-                ...(t.markdown_report ? [{ value: 'report', label: 'Evalith 报告' }] : []),
+                ...((linkedReceipt || t.markdown_report) ? [{ value: 'report', label: '性能对比与报告' }] : []),
               ],
             })}
             <div class="flex-row" style="gap:8px;align-items:center;">
@@ -529,7 +559,13 @@ export function renderTaskWorkspace(ctx) {
               <div class="flex-between"><span class="text-muted">当前步骤</span><span data-live-slot="ws-task-step">${escapeHtml(displayStep)}</span></div>
               <div class="flex-between"><span class="text-muted">目标机 / GPU</span><span class="font-mono">${escapeHtml(t.machine_name || t.machine_id)} · GPU ${escapeHtml(t.gpu_indices || '0')}</span></div>
               <div class="flex-between"><span class="text-muted">评测套件</span><span class="font-mono">${escapeHtml(t.suite_id || '—')}</span></div>
-              <div class="flex-between"><span class="text-muted">XEngine 版本</span><span class="font-mono truncate" style="max-width:190px;${(t.xengine_version_id?.startsWith('ver-day0-') || t.xengine_version_id?.startsWith('ver-opt-')) ? 'color:var(--c-success-ink);font-weight:600;' : ''}" title="${escapeHtml(xeDisplayName)}">${escapeHtml(xeDisplayName)}</span></div>
+              <div class="flex-between" style="gap:6px;align-items:flex-start;">
+                <span class="text-muted" style="flex-shrink:0;">XEngine 版本</span>
+                <div class="flex-col" style="align-items:flex-end;gap:3px;min-width:0;">
+                  ${boundXeVer ? renderXengineVersionBadge(boundXeVer, ctx, { showGain: false }) : ''}
+                  <span class="font-mono truncate" style="max-width:200px;" title="${escapeHtml(xeDisplayName)}">${escapeHtml(xeDisplayName)}</span>
+                </div>
+              </div>
               <div class="flex-between"><span class="text-muted">关联沙箱</span><span class="font-mono">${sbx ? `${escapeHtml(sbx.container_name)} (${escapeHtml(sbx.status)})` : '无'}</span></div>
               <div class="flex-row flex-wrap" style="gap:6px;margin-top:6px;">
                 ${sbx?.status === 'running' ? `<button type="button" class="btn btn-sm btn-danger-soft" data-confirm-stop-sandbox="${escapeHtml(sbx.id)}" data-target-name="${escapeHtml(sbx.container_name)}">停止沙箱释卡</button>` : ''}

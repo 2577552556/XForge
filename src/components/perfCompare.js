@@ -41,11 +41,14 @@ export function describeReceiptOrigin(rcp, ctx) {
     ? (camp.rounds || []).find((rd) => rd.id === rcp.roundId || rd.receipt_id === rcp.id)
     : null;
   const isCampBase = Boolean(camp && camp.baseline_receipt_id === rcp.id);
+  const isCampBest = Boolean(camp && camp.best_receipt_id === rcp.id);
   const roundNo = round?.round_no ? Number(round.round_no) : null;
 
   let shortTag = '';
-  if (isCampBase || rcp.phaseTag === 'baseline') {
-    shortTag = roundNo ? `第 ${roundNo} 轮 · 测试基线` : '测试基线';
+  if (isCampBest && !isCampBase) {
+    shortTag = roundNo ? `第 ${roundNo} 轮 · 当前最佳基线` : '当前最佳基线';
+  } else if (isCampBase || rcp.phaseTag === 'baseline') {
+    shortTag = roundNo ? `第 ${roundNo} 轮 · 项目初始基线` : '测试基线';
   } else if (roundNo) {
     shortTag = `第 ${roundNo} 轮${round?.ladder_level ? ` (${round.ladder_level})` : ''}`;
   } else if (rcp.isAgentBaseline) {
@@ -125,15 +128,24 @@ export function describeXengineVersion(v, ctx) {
               : '本地版本'
   );
 
-  const badgeTone = originKind === 'round_opt'
-    ? 'success'
-    : originKind === 'day0'
-      ? 'info'
-      : originKind === 'builtin'
-        ? 'navy'
-        : originKind === 'fork'
-          ? 'warning'
-          : 'neutral';
+  const isReverted = Boolean(
+    v.lineage_status === 'reverted'
+    || ['reverted_dead_end', 'rejected'].includes(v.origin_round_decision)
+    || v.origin_metrics?.signoffStatus === 'rejected',
+  );
+  const deadEndReason = String(v.origin_round_dead_end_reason || '').trim();
+
+  const badgeTone = isReverted
+    ? 'error'
+    : (originKind === 'round_opt'
+      ? 'success'
+      : originKind === 'day0'
+        ? 'info'
+        : originKind === 'builtin'
+          ? 'navy'
+          : originKind === 'fork'
+            ? 'warning'
+            : 'neutral');
 
   const rawSha = String(v.git_head_sha || v.resolved_sha || v.sha256 || '').trim();
   const shortSha = rawSha ? rawSha.slice(0, 8) : '—';
@@ -170,13 +182,14 @@ export function describeXengineVersion(v, ctx) {
   };
   const sourceText = sourceMap[v.source_type] || v.source_type || 'local';
 
-  // Ordering: latest round optimizations first, then Day-0, then forks, then builtin baseline, then upstream git
+  // Ordering: active promoted optimizations first, then Day-0, then forks, then reverted/regressed versions, then builtin/upstream
   let sortRank = 50;
   if (originKind === 'round_opt') sortRank = 10 - Math.min(9, (roundNo || 1) * 0.1);
   else if (originKind === 'day0') sortRank = 20;
   else if (originKind === 'fork') sortRank = 30;
   else if (originKind === 'builtin') sortRank = 40;
   else if (originKind === 'upstream_git') sortRank = 60;
+  if (isReverted) sortRank += 25;
 
   const createdShort = v.created_at ? String(v.created_at).replace('T', ' ').slice(5, 16) : '';
   const isUntested = (originKind === 'round_opt' || originKind === 'day0') && !v.origin_receipt_id;
@@ -198,6 +211,8 @@ export function describeXengineVersion(v, ctx) {
     sourceText,
     createdShort,
     isUntested,
+    isReverted,
+    deadEndReason,
     sortRank,
   };
 }
@@ -235,10 +250,10 @@ export function renderXengineVersionPicker({
       pickerId,
       options: sorted.map((v) => {
         const d = describeXengineVersion(v, ctx);
-        const subParts = [d.metricsLine, d.gainText ? `vs基线 ${d.gainText}` : '', d.shortSha !== '—' ? d.shortSha : '', d.parentLabel ? `基于 ${d.parentLabel}` : ''].filter(Boolean);
+        const subParts = [d.isReverted ? (d.deadEndReason ? `已退回：${d.deadEndReason}` : '已退回/退化') : '', d.metricsLine, d.gainText ? `vs基线 ${d.gainText}` : '', d.shortSha !== '—' ? d.shortSha : '', d.parentLabel ? `基于 ${d.parentLabel}` : ''].filter(Boolean);
         return {
           value: v.id,
-          label: `[${d.badge}] ${v.name}`,
+          label: `${d.isReverted ? '[退化·已退回] ' : ''}[${d.badge}] ${v.name}`,
           sub: subParts.join(' · '),
         };
       }),
@@ -256,11 +271,12 @@ export function renderXengineVersionPicker({
       ${sorted.map((v) => {
         const d = describeXengineVersion(v, ctx);
         const isSel = cur === String(v.id);
-        const isReverted = v.lineage_status === 'reverted' || v.origin_round_decision === 'reverted_dead_end';
+        const isReverted = d.isReverted;
         const lineageLine = [
           d.parentLabel ? `基于 ${d.parentLabel}` : (d.originKind === 'builtin' ? '内置离线基准源码' : d.sourceText),
           d.diffStat,
           v.git_branch ? `⎇ ${v.git_branch}` : '',
+          isReverted && d.deadEndReason ? `退回原因：${d.deadEndReason}` : '',
         ].filter(Boolean).join(' · ');
         const metaLine = [
           d.metricsLine,
@@ -273,7 +289,7 @@ export function renderXengineVersionPicker({
               <div class="flex-row flex-wrap" style="gap:5px;min-width:0;">
                 ${statusTag(d.badge, d.badgeTone, false)}
                 ${d.gainText ? statusTag(d.gainText, d.gainTone, false) : (d.isUntested ? statusTag('待评测', 'warning', false) : '')}
-                ${isReverted ? statusTag('已回滚', 'error', false) : ''}
+                ${isReverted ? statusTag(v.origin_round_decision === 'rejected' ? '性能退化 · 已退回' : '无效 · 已回滚', 'error', false) : ''}
                 ${v.is_default ? neutralTag('默认') : ''}
               </div>
               <span class="font-mono text-xs text-subtle" style="flex-shrink:0;">${escapeHtml(d.shortSha)}${d.createdShort ? ` · ${escapeHtml(d.createdShort)}` : ''}</span>

@@ -205,6 +205,114 @@ def _recompute_campaign_roofline_in_tx(conn: sqlite3.Connection, campaign_id: st
     )
 
 
+def _sync_campaign_active_xengine_version_in_tx(
+    conn: sqlite3.Connection,
+    campaign_id: str,
+    now: str,
+    *,
+    reverted_round_id: str = "",
+    promoted_round_id: str = "",
+) -> None:
+    """Keep `component_versions.lineage_status` and `optimization_campaigns.xengine_version_id`
+    strictly aligned with promoted/reverted round outcomes so rejected/regressed code never
+    becomes the default starting point of the next round.
+    """
+    camp_row = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (campaign_id,)).fetchone()
+    if not camp_row:
+        return
+    camp = dict(camp_row)
+
+    def _round_xengine_ver(rid: str) -> str:
+        if not rid:
+            return ""
+        tr = conn.execute(
+            """
+            SELECT xengine_version_id FROM pipeline_tasks
+            WHERE round_id = ? AND COALESCE(xengine_version_id, '') != ''
+            ORDER BY
+              CASE WHEN xengine_version_id LIKE 'ver-opt-%' THEN 0
+                   WHEN xengine_version_id LIKE 'ver-fork-%' THEN 1
+                   WHEN xengine_version_id LIKE 'ver-day0-%' THEN 2
+                   ELSE 3 END,
+              created_at DESC
+            LIMIT 1
+            """,
+            (rid,),
+        ).fetchone()
+        return str(tr["xengine_version_id"]).strip() if tr else ""
+
+    def _receipt_xengine_ver(rcp_id: str) -> str:
+        if not rcp_id:
+            return ""
+        r_row = conn.execute("SELECT task_id, round_id FROM receipts WHERE id = ?", (rcp_id,)).fetchone()
+        if not r_row:
+            return ""
+        if (r_row["task_id"] or "").strip():
+            tr = conn.execute(
+                "SELECT xengine_version_id FROM pipeline_tasks WHERE id = ?",
+                (r_row["task_id"],),
+            ).fetchone()
+            if tr and (tr["xengine_version_id"] or "").strip():
+                return str(tr["xengine_version_id"]).strip()
+        return _round_xengine_ver((r_row["round_id"] or "").strip())
+
+    # 1) Mark/restore lineage_status of evolved versions for reverted vs promoted rounds
+    promoted_vers: set[str] = set()
+    for pr in conn.execute(
+        "SELECT id, receipt_id FROM campaign_rounds WHERE campaign_id = ? AND decision = 'promoted'",
+        (campaign_id,),
+    ).fetchall():
+        pv = _receipt_xengine_ver(pr["receipt_id"] or "") or _round_xengine_ver(pr["id"])
+        if pv:
+            promoted_vers.add(pv)
+
+    if reverted_round_id:
+        rev_v = _round_xengine_ver(reverted_round_id)
+        if rev_v and rev_v.startswith(("ver-opt-", "ver-fork-")) and rev_v not in promoted_vers:
+            conn.execute(
+                "UPDATE component_versions SET lineage_status = 'reverted', updated_at = ? WHERE id = ?",
+                (now, rev_v),
+            )
+    if promoted_round_id:
+        pro_v = _round_xengine_ver(promoted_round_id)
+        if pro_v:
+            conn.execute(
+                "UPDATE component_versions SET lineage_status = 'active', updated_at = ? WHERE id = ?",
+                (now, pro_v),
+            )
+
+    # 2) Resolve the safe active xengine_version_id for this campaign
+    cand_vers: list[str] = []
+    if (camp.get("best_receipt_id") or "").strip():
+        cand_vers.append(_receipt_xengine_ver(camp["best_receipt_id"]))
+    for pr in conn.execute(
+        "SELECT id, receipt_id FROM campaign_rounds WHERE campaign_id = ? AND decision = 'promoted' ORDER BY round_no DESC",
+        (campaign_id,),
+    ).fetchall():
+        cand_vers.append(_receipt_xengine_ver(pr["receipt_id"] or "") or _round_xengine_ver(pr["id"]))
+    if (camp.get("baseline_receipt_id") or "").strip():
+        cand_vers.append(_receipt_xengine_ver(camp["baseline_receipt_id"]))
+
+    safe_ver = ""
+    for cv_id in cand_vers:
+        if not cv_id:
+            continue
+        v_row = conn.execute(
+            "SELECT id, lineage_status FROM component_versions WHERE id = ?",
+            (cv_id,),
+        ).fetchone()
+        if v_row and (v_row["lineage_status"] or "active") != "reverted":
+            safe_ver = v_row["id"]
+            break
+
+    cur_ver = (camp.get("xengine_version_id") or "").strip()
+    if safe_ver and safe_ver != cur_ver:
+        conn.execute(
+            "UPDATE optimization_campaigns SET xengine_version_id = ?, updated_at = ? WHERE id = ?",
+            (safe_ver, now, campaign_id),
+        )
+
+
 def _check_l1_gpu_slot_conflict(
     conn: sqlite3.Connection,
     machine: dict[str, Any],
@@ -970,6 +1078,7 @@ def _enrich_component_versions(
         cv["origin_round_no"] = round_no
         cv["origin_round_title"] = (matched_round.get("title") or "") if matched_round else ""
         cv["origin_round_decision"] = (matched_round.get("decision") or "") if matched_round else ""
+        cv["origin_round_dead_end_reason"] = (matched_round.get("dead_end_reason") or "") if matched_round else ""
         cv["origin_campaign_id"] = (matched_camp.get("id") or "") if matched_camp else ""
         cv["origin_campaign_name"] = (matched_camp.get("name") or "") if matched_camp else ""
         cv["origin_task_id"] = (matched_task.get("id") or "") if matched_task else ""
@@ -3134,6 +3243,13 @@ def signoff_receipt(receipt_id: str, body: ReceiptSignoffRequest) -> dict[str, A
             conn.execute(
                 "UPDATE optimization_campaigns SET best_receipt_id = ?, status = ?, updated_at = ? WHERE id = ?",
                 (new_best_rid, new_camp_status, now, camp_id),
+            )
+            _sync_campaign_active_xengine_version_in_tx(
+                conn,
+                camp_id,
+                now,
+                reverted_round_id=(existing["round_id"] or "") if body.status == "rejected" else "",
+                promoted_round_id=(existing["round_id"] or "") if body.status == "approved" else "",
             )
             _recompute_campaign_roofline_in_tx(conn, camp_id, now)
 
@@ -6137,6 +6253,15 @@ def update_campaign_round(campaign_id: str, round_id: str, body: CampaignRoundUp
             updates["updated_at"] = now
             cols = ", ".join(f"{k} = ?" for k in updates.keys())
             conn.execute(f"UPDATE campaign_rounds SET {cols} WHERE id = ?", (*updates.values(), round_id))
+            if "decision" in updates:
+                dec_val = str(updates["decision"] or "")
+                _sync_campaign_active_xengine_version_in_tx(
+                    conn,
+                    campaign_id,
+                    now,
+                    reverted_round_id=round_id if dec_val in ("reverted_dead_end", "rejected") else "",
+                    promoted_round_id=round_id if dec_val == "promoted" else "",
+                )
             conn.commit()
         camps = _load_campaigns(conn)
         return next(c for c in camps if c["id"] == campaign_id)
@@ -6381,8 +6506,11 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                             merged_launch["enable_prefix_caching"] = True
                 except Exception:
                     pass
-                if not baseline_id and camp.get("baseline_receipt_id"):
-                    baseline_id = camp["baseline_receipt_id"]
+                if not baseline_id:
+                    if body.task_mode in ("iteration_smoke", "candidate_verify") and camp.get("best_receipt_id"):
+                        baseline_id = camp["best_receipt_id"]
+                    elif camp.get("baseline_receipt_id"):
+                        baseline_id = camp["baseline_receipt_id"]
 
         # Auto-attach same-model baseline receipt for optimization / candidate verification tasks
         if not baseline_id and body.task_mode in ("iteration_smoke", "candidate_verify"):

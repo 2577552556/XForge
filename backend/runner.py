@@ -504,37 +504,58 @@ def _sync_campaign_after_task(
                 )
 
         # Bind/refresh baseline_receipt_id on passing baseline run & promote best_receipt_id only on same suite_id
+        # Never promote a REJECTED / negative-gain regression receipt to best_receipt_id or campaign xengine_version_id!
         old_base_id = (camp.get("baseline_receipt_id") or "").strip()
         new_base_id = old_base_id
         new_best_id = (camp.get("best_receipt_id") or "").strip()
+        new_camp_xver = (camp.get("xengine_version_id") or "").strip()
+        is_eval_regressed = bool(
+            (verdict_status or "").upper() == "REJECTED"
+            or (rcp and rcp.get("weighted_tps_gain_pct") is not None and float(rcp["weighted_tps_gain_pct"]) < -0.5)
+        )
         if receipt_id and gates_passed is True:
             if task.get("task_mode") in ("onboarding_baseline", "baseline_capture"):
                 new_base_id = receipt_id
                 if not new_best_id or new_best_id == old_base_id:
                     new_best_id = receipt_id
-            if not new_best_id:
-                new_best_id = receipt_id
-            elif new_best_id != receipt_id:
-                old_best_r = conn.execute("SELECT * FROM receipts WHERE id = ?", (new_best_id,)).fetchone()
-                if not old_best_r:
+                    if (task.get("xengine_version_id") or "").strip():
+                        new_camp_xver = str(task["xengine_version_id"]).strip()
+            if not is_eval_regressed:
+                if not new_best_id:
                     new_best_id = receipt_id
-                else:
-                    cur_suite = ((rcp or {}).get("suite_id") or "").strip()
-                    old_suite = (old_best_r["suite_id"] or "").strip()
-                    same_suite = (cur_suite == old_suite) if (cur_suite and old_suite) else (not old_suite or cur_suite == old_suite)
-                    old_m = extract_receipt_metrics(dict(old_best_r))
-                    tpot_better = bool(
-                        metrics.get("tpotMs") is not None
-                        and old_m.get("tpotMs") is not None
-                        and metrics["tpotMs"] < old_m["tpotMs"]
-                    )
-                    tps_better = bool(
-                        metrics.get("throughputTps") is not None
-                        and old_m.get("throughputTps") is not None
-                        and metrics["throughputTps"] > old_m["throughputTps"]
-                    )
-                    if same_suite and (tpot_better or tps_better):
+                    if (task.get("xengine_version_id") or "").strip():
+                        new_camp_xver = str(task["xengine_version_id"]).strip()
+                elif new_best_id != receipt_id:
+                    old_best_r = conn.execute("SELECT * FROM receipts WHERE id = ?", (new_best_id,)).fetchone()
+                    if not old_best_r:
                         new_best_id = receipt_id
+                        if (task.get("xengine_version_id") or "").strip():
+                            new_camp_xver = str(task["xengine_version_id"]).strip()
+                    else:
+                        cur_suite = ((rcp or {}).get("suite_id") or "").strip()
+                        old_suite = (old_best_r["suite_id"] or "").strip()
+                        same_suite = (cur_suite == old_suite) if (cur_suite and old_suite) else (not old_suite or cur_suite == old_suite)
+                        old_m = extract_receipt_metrics(dict(old_best_r))
+                        tps_better = bool(
+                            metrics.get("throughputTps") is not None
+                            and old_m.get("throughputTps") is not None
+                            and metrics["throughputTps"] > old_m["throughputTps"]
+                        )
+                        tps_not_worse = bool(
+                            metrics.get("throughputTps") is None
+                            or old_m.get("throughputTps") is None
+                            or metrics["throughputTps"] >= old_m["throughputTps"] * 0.98
+                        )
+                        tpot_better = bool(
+                            metrics.get("tpotMs") is not None
+                            and old_m.get("tpotMs") is not None
+                            and metrics["tpotMs"] < old_m["tpotMs"]
+                            and tps_not_worse
+                        )
+                        if same_suite and (tps_better or tpot_better):
+                            new_best_id = receipt_id
+                            if (task.get("xengine_version_id") or "").strip():
+                                new_camp_xver = str(task["xengine_version_id"]).strip()
 
         # Recompute roofline with latest metrics
         m_row = conn.execute("SELECT * FROM machines WHERE id = ?", (camp["machine_id"],)).fetchone()
@@ -553,10 +574,10 @@ def _sync_campaign_after_task(
         conn.execute(
             """
             UPDATE optimization_campaigns
-            SET baseline_receipt_id = ?, best_receipt_id = ?, roofline_json = ?, updated_at = ?
+            SET baseline_receipt_id = ?, best_receipt_id = ?, xengine_version_id = ?, roofline_json = ?, updated_at = ?
             WHERE id = ?
             """,
-            (new_base_id, new_best_id, json.dumps(roofline, ensure_ascii=False), now, camp_id),
+            (new_base_id, new_best_id, new_camp_xver, json.dumps(roofline, ensure_ascii=False), now, camp_id),
         )
         conn.commit()
     except Exception:
@@ -873,16 +894,16 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
             if task.get("baseline_receipt_id"):
                 br = conn.execute("SELECT * FROM receipts WHERE id = ?", (task["baseline_receipt_id"],)).fetchone()
                 baseline_receipt = dict(br) if br else None
-            # Auto-resolve project or same-model baseline for optimization/candidate tasks when unspecified
+            # Auto-resolve project best (or baseline) receipt for optimization/candidate tasks when unspecified
             if baseline_receipt is None and (task.get("task_mode") or "") in ("iteration_smoke", "candidate_verify"):
                 auto_base_id = ""
                 if (task.get("campaign_id") or "").strip():
                     cr_b = conn.execute(
-                        "SELECT baseline_receipt_id FROM optimization_campaigns WHERE id = ?",
+                        "SELECT best_receipt_id, baseline_receipt_id FROM optimization_campaigns WHERE id = ?",
                         (task["campaign_id"],),
                     ).fetchone()
-                    if cr_b and (cr_b["baseline_receipt_id"] or "").strip():
-                        auto_base_id = str(cr_b["baseline_receipt_id"]).strip()
+                    if cr_b:
+                        auto_base_id = str(cr_b["best_receipt_id"] or cr_b["baseline_receipt_id"] or "").strip()
                 if auto_base_id:
                     br2 = conn.execute("SELECT * FROM receipts WHERE id = ?", (auto_base_id,)).fetchone()
                     if br2:

@@ -583,6 +583,63 @@ function renderOffloadTiersSection(ctx, machine, oc) {
   `;
 }
 
+function isVersionReverted(v) {
+  if (!v) return false;
+  return Boolean(
+    v.lineage_status === 'reverted'
+    || ['reverted_dead_end', 'rejected'].includes(v.origin_round_decision)
+    || v.origin_metrics?.signoffStatus === 'rejected',
+  );
+}
+
+export function resolveSafeCampaignXengineVersionId(camp, ctx) {
+  const cvs = (ctx.data.componentVersions || []).filter((c) => c.component === 'xengine');
+  const tasks = ctx.data.tasks || [];
+  const receipts = ctx.data.receipts || [];
+  const byId = new Map(cvs.map((v) => [v.id, v]));
+
+  const verFromReceipt = (rcpId) => {
+    if (!rcpId) return '';
+    const r = receipts.find((x) => x.id === rcpId);
+    if (r?.taskId) {
+      const t = tasks.find((x) => x.id === r.taskId);
+      if (t?.xengine_version_id) return t.xengine_version_id;
+    }
+    const t2 = tasks.find((x) => x.result_receipt_id === rcpId && x.xengine_version_id);
+    return t2?.xengine_version_id || '';
+  };
+
+  if (camp) {
+    const candidates = [];
+    if (camp.xengine_version_id) candidates.push(camp.xengine_version_id);
+    if (camp.best_receipt_id) candidates.push(verFromReceipt(camp.best_receipt_id));
+    const promotedRounds = [...(camp.rounds || [])]
+      .filter((r) => r.decision === 'promoted')
+      .sort((a, b) => Number(b.round_no || 0) - Number(a.round_no || 0));
+    for (const pr of promotedRounds) {
+      if (pr.receipt_id) candidates.push(verFromReceipt(pr.receipt_id));
+      const rt = (pr.tasks || []).find((x) => x.xengine_version_id)
+        || tasks.find((x) => x.round_id === pr.id && x.xengine_version_id);
+      if (rt?.xengine_version_id) candidates.push(rt.xengine_version_id);
+    }
+    if (camp.baseline_receipt_id) candidates.push(verFromReceipt(camp.baseline_receipt_id));
+
+    for (const cid of candidates) {
+      if (!cid) continue;
+      const vObj = byId.get(cid);
+      if (vObj && !isVersionReverted(vObj)) return vObj.id;
+    }
+  }
+  return cvs.find((c) => c.is_default)?.id || cvs[0]?.id || '';
+}
+
+export function getDefaultNegativeRefRoundIds(camp) {
+  if (!camp) return [];
+  return (camp.rounds || [])
+    .filter((r) => ['reverted_dead_end', 'rejected'].includes(r.decision))
+    .map((r) => r.id);
+}
+
 export function initTaskForm(ctx, opts = {}) {
   const allowedMachines = (ctx.data.machines || []).filter((m) => m.auth_status !== 'forbidden');
   const weights = ctx.data.weights || [];
@@ -628,9 +685,13 @@ export function initTaskForm(ctx, opts = {}) {
       || ''
     )
     : '';
+  const isOptCompareMode = mode === 'iteration_smoke' || mode === 'candidate_verify';
+  const campAutoBaselineId = isOptCompareMode
+    ? (boundCamp?.best_receipt_id || boundCamp?.baseline_receipt_id || '')
+    : (boundCamp?.baseline_receipt_id || '');
   const effBaselineId = opts.baseline_receipt_id !== undefined
     ? opts.baseline_receipt_id
-    : (boundCamp?.baseline_receipt_id || sameModelBaselineId || '');
+    : (campAutoBaselineId || sameModelBaselineId || '');
   const effBaselineRcp = effBaselineId ? receipts.find((r) => r.id === effBaselineId) : null;
 
   const targetCtxLen = Number(boundCamp?.target_context_len || 32768);
@@ -663,11 +724,14 @@ export function initTaskForm(ctx, opts = {}) {
       ? Boolean(opts.enable_coding_agent)
       : (mode === 'iteration_smoke' && Boolean(boundRound)),
     agent_instruction: opts.agent_instruction || '',
+    negative_reference_round_ids: Array.isArray(opts.negative_reference_round_ids)
+      ? opts.negative_reference_round_ids
+      : getDefaultNegativeRefRoundIds(boundCamp),
     machine_id: defaultMachineId,
     gpu_indices: opts.gpu_indices || defaultGpu,
     weight_id: defaultWeight?.id || '',
     base_image_id: opts.base_image_id || defaultImg?.id || '',
-    xengine_version_id: opts.xengine_version_id || boundCamp?.xengine_version_id || cvs.find((c) => c.component === 'xengine' && c.is_default)?.id || cvs.find((c) => c.component === 'xengine')?.id || '',
+    xengine_version_id: opts.xengine_version_id || resolveSafeCampaignXengineVersionId(boundCamp, ctx) || '',
     evolith_version_id: opts.evolith_version_id || boundCamp?.evolith_version_id || cvs.find((c) => c.component === 'evolith' && c.is_default)?.id || cvs.find((c) => c.component === 'evolith')?.id || '',
     evalith_version_id: opts.evalith_version_id || boundCamp?.evalith_version_id || cvs.find((c) => c.component === 'evalith' && c.is_default)?.id || cvs.find((c) => c.component === 'evalith')?.id || '',
     baseline_receipt_id: effBaselineId,
@@ -889,7 +953,7 @@ function renderCampaignOverview(ctx) {
   const recs = rf.recommendations || {};
   const competitors = camp.competitor_baselines || [];
   const rounds = camp.rounds || [];
-  const deadEnds = rounds.filter((r) => r.decision === 'reverted_dead_end' || (r.decision === 'rejected' && r.dead_end_reason));
+  const deadEnds = rounds.filter((r) => r.decision === 'reverted_dead_end' || r.decision === 'rejected');
 
   const hasBaseline = Boolean(camp.baseline_receipt_id);
   const nextRoundNo = rounds.length + 1;
@@ -1409,9 +1473,17 @@ function renderCampaignOverview(ctx) {
           `}
           ${deadEnds.length ? `
             <div style="border-top:1px solid var(--c-border-light);background:var(--c-error-bg);padding:8px 16px;">
-              <div class="text-xs fw-600" style="color:var(--c-error-ink);margin-bottom:3px;">无效方案与回滚记录（${deadEnds.length} 条 · 开启后续 Agent 轮次时自动作为负样本硬约束注入）</div>
+              <div class="text-xs fw-600" style="color:var(--c-error-ink);margin-bottom:3px;">无效方案与回滚记录（${deadEnds.length} 条 · 开启后续 Agent 轮次时自动作为负样本硬约束注入，含实测指标对比与代码 Diff 摘要）</div>
               <div class="text-xs" style="color:var(--c-ink-2);line-height:1.5;">
-                ${deadEnds.map((de) => `<span>• <strong>第 ${de.round_no} 轮${de.ladder_level ? ` (${escapeHtml(de.ladder_level)})` : ''}</strong>：${escapeHtml(de.dead_end_reason || de.title)}</span>`).join(' &nbsp;|&nbsp; ')}
+                ${deadEnds.map((de) => {
+                  const dm = de.metrics_snapshot || {};
+                  const mParts = [
+                    dm.ttftMs != null ? `TTFT ${Number(dm.ttftMs).toFixed(0)}ms` : '',
+                    dm.tpotMs != null ? `TPOT ${Number(dm.tpotMs).toFixed(2)}ms` : '',
+                    dm.throughputTps != null ? `${Number(dm.throughputTps).toFixed(1)} tok/s` : '',
+                  ].filter(Boolean).join(' / ');
+                  return `<span>• <strong>第 ${de.round_no} 轮${de.ladder_level ? ` (${escapeHtml(de.ladder_level)})` : ''}</strong>：${escapeHtml(de.dead_end_reason || de.title)}${mParts ? `（${escapeHtml(mParts)}）` : ''}</span>`;
+                }).join(' &nbsp;|&nbsp; ')}
               </div>
             </div>
           ` : ''}
@@ -2095,6 +2167,18 @@ function renderTaskCreateSubpage(ctx) {
   const xengineVerObjs = cvs.filter((c) => c.component === 'xengine');
   const selXengineVer = xengineVerObjs.find((v) => v.id === f.xengine_version_id) || null;
   const selXengineInfo = describeXengineVersion(selXengineVer, ctx);
+  const safeCampXengineVerId = selCamp ? resolveSafeCampaignXengineVersionId(selCamp, ctx) : '';
+  const safeCampXengineVer = safeCampXengineVerId ? xengineVerObjs.find((v) => v.id === safeCampXengineVerId) : null;
+  const negRefIds = Array.isArray(f.negative_reference_round_ids)
+    ? f.negative_reference_round_ids
+    : getDefaultNegativeRefRoundIds(selCamp);
+  const negEligibleRounds = selCamp
+    ? campRounds.filter((rd) => ['reverted_dead_end', 'rejected'].includes(rd.decision) || Boolean(rd.receipt_id))
+    : [];
+  const defaultDeadEndRounds = selCamp
+    ? campRounds.filter((rd) => ['reverted_dead_end', 'rejected'].includes(rd.decision))
+    : [];
+  const selectedNegRounds = negEligibleRounds.filter((rd) => negRefIds.includes(rd.id));
   const evalithVers = cvs.filter((c) => c.component === 'evalith').map((v) => ({ value: v.id, label: v.name }));
   const evolithVers = cvs.filter((c) => c.component === 'evolith').map((v) => ({ value: v.id, label: v.name }));
 
@@ -2216,6 +2300,44 @@ function renderTaskCreateSubpage(ctx) {
                   })}
                 </div>
                 ${f.enable_coding_agent ? `
+                  ${selCamp && negEligibleRounds.length ? `
+                    <div class="field-group">
+                      <div class="flex-between flex-wrap" style="gap:8px;margin-bottom:4px;">
+                        <label class="field-label" style="margin:0;">
+                          <span>历史退化与负样本参考（自动注入 AI 硬约束，防退化再现）</span>
+                        </label>
+                        ${defaultDeadEndRounds.length && !defaultDeadEndRounds.every((rd) => negRefIds.includes(rd.id))
+                          ? `<button type="button" class="cell-primary-link text-xs" data-reset-neg-refs="1">一键恢复全选所有退化轮次 (${defaultDeadEndRounds.length})</button>`
+                          : `<span class="text-xs" style="color:${selectedNegRounds.length ? 'var(--c-error-ink)' : 'var(--c-ink-3)'};">${selectedNegRounds.length ? `已自动锁定 ${selectedNegRounds.length} 条负样本（含实测退化对比 + Git Diff 摘要）` : '当前未勾选负样本参考'}</span>`}
+                      </div>
+                      <div class="choice-pills" style="gap:8px;">
+                        ${negEligibleRounds.map((rd) => {
+                          const picked = negRefIds.includes(rd.id);
+                          const isReg = ['reverted_dead_end', 'rejected'].includes(rd.decision);
+                          const dm = rd.metrics_snapshot || {};
+                          const mBit = [
+                            dm.ttftMs != null ? `TTFT ${Number(dm.ttftMs).toFixed(0)}ms` : '',
+                            dm.tpotMs != null ? `TPOT ${Number(dm.tpotMs).toFixed(2)}ms` : '',
+                            dm.throughputTps != null ? `${Number(dm.throughputTps).toFixed(1)} tok/s` : '',
+                          ].filter(Boolean).join(' / ');
+                          const rcpObj = rd.receipt_id ? receipts.find((x) => x.id === rd.receipt_id) : null;
+                          const gBit = rcpObj?.weightedTpsGainPct != null
+                            ? `${rcpObj.weightedTpsGainPct >= 0 ? '+' : ''}${Number(rcpObj.weightedTpsGainPct).toFixed(1)}%`
+                            : '';
+                          const reasonBit = rd.dead_end_reason ? ` · 原因：${rd.dead_end_reason}` : '';
+                          const styleAttr = picked && isReg
+                            ? 'border-color:var(--c-error-border);background:var(--c-error-bg);color:var(--c-error-ink);'
+                            : (isReg ? 'border-color:var(--c-error-border);color:var(--c-error-ink);' : '');
+                          return `
+                            <button type="button" class="choice-pill ${picked ? 'is-selected' : ''}" data-toggle-neg-ref="${escapeHtml(rd.id)}" style="${styleAttr}">
+                              <span>${picked ? '✓ ' : ''}第 ${rd.round_no} 轮${isReg ? ' [退化·已退回]' : ' [历史参考]'}${reasonBit}${mBit ? ` · ${mBit}` : ''}${gBit ? ` (${gBit})` : ''}</span>
+                            </button>
+                          `;
+                        }).join('')}
+                      </div>
+                      <div class="text-xs text-subtle" style="margin-top:4px;">默认自动勾选所有已退回/回滚轮次；启动 AI 编码时将自动注入退化指标对比（TTFT/TPOT/吞吐）与对应退化代码版本的改动文件及 Git Diff 摘要，防止重复踩坑。</div>
+                    </div>
+                  ` : ''}
                   <div class="field-group">
                     <label class="field-label">补充给 Coding Agent 的具体调优要求（可选 · 留空自动采用本轮工程主题与假设）</label>
                     <textarea class="textarea-field" rows="2" placeholder="例如：优先为 Decode 单步启用 CUDA Graph 捕获，保留 Eager fallback，目标将 TPOT 从 98ms 压降…" data-focus-key="task:agent_instruction" data-task-field="agent_instruction">${escapeHtml(f.agent_instruction || '')}</textarea>
@@ -2479,6 +2601,19 @@ function renderTaskCreateSubpage(ctx) {
                   ctx,
                   campaignId: f.campaign_id,
                 })}
+                ${selXengineInfo.isReverted && f.enable_coding_agent ? `
+                  <div style="margin-top:8px;">
+                    ${alertBanner({
+                      tone: 'error',
+                      title: `当前代码起点「${selXengineVer?.name || f.xengine_version_id}」为已退回的性能退化版本`,
+                      fact: `直接基于退化代码继续调优容易继承导致性能倒退的改动${selXengineInfo.deadEndReason ? `（退回原因：${selXengineInfo.deadEndReason}）` : ''}。`,
+                      actionText: '建议改用当前已晋级的最佳安全版本作为代码起点，并将该退化轮次保留在上方「负样本参考」中作为反面约束注入 AI。',
+                      actionHtml: safeCampXengineVer && safeCampXengineVer.id !== f.xengine_version_id
+                        ? `<button type="button" class="btn btn-sm" data-pick-task="xengine_version_id:${escapeHtml(safeCampXengineVer.id)}">一键切换回安全最佳版本（${escapeHtml(describeXengineVersion(safeCampXengineVer, ctx).badge)}）</button>`
+                        : '',
+                    })}
+                  </div>
+                ` : ''}
               </div>
               <div class="form-grid-2">
                 <div class="field-group">
@@ -2525,8 +2660,14 @@ function renderTaskCreateSubpage(ctx) {
               { key: 'GPU / TP', val: `GPU ${f.gpu_indices || '0'} (TP=${Math.max(1, selectedGpuList.length)})`, mono: true },
               { key: '所属轮次', val: effectiveRoundSummary },
               { key: '评测套件', val: showEval ? (f.suite_id || 'quick_smoke') : '仅能力预检', mono: true },
-              { key: 'XEngine 版本', val: selXengineVer ? `${selXengineInfo.badge} · ${selXengineVer.name}` : '默认版本' },
+              { key: 'XEngine 版本', val: selXengineVer ? `${selXengineInfo.badge}${selXengineInfo.isReverted ? ' [已退回]' : ''} · ${selXengineVer.name}` : '默认版本' },
               { key: '对比基线', val: f.baseline_receipt_id ? describeReceiptOrigin(receipts.find((r) => r.id === f.baseline_receipt_id), ctx).label : '首次实测（无基线）' },
+              ...(f.enable_coding_agent ? [{
+                key: '负样本防退化',
+                val: selectedNegRounds.length
+                  ? `自动注入第 ${selectedNegRounds.map((r) => r.round_no).join('、')} 轮（含指标对比与 Diff）`
+                  : '无历史退化约束',
+              }] : []),
             ], 2)}
 
             ${busySelectedGpus.length && !f.sandbox_id ? `
@@ -3305,7 +3446,7 @@ function renderRoundFormSubpage(ctx) {
   const camp = (ctx.data.campaigns || []).find((c) => c.id === f.campaignId);
   const rf = camp?.roofline || {};
   const dec = rf.decodeRoofline || {};
-  const deadEnds = (camp?.rounds || []).filter((r) => r.decision === 'reverted_dead_end' || (r.decision === 'rejected' && r.dead_end_reason));
+  const deadEnds = (camp?.rounds || []).filter((r) => r.decision === 'reverted_dead_end' || r.decision === 'rejected');
 
   const ladders = [
     { value: 'L1', title: 'L1 配置与调度层', desc: '分钟级 · TP/DP 切分、Chunked Prefill、CUDA Graph、KV 配比' },

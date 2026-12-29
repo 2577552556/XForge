@@ -401,12 +401,183 @@ def _extract_diag_from_task(task: dict[str, Any], weight: dict[str, Any] | None,
     }
 
 
+def _format_negative_round_metrics(
+    conn: sqlite3.Connection,
+    rd: dict[str, Any],
+    camp_row: dict[str, Any],
+) -> tuple[str, str]:
+    """Return (metrics_comparison_line, regression_diagnostic_note) for a negative-sample round."""
+    from .roofline import extract_receipt_metrics
+
+    rcp_id = (rd.get("receipt_id") or "").strip()
+    rcp_row = conn.execute("SELECT * FROM receipts WHERE id = ?", (rcp_id,)).fetchone() if rcp_id else None
+    rcp_d = dict(rcp_row) if rcp_row else None
+
+    cur_m: dict[str, Any] = {}
+    if rcp_d:
+        cur_m = extract_receipt_metrics(rcp_d)
+    if not cur_m and rd.get("metrics_snapshot_json"):
+        try:
+            snap = json.loads(rd["metrics_snapshot_json"] or "{}")
+            if isinstance(snap, dict):
+                cur_m = snap
+        except Exception:
+            cur_m = {}
+
+    if not cur_m:
+        return "", ""
+
+    # Pick reference baseline to compare against (prefer receipt's incumbent, then campaign best, then campaign baseline)
+    ref_rcp_id = ""
+    if rcp_d and (rcp_d.get("incumbent_receipt_id") or "").strip() and rcp_d["incumbent_receipt_id"] != rcp_id:
+        ref_rcp_id = str(rcp_d["incumbent_receipt_id"]).strip()
+    elif (camp_row.get("best_receipt_id") or "").strip() and camp_row["best_receipt_id"] != rcp_id:
+        ref_rcp_id = str(camp_row["best_receipt_id"]).strip()
+    elif (camp_row.get("baseline_receipt_id") or "").strip() and camp_row["baseline_receipt_id"] != rcp_id:
+        ref_rcp_id = str(camp_row["baseline_receipt_id"]).strip()
+
+    ref_m: dict[str, Any] = {}
+    if ref_rcp_id:
+        ref_row = conn.execute("SELECT * FROM receipts WHERE id = ?", (ref_rcp_id,)).fetchone()
+        if ref_row:
+            ref_m = extract_receipt_metrics(dict(ref_row))
+
+    def _fmt_pair(label: str, key: str, unit: str, higher_better: bool) -> str:
+        cv = cur_m.get(key)
+        if cv is None:
+            return ""
+        cv_f = float(cv)
+        rv = ref_m.get(key)
+        if rv is not None and float(rv) > 0:
+            rv_f = float(rv)
+            pct = (cv_f - rv_f) / rv_f * 100.0
+            sign = "+" if pct >= 0 else ""
+            bad = (pct < -1.0) if higher_better else (pct > 1.0)
+            mark = " [劣化]" if bad else ""
+            return f"{label} {rv_f:.2f}→{cv_f:.2f}{unit} ({sign}{pct:.1f}%{mark})"
+        return f"{label} {cv_f:.2f}{unit}"
+
+    parts = [
+        _fmt_pair("TTFT", "ttftMs", "ms", higher_better=False),
+        _fmt_pair("TPOT", "tpotMs", "ms", higher_better=False),
+        _fmt_pair("整机吞吐", "throughputTps", " tok/s", higher_better=True),
+    ]
+    if rcp_d and rcp_d.get("weighted_tps_gain_pct") is not None:
+        g = float(rcp_d["weighted_tps_gain_pct"])
+        parts.append(f"Evalith 综合增益 {'+' if g >= 0 else ''}{g:.1f}%")
+    if cur_m.get("apcHitRate") is not None:
+        parts.append(f"APC 命中率 {float(cur_m['apcHitRate']) * 100.0:.1f}%")
+    parts = [p for p in parts if p]
+    if not parts:
+        return "", ""
+
+    ref_tag = f"（vs 对比基线 {ref_rcp_id}）" if ref_rcp_id else ""
+    metrics_line = f"  - 实测指标{ref_tag}：{' | '.join(parts)}"
+
+    diag_note = ""
+    cur_tpot = cur_m.get("tpotMs")
+    ref_tpot = ref_m.get("tpotMs")
+    cur_ttft = cur_m.get("ttftMs")
+    ref_ttft = ref_m.get("ttftMs")
+    cur_tps = cur_m.get("throughputTps")
+    ref_tps = ref_m.get("throughputTps")
+    tpot_improved = bool(cur_tpot is not None and ref_tpot is not None and float(cur_tpot) < float(ref_tpot) * 0.95)
+    ttft_regressed = bool(cur_ttft is not None and ref_ttft is not None and float(cur_ttft) > float(ref_ttft) * 1.15)
+    tps_regressed = bool(cur_tps is not None and ref_tps is not None and float(cur_tps) < float(ref_tps) * 0.95)
+    if tpot_improved and (ttft_regressed or tps_regressed):
+        diag_note = (
+            "  - ⚠️ 退化根因警示：该轮虽压低了单步 Decode TPOT，但导致 Prefill TTFT 显著暴涨或整机吞吐大幅回落。"
+            "本轮优化严禁以破坏 Prefill 速度、APC 前缀缓存命中率或整体吞吐为代价换取单点 TPOT 下降！"
+        )
+    elif ttft_regressed or tps_regressed:
+        diag_note = "  - ⚠️ 退化根因警示：该轮导致关键端到端指标（TTFT 或整机吞吐）较已晋级基线倒退，严禁复用其劣化实现。"
+    return metrics_line, diag_note
+
+
+def _summarize_negative_round_diff(
+    conn: sqlite3.Connection,
+    round_id: str,
+    max_diff_chars: int = 2400,
+) -> list[str]:
+    """Extract the code version, changed files, and condensed git diff of a reverted/rejected round."""
+    if not round_id:
+        return []
+    t_rows = conn.execute(
+        """
+        SELECT xengine_version_id FROM pipeline_tasks
+        WHERE round_id = ? AND COALESCE(xengine_version_id, '') != ''
+        ORDER BY
+          CASE WHEN xengine_version_id LIKE 'ver-opt-%' THEN 0
+               WHEN xengine_version_id LIKE 'ver-fork-%' THEN 1
+               WHEN xengine_version_id LIKE 'ver-day0-%' THEN 2
+               ELSE 3 END,
+          created_at DESC
+        LIMIT 1
+        """,
+        (round_id,),
+    ).fetchone()
+    if not t_rows:
+        return []
+    ver_id = str(t_rows["xengine_version_id"]).strip()
+    if not ver_id.startswith(("ver-opt-", "ver-fork-", "ver-day0-")):
+        return []
+
+    try:
+        from .git_lineage import get_version_lineage_diff
+        diff_info = get_version_lineage_diff(conn, ver_id, max_diff_chars=18000)
+    except Exception:
+        return []
+
+    v = diff_info.get("version") or {}
+    bv = diff_info.get("baseVersion") or {}
+    st = diff_info.get("statSummary") or {}
+    files = diff_info.get("files") or []
+    raw_diff = (diff_info.get("diffText") or "").strip()
+
+    out: list[str] = []
+    sha_s = (v.get("git_head_sha") or "")[:8]
+    base_s = f"基于 {bv.get('id')} ({(bv.get('git_head_sha') or '')[:8]})" if bv.get("id") else ""
+    stat_s = f"改动 {st.get('filesChanged', len(files))} 个文件 (+{st.get('additions', 0)}/-{st.get('deletions', 0)})" if files else ""
+    header_parts = [p for p in [f"{ver_id} @ {sha_s}" if sha_s else ver_id, base_s, stat_s] if p]
+    out.append(f"  - 关联退化代码版本：{' · '.join(header_parts)}")
+
+    if files:
+        file_bits = [f"`{f['path']}` (+{f.get('additions', 0)}/-{f.get('deletions', 0)})" for f in files[:6]]
+        out.append(f"  - 退化版本改动文件：{', '.join(file_bits)}")
+
+    if raw_diff and not raw_diff.startswith("#"):
+        # Prioritize file headers, hunk headers (function signatures), and added/removed lines
+        condensed: list[str] = []
+        used = 0
+        for ln in raw_diff.splitlines():
+            if ln.startswith(("diff --git ", "+++ ", "--- ", "@@ ")) or (
+                ln.startswith(("+", "-")) and not ln.startswith(("+++", "---"))
+            ):
+                clipped = ln[:180]
+                if used + len(clipped) + 1 > max_diff_chars:
+                    condensed.append("... [更多退化 Diff 已截断，严禁重复上述劣化改法] ...")
+                    break
+                condensed.append(clipped)
+                used += len(clipped) + 1
+        if condensed:
+            out.append("  - 退化代码改动摘要（反面参考，请仔细分析其导致退化的机制并规避）：")
+            out.append("```diff")
+            out.extend(condensed)
+            out.append("```")
+    return out
+
+
 def build_campaign_negative_memory_block(
     conn=None,
     campaign_id: str = "",
     machine_name: str = "",
+    reference_round_ids: list[str] | None = None,
 ) -> str:
-    """Query `decision = 'reverted_dead_end'` rounds and unresolved issues for a campaign (F3.4)."""
+    """Query reverted/rejected rounds (with real metrics delta & Git diff) and unresolved issues for a campaign (F3.4).
+
+    - When `reference_round_ids` is `None`: automatically selects all `reverted_dead_end` and `rejected` rounds.
+    - When `reference_round_ids` is a list: uses the explicitly selected rounds (empty list disables round injection).
+    """
     cid = (campaign_id or "").strip()
     if not cid:
         return ""
@@ -414,26 +585,42 @@ def build_campaign_negative_memory_block(
     if conn is None:
         conn = get_conn()
     try:
-        camp_row = conn.execute(
-            "SELECT id, name, baseline_receipt_id, best_receipt_id FROM optimization_campaigns WHERE id = ?",
+        camp_row_raw = conn.execute(
+            "SELECT id, name, baseline_receipt_id, best_receipt_id, xengine_version_id FROM optimization_campaigns WHERE id = ?",
             (cid,),
         ).fetchone()
-        if not camp_row:
+        if not camp_row_raw:
             return ""
+        camp_row = dict(camp_row_raw)
 
-        dead_end_rows = conn.execute(
-            """
-            SELECT round_no, ladder_level, title, hypothesis, decision, dead_end_reason
-            FROM campaign_rounds
-            WHERE campaign_id = ?
-              AND (
-                decision = 'reverted_dead_end'
-                OR (decision = 'rejected' AND COALESCE(dead_end_reason, '') != '')
-              )
-            ORDER BY round_no ASC, created_at ASC
-            """,
-            (cid,),
-        ).fetchall()
+        if reference_round_ids is None:
+            dead_end_rows = conn.execute(
+                """
+                SELECT id, round_no, ladder_level, title, hypothesis, decision, dead_end_reason, receipt_id, metrics_snapshot_json
+                FROM campaign_rounds
+                WHERE campaign_id = ?
+                  AND decision IN ('reverted_dead_end', 'rejected')
+                ORDER BY round_no ASC, created_at ASC
+                """,
+                (cid,),
+            ).fetchall()
+        elif len(reference_round_ids) == 0:
+            dead_end_rows = []
+        else:
+            clean_ids = [str(x).strip() for x in reference_round_ids if str(x).strip()]
+            if clean_ids:
+                ph = ",".join("?" for _ in clean_ids)
+                dead_end_rows = conn.execute(
+                    f"""
+                    SELECT id, round_no, ladder_level, title, hypothesis, decision, dead_end_reason, receipt_id, metrics_snapshot_json
+                    FROM campaign_rounds
+                    WHERE campaign_id = ? AND id IN ({ph})
+                    ORDER BY round_no ASC, created_at ASC
+                    """,
+                    (cid, *clean_ids),
+                ).fetchall()
+            else:
+                dead_end_rows = []
 
         camp_receipt_ids: set[str] = set()
         for rid_col in (camp_row["baseline_receipt_id"], camp_row["best_receipt_id"]):
@@ -475,20 +662,30 @@ def build_campaign_negative_memory_block(
             return ""
 
         lines: list[str] = [
-            "### 【历史无效方案与待决问题负样本约束（严禁重复踏入同一劣化路径）】",
-            f"当前任务归属优化项目「{camp_row['name']}」({cid})。以下为已实测证伪的无效与回滚记录及未解决缺陷，生成代码或调优策略时严禁重复采用相同劣化路径：",
+            "### 【历史退化方案与待决问题负样本硬约束（严禁重复踏入同一劣化路径）】",
+            f"当前任务归属优化项目「{camp_row['name']}」({cid})。以下为已实测证伪的性能退化/回滚记录及未解决缺陷（附实测指标对比与退化版本代码改动摘要），生成代码或调优策略时**严禁重复采用相同劣化路径**：",
         ]
         if dead_end_rows:
-            lines.append("#### 1. 历史无效、回滚与人工验收退回轮次（reverted_dead_end / rejected）")
-            for rd in dead_end_rows:
+            lines.append("#### 1. 历史性能退化、无效回滚与人工验收退回轮次（reverted_dead_end / rejected）")
+            per_round_diff_budget = max(1200, min(2600, 5200 // max(1, len(dead_end_rows))))
+            for rd_raw in dead_end_rows:
+                rd = dict(rd_raw)
                 r_no = rd["round_no"]
-                lvl = (rd["ladder_level"] or "").strip()
+                lvl = (rd.get("ladder_level") or "").strip()
                 lvl_tag = f" · {lvl}" if lvl else ""
-                dec_tag = " · 验收退回" if rd["decision"] == "rejected" else ""
-                title = (rd["title"] or "未命名轮次").strip()
-                hyp = (rd["hypothesis"] or "未记录").strip()
-                reason = (rd["dead_end_reason"] or "实测门控未通过或性能劣化，已执行回滚").strip()
-                lines.append(f"- [第 {r_no} 轮{lvl_tag}{dec_tag}] 标题：{title} | 原假设：{hyp} | 无效与退回原因：{reason}")
+                dec_tag = " · 验收退回" if rd.get("decision") == "rejected" else (" · 无效回滚" if rd.get("decision") == "reverted_dead_end" else " · 人工指定反面参考")
+                title = (rd.get("title") or "未命名轮次").strip()
+                hyp = (rd.get("hypothesis") or "未记录").strip()
+                reason = (rd.get("dead_end_reason") or "实测门控未通过或性能劣化，已执行回滚").strip()
+                lines.append(f"- **[第 {r_no} 轮{lvl_tag}{dec_tag}]** 标题：{title} | 原假设：{hyp} | 退回/无效原因：{reason}")
+                metrics_ln, diag_ln = _format_negative_round_metrics(conn, rd, camp_row)
+                if metrics_ln:
+                    lines.append(metrics_ln)
+                if diag_ln:
+                    lines.append(diag_ln)
+                diff_lines = _summarize_negative_round_diff(conn, str(rd.get("id") or ""), max_diff_chars=per_round_diff_budget)
+                if diff_lines:
+                    lines.extend(diff_lines)
         if open_issues:
             lines.append("#### 2. 关联未解决问题单（Open / In-Progress Issues）")
             for iss_d in open_issues[:12]:
@@ -574,6 +771,10 @@ def build_rendered_day0_prompt(
     eff_feedback = (user_feedback or "").strip() or str(launch_cfg.get("agent_instruction") or "").strip()
     fb_block = f"用户本轮补充要求：\n{eff_feedback}" if eff_feedback else "（无额外人工补充指令，请按本轮工程主题与假设执行优化）"
 
+    neg_ref_ids: list[str] | None = None
+    if "negative_reference_round_ids" in launch_cfg and isinstance(launch_cfg.get("negative_reference_round_ids"), list):
+        neg_ref_ids = [str(x).strip() for x in launch_cfg["negative_reference_round_ids"] if str(x).strip()]
+
     if is_opt_round:
         rf: dict[str, Any] = {}
         if camp_d and camp_d.get("roofline_json"):
@@ -590,6 +791,13 @@ def build_rendered_day0_prompt(
         neg_memory = build_campaign_negative_memory_block(
             campaign_id=str(task.get("campaign_id") or ""),
             machine_name=str((machine or {}).get("name") or ""),
+            reference_round_ids=neg_ref_ids,
+        )
+        eff_incumbent_ref = (
+            task.get("baseline_receipt_id")
+            or (camp_d or {}).get("best_receipt_id")
+            or (camp_d or {}).get("baseline_receipt_id")
+            or "未绑定"
         )
         opt_user_prompt = (
             f"当前任务为优化项目「{(camp_d or {}).get('name') or task.get('name')}」的 **第 {r_no} 轮性能优化**（目标工作区内已有通过验证的 `{suggested_class}`，无需从零重写架构）。\n\n"
@@ -600,6 +808,7 @@ def build_rendered_day0_prompt(
             f"- 模型架构标识 (model_type)：{model_type}\n"
             f"- 权重量化/精度 (precision)：{d.get('precision') or 'bf16'}\n"
             f"- 部署卡数 (world_size / TP)：{d.get('world_size') or 1}\n"
+            f"- 当前代码起点 XEngine 版本：{task.get('xengine_version_id') or (camp_d or {}).get('xengine_version_id') or '默认版本'}\n"
             f"- 现有 Runner 文件路径（优先探查）：{suggested_file}\n"
             f"- 现有 Runner 类名：{suggested_class}\n\n"
             f"### 2. 本轮优化主题与工程假设\n"
@@ -608,11 +817,12 @@ def build_rendered_day0_prompt(
             f"- 工程假设与归因：{r_hyp}\n"
             f"- {fb_block}\n\n"
             f"### 3. 当前实测基线与硬件物理极限标尺\n"
-            f"- 对比基线报告 ID：{task.get('baseline_receipt_id') or (camp_d or {}).get('baseline_receipt_id') or '未绑定'}\n"
-            f"- 当前实测 Decode TPOT：{dec.get('currentTpotMs') if dec.get('currentTpotMs') is not None else '待测'} ms"
+            f"- 本轮对比基线报告 ID：{eff_incumbent_ref}\n"
+            f"- 当前最佳 Decode TPOT：{dec.get('currentTpotMs') if dec.get('currentTpotMs') is not None else '待测'} ms"
             f"（硬件实用极限：{dec.get('practicalTpotMs') or '—'} ms，当前带宽利用率 MBU：{dec.get('mbuPct') if dec.get('mbuPct') is not None else '—'}%）\n"
-            f"- 当前实测 Prefill TTFT：{pre.get('currentTtftMs') if pre.get('currentTtftMs') is not None else '待测'} ms"
-            f"（硬件实用极限：{pre.get('practicalTtftMs') or '—'} ms）\n\n"
+            f"- 当前最佳 Prefill TTFT：{pre.get('currentTtftMs') if pre.get('currentTtftMs') is not None else '待测'} ms"
+            f"（硬件实用极限：{pre.get('practicalTtftMs') or '—'} ms）\n"
+            f"- 优化硬底线：本轮改动必须在**不劣化 Prefill TTFT、APC 前缀缓存命中率与整机吞吐**的前提下推进优化，必须同时关注 Prefill 与 Decode 端到端收益。\n\n"
             f"### 4. 前次尝试记录\n{prev_summary}\n"
         )
         if neg_memory:
@@ -642,6 +852,7 @@ def build_rendered_day0_prompt(
     neg_memory = build_campaign_negative_memory_block(
         campaign_id=str(task.get("campaign_id") or ""),
         machine_name=str((machine or {}).get("name") or ""),
+        reference_round_ids=neg_ref_ids,
     )
     if neg_memory:
         user_prompt = f"{user_prompt}\n\n{neg_memory}"
@@ -1488,10 +1699,20 @@ def promote_day0_run_version(run_id: str, conn=None) -> dict[str, Any]:
 
         camp_id = (r.get("campaign_id") or task_d.get("campaign_id") or "").strip()
         if camp_id:
-            conn.execute(
-                "UPDATE optimization_campaigns SET xengine_version_id = ?, updated_at = ? WHERE id = ?",
-                (ver_id, now, camp_id),
-            )
+            # Only bind Day-0 bringup or initial empty campaign version immediately;
+            # optimization rounds (ver-opt-*) only advance the campaign's default base version
+            # after Evalith passes without regression (or manual signoff approval), preventing
+            # unverified/regressed code from hijacking the next round's starting code base.
+            cur_camp = conn.execute(
+                "SELECT xengine_version_id FROM optimization_campaigns WHERE id = ?",
+                (camp_id,),
+            ).fetchone()
+            cur_camp_ver = (cur_camp["xengine_version_id"] or "").strip() if cur_camp else ""
+            if ver_id.startswith("ver-day0-") or not cur_camp_ver:
+                conn.execute(
+                    "UPDATE optimization_campaigns SET xengine_version_id = ?, updated_at = ? WHERE id = ?",
+                    (ver_id, now, camp_id),
+                )
 
         if task_d.get("id"):
             try:

@@ -3057,6 +3057,27 @@ async function dispatchClickAction(el) {
     renderWithPreservation(() => renderPage());
     return true;
   }
+  if (ds.toggleNegRef) {
+    const f = ctx.ui.taskForm || initTaskForm(ctx);
+    ctx.ui.taskForm = f;
+    const rid = String(ds.toggleNegRef);
+    const cur = Array.isArray(f.negative_reference_round_ids) ? [...f.negative_reference_round_ids] : [];
+    f.negative_reference_round_ids = cur.includes(rid) ? cur.filter((x) => x !== rid) : [...cur, rid];
+    ctx.ui.formDirty = true;
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.resetNegRefs) {
+    const f = ctx.ui.taskForm || initTaskForm(ctx);
+    ctx.ui.taskForm = f;
+    const camp = (ctx.data.campaigns || []).find((c) => c.id === f.campaign_id);
+    f.negative_reference_round_ids = camp
+      ? (camp.rounds || []).filter((r) => ['reverted_dead_end', 'rejected'].includes(r.decision)).map((r) => r.id)
+      : [];
+    ctx.ui.formDirty = true;
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
   if (ds.toggleTaskGpu !== undefined) {
     const f = ctx.ui.taskForm || initTaskForm(ctx);
     ctx.ui.taskForm = f;
@@ -3109,6 +3130,9 @@ async function dispatchClickAction(el) {
         extra_args: (f.extra_args || '').trim(),
         enable_coding_agent: Boolean(f.enable_coding_agent && f.task_mode !== 'onboarding_baseline' && !f.only_preflight),
         agent_instruction: (f.agent_instruction || '').trim(),
+        ...(f.enable_coding_agent && f.campaign_id && Array.isArray(f.negative_reference_round_ids)
+          ? { negative_reference_round_ids: f.negative_reference_round_ids }
+          : {}),
       },
     });
     ctx.ui.formDirty = false;

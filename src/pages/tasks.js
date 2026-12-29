@@ -3413,13 +3413,13 @@ const EVALITH_GATE_TEMPLATES = [
 ];
 
 const SCENARIO_QUICK_PRESETS = [
-  { id: '2k_c1', label: '+ 2K / C1 单流', input_tokens: 2048, output_tokens: 256, prefix_hit_ratio: 0.0, concurrency: 1, weight: 1.0, cold_jit_check: false },
-  { id: '8k_c8', label: '+ 8K / C8 常规并发', input_tokens: 8192, output_tokens: 512, prefix_hit_ratio: 0.0, concurrency: 8, weight: 1.5, cold_jit_check: true },
-  { id: '32k_apc90_c2', label: '+ 32K / 90% APC / C2', input_tokens: 32768, output_tokens: 512, prefix_hit_ratio: 0.9, concurrency: 2, weight: 2.0, cold_jit_check: false },
-  { id: '64k_apc90_c4', label: '+ 64K / 90% APC / C4', input_tokens: 65536, output_tokens: 512, prefix_hit_ratio: 0.9, concurrency: 4, weight: 2.0, cold_jit_check: false },
-  { id: '128k_apc90_c4', label: '+ 128K / 90% APC / C4', input_tokens: 131072, output_tokens: 512, prefix_hit_ratio: 0.9, concurrency: 4, weight: 2.0, cold_jit_check: false },
-  { id: 'short_c32', label: '+ 128 / C32 高并发', input_tokens: 128, output_tokens: 256, prefix_hit_ratio: 0.0, concurrency: 32, weight: 1.5, cold_jit_check: false },
-  { id: 'blank', label: '+ 自定义空白行', input_tokens: 4096, output_tokens: 256, prefix_hit_ratio: 0.0, concurrency: 4, weight: 1.0, cold_jit_check: false },
+  { id: '2k_c1_c8', label: '+ 2K 冷 (C1/C8)', input_tokens: 2048, output_tokens: 256, prefix_hit_ratio: 0.0, concurrencies: [1, 8], weight: 1.0, cold_jit_check: false },
+  { id: '8k_c1_c8_c16', label: '+ 8K 冷 (C1/C8/C16)', input_tokens: 8192, output_tokens: 512, prefix_hit_ratio: 0.0, concurrencies: [1, 8, 16], weight: 1.5, cold_jit_check: true },
+  { id: '32k_apc90', label: '+ 32K / 90% APC (C1/C4)', input_tokens: 32768, output_tokens: 512, prefix_hit_ratio: 0.9, concurrencies: [1, 4], weight: 2.0, cold_jit_check: false },
+  { id: '64k_apc90', label: '+ 64K / 90% APC (C1/C4)', input_tokens: 65536, output_tokens: 512, prefix_hit_ratio: 0.9, concurrencies: [1, 4], weight: 2.0, cold_jit_check: false },
+  { id: '128k_apc90', label: '+ 128K / 90% APC (C1/C4)', input_tokens: 131072, output_tokens: 512, prefix_hit_ratio: 0.9, concurrencies: [1, 4], weight: 2.0, cold_jit_check: false },
+  { id: 'short_high_c', label: '+ 128 高并发 (C1/C16/C32)', input_tokens: 128, output_tokens: 256, prefix_hit_ratio: 0.0, concurrencies: [1, 16, 32], weight: 1.5, cold_jit_check: false },
+  { id: 'blank', label: '+ 自定义工况组', input_tokens: 4096, output_tokens: 256, prefix_hit_ratio: 0.0, concurrencies: [1], weight: 1.0, cold_jit_check: false },
 ];
 
 function formatTokShort(n) {
@@ -3429,99 +3429,77 @@ function formatTokShort(n) {
   return String(v);
 }
 
-export function buildSuiteScenarioTitle(sc) {
+export function normalizeScenarioConcurrencies(sc) {
+  const raw = Array.isArray(sc?.concurrencies) && sc.concurrencies.length
+    ? sc.concurrencies
+    : [Number(sc?.concurrency || 1)];
+  const uniq = Array.from(new Set(raw.map((x) => Math.max(1, Number(x) || 1)))).sort((a, b) => a - b);
+  return uniq.length ? uniq : [1];
+}
+
+export function buildSuiteScenarioTitle(sc, concOverride = null) {
   const hitPct = Math.round((Number(sc.prefix_hit_ratio) || 0) * 100);
-  return `${formatTokShort(sc.input_tokens)} / ${hitPct}%${hitPct > 0 ? ' APC' : ''} / C${sc.concurrency || 1}`;
+  const cVal = concOverride != null ? Number(concOverride) : normalizeScenarioConcurrencies(sc)[0];
+  return `${formatTokShort(sc.input_tokens)} / ${hitPct}%${hitPct > 0 ? ' APC' : ''} / C${cVal}`;
 }
 
-export const MATRIX_GRID_INPUTS = [128, 2048, 8192, 32768, 65536, 131072];
-export const MATRIX_GRID_CONCS = [1, 2, 4, 8, 16, 32, 64];
-export const MATRIX_BUILDER_INPUTS = [128, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072];
-export const MATRIX_BUILDER_HITS = [
-  [0, '0% 冷'],
-  [0.5, '50%'],
-  [0.75, '75%'],
-  [0.9, '90% APC'],
-];
-
-export const SCENARIO_MATRIX_PACKS = [
-  {
-    id: 'single_gpu_std',
-    label: '单卡标准矩阵 (6)',
-    desc: '2K/8K/32K × C1/C8（0% 冷）',
-    inputs: [2048, 8192, 32768],
-    concs: [1, 8],
-    hits: [0],
-    output_tokens: 256,
-  },
-  {
-    id: 'context_ladder',
-    label: '上下文单流阶梯 (5)',
-    desc: '128/2K/8K/32K/64K × C1',
-    inputs: [128, 2048, 8192, 32768, 65536],
-    concs: [1],
-    hits: [0],
-    output_tokens: 256,
-  },
-  {
-    id: 'concurrency_funnel',
-    label: '并发吞吐漏斗 (5)',
-    desc: '2K × C1/C4/C8/C16/C32',
-    inputs: [2048],
-    concs: [1, 4, 8, 16, 32],
-    hits: [0],
-    output_tokens: 256,
-  },
-  {
-    id: 'apc_cache_ladder',
-    label: '长文 APC 阶梯 (6)',
-    desc: '8K/32K/64K × (0%冷 + 90%APC)',
-    inputs: [8192, 32768, 65536],
-    concs: [1],
-    hits: [0, 0.9],
-    output_tokens: 256,
-  },
-];
-
-export function buildScenarioKey(inTok, conc, hitRatio = 0) {
-  return `${Number(inTok || 0)}:${Number(conc || 1)}:${Math.round(Number(hitRatio || 0) * 100)}`;
+function buildScenarioGroupSummaryTitle(sc) {
+  const hitPct = Math.round((Number(sc.prefix_hit_ratio) || 0) * 100);
+  const concs = normalizeScenarioConcurrencies(sc);
+  const cText = concs.map((c) => `C${c}`).join(', ');
+  return `${formatTokShort(sc.input_tokens)} / ${hitPct}%${hitPct > 0 ? ' APC' : ''} · ${cText}`;
 }
 
-export function makeSuiteScenario(inTok, conc, hitRatio = 0, outTok = 256, coldJit = false) {
-  const nIn = Number(inTok || 2048);
-  const nC = Number(conc || 1);
-  const nHit = Number(hitRatio || 0);
-  const hitPct = Math.round(nHit * 100);
-  const tokSlug = formatTokShort(nIn).toLowerCase();
+function buildScenarioIdForConc(sc, conc, groupIdx) {
+  const tokSlug = formatTokShort(sc.input_tokens).toLowerCase();
+  const hitPct = Math.round((Number(sc.prefix_hit_ratio) || 0) * 100);
   const hitSlug = hitPct > 0 ? `${hitPct}apc` : '0pct';
-  const item = {
-    scenario_id: `sc_${tokSlug}_${hitSlug}_c${nC}`,
-    input_tokens: nIn,
-    output_tokens: Number(outTok || 256),
-    prefix_hit_ratio: nHit,
-    concurrency: nC,
-    weight: nIn >= 32768 ? 1.5 : (nC >= 8 ? 1.5 : 1.0),
-    cold_jit_check: Boolean(coldJit),
-  };
-  item.title = buildSuiteScenarioTitle(item);
-  return item;
+  return `sc_${groupIdx + 1}_${tokSlug}_${hitSlug}_c${conc}`;
 }
 
-export function ensureMatrixBuilderState(f) {
-  if (!f.matrixBuilder) {
-    f.matrixBuilder = {
-      mode: 'grid',
-      gridHit: 0,
-      gridOut: 256,
-      inputs: [2048, 8192, 32768],
-      concs: [1, 8],
-      hits: [0],
-      output_tokens: 256,
-      cold_jit_first: false,
-      expandedIdx: -1,
-    };
+function groupFlatScenarios(flatList) {
+  const groups = [];
+  const byKey = new Map();
+  for (const raw of (flatList || [])) {
+    const inTok = Number(raw.input_tokens || 2048);
+    const outTok = Number(raw.output_tokens || 256);
+    const hit = Number(raw.prefix_hit_ratio || 0);
+    const concs = normalizeScenarioConcurrencies(raw);
+    const key = `${inTok}:${outTok}:${Math.round(hit * 100)}`;
+    if (byKey.has(key)) {
+      const grp = byKey.get(key);
+      concs.forEach((c) => {
+        if (!grp.concurrencies.includes(c)) grp.concurrencies.push(c);
+        if (raw.scenario_id) grp._orig_by_conc[c] = { scenario_id: raw.scenario_id, title: raw.title || '' };
+      });
+      grp.concurrencies.sort((a, b) => a - b);
+      grp.concurrency = grp.concurrencies[0];
+      if (raw.cold_jit_check) grp.cold_jit_check = true;
+    } else {
+      const origMap = {};
+      if (concs.length === 1 && raw.scenario_id) {
+        origMap[concs[0]] = { scenario_id: raw.scenario_id, title: raw.title || '' };
+      }
+      const grp = {
+        scenario_id: raw.scenario_id || '',
+        title: raw.title || '',
+        input_tokens: inTok,
+        output_tokens: outTok,
+        prefix_hit_ratio: hit,
+        concurrency: concs[0],
+        concurrencies: [...concs],
+        weight: Number(raw.weight || 1.0),
+        cold_jit_check: Boolean(raw.cold_jit_check),
+        ...(raw.num_requests ? { num_requests: Number(raw.num_requests) } : {}),
+        ...(raw.arrival_rate_rps ? { arrival_rate_rps: Number(raw.arrival_rate_rps) } : {}),
+        ignore_eos: raw.ignore_eos !== false,
+        _orig_by_conc: origMap,
+      };
+      byKey.set(key, grp);
+      groups.push(grp);
+    }
   }
-  return f.matrixBuilder;
+  return groups;
 }
 
 export function initSuiteForm(ctx, opts = {}) {
@@ -3548,7 +3526,7 @@ export function initSuiteForm(ctx, opts = {}) {
         campaign_id: existing.campaignId || '',
         cold_jit_ratio_threshold: existing.coldJitRatioThreshold || 1.25,
         gates: JSON.parse(JSON.stringify(existing.gatesSpec || [])),
-        scenarios: JSON.parse(JSON.stringify(existing.scenariosSpec || [])),
+        scenarios: groupFlatScenarios(JSON.parse(JSON.stringify(existing.scenariosSpec || []))),
         enable_agent_trace: Boolean(existing.agentTrace),
         agent_trace: existing.agentTrace ? JSON.parse(JSON.stringify(existing.agentTrace)) : defTrace,
       };
@@ -3569,7 +3547,7 @@ export function initSuiteForm(ctx, opts = {}) {
         campaign_id: ctx.ui.activeCampaignId || '',
         cold_jit_ratio_threshold: src.coldJitRatioThreshold || 1.25,
         gates: JSON.parse(JSON.stringify(src.gatesSpec || EVALITH_GATE_TEMPLATES.slice(0, 4))),
-        scenarios: JSON.parse(JSON.stringify(src.scenariosSpec || [])),
+        scenarios: groupFlatScenarios(JSON.parse(JSON.stringify(src.scenariosSpec || []))),
         enable_agent_trace: Boolean(src.agentTrace),
         agent_trace: src.agentTrace ? JSON.parse(JSON.stringify(src.agentTrace)) : defTrace,
       };
@@ -3600,11 +3578,11 @@ export function initSuiteForm(ctx, opts = {}) {
         target_tokens: g.target_tokens, min_cached_tokens: g.min_cached_tokens, max_tokens: g.max_tokens,
       }));
       const midIn = Math.max(2048, Math.min(8192, Math.floor(ctxLen / 4)));
-      const scenarios = [
+      const scenarios = groupFlatScenarios([
         { scenario_id: 'sc_mid_c1', title: `${formatTokShort(midIn)} / 0% / C1`, input_tokens: midIn, output_tokens: avgOut, prefix_hit_ratio: 0.0, concurrency: 1, weight: 1.0, cold_jit_check: false },
         { scenario_id: `sc_mid_c${conc}`, title: `${formatTokShort(midIn)} / 0% / C${conc}`, input_tokens: midIn, output_tokens: avgOut, prefix_hit_ratio: 0.0, concurrency: conc, weight: 1.5, cold_jit_check: true },
         { scenario_id: `sc_ctx_apc_c${Math.max(1, Math.min(4, conc))}`, title: `${formatTokShort(ctxLen)} / ${Math.round(safeHit * 100)}% APC / C${Math.max(1, Math.min(4, conc))}`, input_tokens: ctxLen, output_tokens: avgOut, prefix_hit_ratio: safeHit, concurrency: Math.max(1, Math.min(4, conc)), weight: 2.0, cold_jit_check: false },
-      ];
+      ]);
       return {
         editId: 'new',
         returnToTask,
@@ -3635,16 +3613,51 @@ export function initSuiteForm(ctx, opts = {}) {
       case_id: g.case_id, kind: g.kind, prompt: g.prompt, expected_substring: g.expected_substring,
       target_tokens: g.target_tokens, min_cached_tokens: g.min_cached_tokens, max_tokens: g.max_tokens,
     })),
-    scenarios: [
+    scenarios: groupFlatScenarios([
       { scenario_id: 'sc_2k_c1', title: '2K / 0% / C1', input_tokens: 2048, output_tokens: 256, prefix_hit_ratio: 0.0, concurrency: 1, weight: 1.0, cold_jit_check: false },
       { scenario_id: 'sc_8k_c8', title: '8K / 0% / C8', input_tokens: 8192, output_tokens: 512, prefix_hit_ratio: 0.0, concurrency: 8, weight: 1.5, cold_jit_check: true },
-    ],
+    ]),
     enable_agent_trace: false,
     agent_trace: defTrace,
   };
 }
 
 export function buildSuiteSpecPayload(f) {
+  const expandedScenarios = [];
+  const usedIds = new Set();
+  (f.scenarios || []).forEach((s, grpIdx) => {
+    const concs = normalizeScenarioConcurrencies(s);
+    const single = concs.length === 1;
+    concs.forEach((cVal) => {
+      const orig = (s._orig_by_conc || {})[cVal];
+      let sid = (single && (s.scenario_id || '').trim())
+        || (orig?.scenario_id || '').trim()
+        || buildScenarioIdForConc(s, cVal, grpIdx);
+      if (usedIds.has(sid)) {
+        let suffix = 2;
+        while (usedIds.has(`${sid}_${suffix}`)) suffix += 1;
+        sid = `${sid}_${suffix}`;
+      }
+      usedIds.add(sid);
+      const title = (single && (s.title || '').trim())
+        || (orig?.title || '').trim()
+        || buildSuiteScenarioTitle(s, cVal);
+      expandedScenarios.push({
+        scenario_id: sid,
+        title,
+        input_tokens: Number(s.input_tokens || 2048),
+        output_tokens: Number(s.output_tokens || 256),
+        prefix_hit_ratio: Number(s.prefix_hit_ratio || 0),
+        concurrency: Number(cVal),
+        ...(s.num_requests ? { num_requests: Number(s.num_requests) } : {}),
+        ...(s.arrival_rate_rps ? { arrival_rate_rps: Number(s.arrival_rate_rps) } : {}),
+        weight: Number(s.weight || 1.0),
+        cold_jit_check: Boolean(s.cold_jit_check),
+        ignore_eos: s.ignore_eos !== false,
+      });
+    });
+  });
+
   return {
     suite_id: (f.suite_id || '').trim().toLowerCase(),
     name: (f.name || f.suite_id || '').trim(),
@@ -3661,19 +3674,7 @@ export function buildSuiteSpecPayload(f) {
       expected_substring: g.expected_substring || '',
       prompt: g.prompt || '',
     })),
-    scenarios: (f.scenarios || []).map((s, idx) => ({
-      scenario_id: (s.scenario_id || `sc_${idx + 1}_${s.input_tokens}_c${s.concurrency}`).trim(),
-      title: (s.title || buildSuiteScenarioTitle(s)).trim(),
-      input_tokens: Number(s.input_tokens || 2048),
-      output_tokens: Number(s.output_tokens || 256),
-      prefix_hit_ratio: Number(s.prefix_hit_ratio || 0),
-      concurrency: Number(s.concurrency || 1),
-      ...(s.num_requests ? { num_requests: Number(s.num_requests) } : {}),
-      ...(s.arrival_rate_rps ? { arrival_rate_rps: Number(s.arrival_rate_rps) } : {}),
-      weight: Number(s.weight || 1.0),
-      cold_jit_check: Boolean(s.cold_jit_check),
-      ignore_eos: s.ignore_eos !== false,
-    })),
+    scenarios: expandedScenarios,
     agent_trace: f.enable_agent_trace ? {
       ttft_slo_ms: Number(f.agent_trace?.ttft_slo_ms || 5000),
       tpot_slo_ms: Number(f.agent_trace?.tpot_slo_ms || 40),
@@ -3812,8 +3813,8 @@ function renderSuiteFormSubpage(ctx) {
     ...(payload.agent_trace ? { agent_trace: payload.agent_trace } : {}),
   };
   const jsonPreview = JSON.stringify(evalithJsonObj, null, 2);
-  const maxIn = (f.scenarios || []).reduce((acc, s) => Math.max(acc, Number(s.input_tokens || 0)), 0);
-  const maxC = (f.scenarios || []).reduce((acc, s) => Math.max(acc, Number(s.concurrency || 0)), 0);
+  const maxIn = (payload.scenarios || []).reduce((acc, s) => Math.max(acc, Number(s.input_tokens || 0)), 0);
+  const maxC = (payload.scenarios || []).reduce((acc, s) => Math.max(acc, Number(s.concurrency || 0)), 0);
 
   return `
     <div class="page-body">
@@ -3953,283 +3954,83 @@ function renderSuiteFormSubpage(ctx) {
 
           <div class="eng-section" style="margin:0;">
             <div class="eng-section-head">
-              <div class="form-section-title"><span class="form-section-num">3</span> 性能压测场景矩阵（已配 <span class="font-mono">${(f.scenarios || []).length}</span> 个）</div>
-              <div class="flex-row flex-wrap" style="gap:6px;align-items:center;">
-                ${(() => {
-                  const mb = ensureMatrixBuilderState(f);
-                  return renderChoicePills({
-                    size: 'sm',
-                    value: mb.mode,
-                    actionAttr: 'suite-mb-mode',
-                    options: [
-                      { value: 'grid', label: '2D 矩阵点选' },
-                      { value: 'cartesian', label: '多维批量生成' },
-                    ],
-                  });
-                })()}
-                <button type="button" class="btn btn-sm" data-suite-sort-scenarios="1" title="按输入长度、前缀命中率与并发度排序">排序</button>
-                <button type="button" class="btn btn-sm" data-suite-add-scenario="blank">+ 自定义行</button>
-                ${(f.scenarios || []).length ? `<button type="button" class="btn btn-sm btn-danger-soft" data-suite-clear-scenarios="1">清空</button>` : ''}
+              <div class="form-section-title">
+                <span class="form-section-num">3</span> 性能压测场景矩阵（<span class="font-mono">${(f.scenarios || []).length}</span> 组 · 共 <span class="font-mono">${(payload.scenarios || []).length}</span> 个场景）
               </div>
+              <span class="form-section-sub">每组锁定输入长度与命中率，右侧 concurrency 支持多选自动展开为多条评测场景</span>
             </div>
             <div class="eng-section-body flex-col" style="gap:12px;">
-              ${(() => {
-                const mb = ensureMatrixBuilderState(f);
-                const scList = f.scenarios || [];
-                const scByKey = new Map();
-                const scCountByCell = new Map();
-                scList.forEach((sc, idx) => {
-                  const k = buildScenarioKey(sc.input_tokens, sc.concurrency, sc.prefix_hit_ratio);
-                  scByKey.set(k, { sc, idx });
-                  const ck = `${Number(sc.input_tokens)}:${Number(sc.concurrency)}`;
-                  scCountByCell.set(ck, (scCountByCell.get(ck) || 0) + 1);
-                });
+              <div class="choice-pills choice-pills-sm">
+                ${SCENARIO_QUICK_PRESETS.map((p) => `
+                  <button type="button" class="choice-pill" data-suite-add-scenario="${escapeHtml(p.id)}">${escapeHtml(p.label)}</button>
+                `).join('')}
+              </div>
 
-                // Count per hit layer for 2D grid tab badges
-                const hitCounts = new Map();
-                scList.forEach((sc) => {
-                  const hp = Math.round(Number(sc.prefix_hit_ratio || 0) * 100);
-                  hitCounts.set(hp, (hitCounts.get(hp) || 0) + 1);
-                });
-
-                // Preview count for cartesian batch generator
-                const cartTotal = (mb.inputs || []).length * (mb.concs || []).length * (mb.hits || []).length;
-                let cartNewCount = 0;
-                (mb.inputs || []).forEach((inTok) => {
-                  (mb.concs || []).forEach((cVal) => {
-                    (mb.hits || []).forEach((hVal) => {
-                      if (!scByKey.has(buildScenarioKey(inTok, cVal, hVal))) cartNewCount += 1;
-                    });
-                  });
-                });
-
+              ${(f.scenarios || []).map((sc, idx) => {
+                const concs = normalizeScenarioConcurrencies(sc);
+                const isMulti = concs.length > 1;
+                const tokSlug = formatTokShort(sc.input_tokens).toLowerCase();
+                const hitPct = Math.round(Number(sc.prefix_hit_ratio || 0) * 100);
+                const hitSlug = hitPct > 0 ? `${hitPct}apc` : '0pct';
+                const idPreview = `sc_${idx + 1}_${tokSlug}_${hitSlug}_c{${concs.join(',')}}`;
                 return `
-                  <!-- 一键组合包 -->
-                  <div class="flex-row flex-wrap" style="gap:6px;align-items:center;">
-                    <span class="text-xs text-subtle" style="flex-shrink:0;">一键组合包：</span>
-                    ${SCENARIO_MATRIX_PACKS.map((pk) => `
-                      <button type="button" class="choice-pill" style="height:28px;font-size:12px;" data-suite-apply-pack="${escapeHtml(pk.id)}" title="${escapeHtml(pk.desc)}（自动追加去重）">
-                        + ${escapeHtml(pk.label)}
-                      </button>
-                    `).join('')}
-                  </div>
-
-                  ${mb.mode === 'grid' ? `
-                    <!-- 2D 矩阵点选网格（点击格子秒加/秒删；点击行头/列头整行/整列勾选） -->
-                    <div class="suite-matrix-box">
-                      <div class="suite-matrix-bar">
-                        <div class="flex-row flex-wrap" style="gap:6px;align-items:center;">
-                          <span class="text-xs fw-600">当前层前缀命中率：</span>
-                          <div class="choice-pills choice-pills-sm">
-                            ${MATRIX_BUILDER_HITS.map(([hv, hl]) => {
-                              const hp = Math.round(hv * 100);
-                              const cnt = hitCounts.get(hp) || 0;
-                              const isSel = Math.abs(Number(mb.gridHit || 0) - hv) < 0.001;
-                              return `
-                                <button type="button" class="choice-pill ${isSel ? 'is-selected' : ''}" data-suite-mb-grid-hit="${hv}">
-                                  ${hl}${cnt ? ` (${cnt})` : ''}
-                                </button>
-                              `;
-                            }).join('')}
-                          </div>
-                        </div>
-                        <div class="flex-row flex-wrap" style="gap:6px;align-items:center;">
-                          <span class="text-xs text-muted">点选默认输出：</span>
-                          <div class="choice-pills choice-pills-sm">
-                            ${[128, 256, 512, 1024].map((ot) => `
-                              <button type="button" class="choice-pill font-mono ${Number(mb.gridOut || 256) === ot ? 'is-selected' : ''}" data-suite-mb-grid-out="${ot}">${ot}</button>
-                            `).join('')}
-                          </div>
-                        </div>
+                  <div class="eng-soft-block flex-col" style="gap:9px;">
+                    <div class="flex-between flex-wrap" style="gap:8px;">
+                      <div class="flex-row flex-wrap" style="gap:8px;flex:1;align-items:center;min-width:0;">
+                        <span class="font-mono text-xs text-subtle">#${idx + 1}</span>
+                        ${isMulti ? `
+                          <strong class="text-xs font-mono">${escapeHtml(buildScenarioGroupSummaryTitle(sc))}</strong>
+                          ${statusTag(`× ${concs.length} 个并发场景`, 'info', false)}
+                          <span class="font-mono text-xs text-subtle truncate" title="${escapeHtml(idPreview)}">${escapeHtml(idPreview)}</span>
+                        ` : `
+                          <input class="input-field" style="max-width:220px;height:32px;font-size:12.5px;" type="text" value="${escapeHtml(sc.title || buildSuiteScenarioTitle(sc, concs[0]))}" data-suite-sc-field="${idx}:title" />
+                          <input class="input-field font-mono" style="max-width:170px;height:32px;font-size:11.5px;" type="text" value="${escapeHtml(sc.scenario_id || buildScenarioIdForConc(sc, concs[0], idx))}" data-suite-sc-field="${idx}:scenario_id" />
+                        `}
                       </div>
-                      <div class="table-scroll">
-                        <table class="suite-matrix-table">
-                          <thead>
-                            <tr>
-                              <th class="suite-matrix-corner">长度 \\ 并发</th>
-                              ${MATRIX_GRID_CONCS.map((cVal) => {
-                                const colAllOn = MATRIX_GRID_INPUTS.every((inTok) => scByKey.has(buildScenarioKey(inTok, cVal, mb.gridHit)));
-                                return `
-                                  <th>
-                                    <button type="button" class="suite-matrix-hdr-btn font-mono ${colAllOn ? 'is-all' : ''}" data-suite-grid-toggle-col="${cVal}" title="一键全选或取消 C=${cVal} 整列">C=${cVal}</button>
-                                  </th>
-                                `;
-                              }).join('')}
-                            </tr>
-                          </thead>
-                          <tbody>
-                            ${MATRIX_GRID_INPUTS.map((inTok) => {
-                              const rowAllOn = MATRIX_GRID_CONCS.every((cVal) => scByKey.has(buildScenarioKey(inTok, cVal, mb.gridHit)));
-                              return `
-                                <tr>
-                                  <td class="suite-matrix-rowhdr">
-                                    <button type="button" class="suite-matrix-hdr-btn font-mono ${rowAllOn ? 'is-all' : ''}" data-suite-grid-toggle-row="${inTok}" title="一键全选或取消 ${formatTokShort(inTok)} 整行">${formatTokShort(inTok)}</button>
-                                  </td>
-                                  ${MATRIX_GRID_CONCS.map((cVal) => {
-                                    const entry = scByKey.get(buildScenarioKey(inTok, cVal, mb.gridHit));
-                                    const otherLayers = (scCountByCell.get(`${inTok}:${cVal}`) || 0) - (entry ? 1 : 0);
-                                    return `
-                                      <td>
-                                        <button type="button" class="suite-matrix-cell font-mono ${entry ? 'is-active' : ''}" data-suite-grid-toggle-cell="${inTok}:${cVal}" title="${entry ? `已选（输出 ${entry.sc.output_tokens}），点击取消` : `点击添加 ${formatTokShort(inTok)} / ${Math.round(Number(mb.gridHit || 0) * 100)}% / C${cVal}`}">
-                                          <span>${entry ? `✓ ${entry.sc.output_tokens}` : '+'}</span>
-                                          ${otherLayers > 0 ? `<span class="suite-matrix-cell-dot" title="其他 APC 命中率层还包含 ${otherLayers} 个同规格场景">+${otherLayers}</span>` : ''}
-                                        </button>
-                                      </td>
-                                    `;
-                                  }).join('')}
-                                </tr>
-                              `;
-                            }).join('')}
-                          </tbody>
-                        </table>
-                      </div>
-                      <div class="suite-matrix-foot text-xs text-subtle">
-                        提示：单击格子立即加入/移除；单击行头（如 <code>32K</code>）或列头（如 <code>C=8</code>）可一键整行/整列勾选。
+                      <div class="flex-row" style="gap:6px;">
+                        <button type="button" class="btn btn-sm" data-suite-sc-dup="${idx}" title="复制当前工况组">复制</button>
+                        <button type="button" class="btn btn-sm btn-danger-soft" data-suite-remove-scenario="${idx}">移除</button>
                       </div>
                     </div>
-                  ` : `
-                    <!-- 多维笛卡尔积批量生成器 -->
-                    <div class="suite-matrix-box" style="padding:12px 14px;display:flex;flex-direction:column;gap:10px;">
+                    <div class="form-grid-2" style="gap:12px;">
                       <div>
-                        <div class="text-xs fw-600" style="margin-bottom:5px;">1. 勾选输入长度（可多选 · 已选 ${(mb.inputs || []).length} 项）</div>
+                        <div class="text-xs text-muted" style="margin-bottom:4px;">input_tokens</div>
                         <div class="choice-pills choice-pills-sm">
-                          ${MATRIX_BUILDER_INPUTS.map((v) => {
-                            const on = (mb.inputs || []).includes(v);
-                            return `<button type="button" class="choice-pill font-mono ${on ? 'is-selected' : ''}" data-suite-mb-toggle="inputs:${v}">${formatTokShort(v)}</button>`;
-                          }).join('')}
+                          ${[128, 2048, 4096, 8192, 16384, 32768, 65536, 131072].map((v) => `
+                            <button type="button" class="choice-pill font-mono ${Number(sc.input_tokens) === v ? 'is-selected' : ''}" data-suite-sc-pick="${idx}:input_tokens:${v}">${formatTokShort(v)}</button>
+                          `).join('')}
                         </div>
                       </div>
                       <div>
-                        <div class="text-xs fw-600" style="margin-bottom:5px;">2. 勾选并发度（可多选 · 已选 ${(mb.concs || []).length} 项）</div>
+                        <div class="flex-between" style="margin-bottom:4px;gap:6px;">
+                          <span class="text-xs text-muted">concurrency（可多选 · 已选 <strong class="font-mono">${concs.length}</strong> 个）</span>
+                          <button type="button" class="choice-pill font-mono" style="height:22px;padding:0 7px;font-size:10.5px;" data-suite-sc-set-concs="${idx}:1,4,8,16" title="一键勾选 C=1,4,8,16 四个常用并发">常用 C1/4/8/16</button>
+                        </div>
                         <div class="choice-pills choice-pills-sm">
-                          ${MATRIX_GRID_CONCS.map((cVal) => {
-                            const on = (mb.concs || []).includes(cVal);
-                            return `<button type="button" class="choice-pill font-mono ${on ? 'is-selected' : ''}" data-suite-mb-toggle="concs:${cVal}">C=${cVal}</button>`;
-                          }).join('')}
-                        </div>
-                      </div>
-                      <div class="flex-between flex-wrap" style="gap:10px;">
-                        <div>
-                          <div class="text-xs fw-600" style="margin-bottom:5px;">3. 勾选前缀缓存命中率（可多选）</div>
-                          <div class="choice-pills choice-pills-sm">
-                            ${MATRIX_BUILDER_HITS.map(([hv, hl]) => {
-                              const on = (mb.hits || []).some((x) => Math.abs(x - hv) < 0.001);
-                              return `<button type="button" class="choice-pill ${on ? 'is-selected' : ''}" data-suite-mb-toggle="hits:${hv}">${hl}</button>`;
-                            }).join('')}
-                          </div>
-                        </div>
-                        <div>
-                          <div class="text-xs fw-600" style="margin-bottom:5px;">4. 统一输出长度 (output_tokens)</div>
-                          <div class="choice-pills choice-pills-sm">
-                            ${[128, 256, 512, 1024].map((ot) => `
-                              <button type="button" class="choice-pill font-mono ${Number(mb.output_tokens || 256) === ot ? 'is-selected' : ''}" data-suite-mb-out="${ot}">${ot}</button>
-                            `).join('')}
-                          </div>
-                        </div>
-                      </div>
-                      <div class="flex-between flex-wrap" style="gap:8px;padding-top:8px;border-top:1px solid var(--c-border-light);">
-                        <span class="text-xs font-mono text-muted">
-                          笛卡尔组合：${(mb.inputs || []).length} 长度 × ${(mb.concs || []).length} 并发 × ${(mb.hits || []).length} 命中率 = <strong>${cartTotal}</strong> 个（新增去重 <strong>${cartNewCount}</strong> 个）
-                        </span>
-                        <div class="flex-row flex-wrap" style="gap:6px;">
-                          <button type="button" class="btn btn-sm" ${cartNewCount === 0 ? 'disabled' : ''} data-suite-mb-generate="append">+ 批量追加 ${cartNewCount} 个组合</button>
-                          <button type="button" class="btn btn-sm" ${cartTotal === 0 ? 'disabled' : ''} data-suite-mb-generate="replace">覆盖生成全部 ${cartTotal} 个</button>
-                        </div>
-                      </div>
-                    </div>
-                  `}
-
-                  <!-- 紧凑已配场景明细表 -->
-                  ${scList.length === 0 ? `
-                    <div class="card-l3 text-xs text-muted" style="text-align:center;padding:16px;">
-                      暂未配置压测场景，点击上方 2D 网格格子或「一键组合包」即可批量添加。
-                    </div>
-                  ` : `
-                    <div class="table-scroll" style="border:1px solid var(--c-border-light);border-radius:var(--r-lg);">
-                      <table class="data-table suite-sc-table">
-                        <thead>
-                          <tr>
-                            <th style="width:36px;">#</th>
-                            <th>场景标题 / ID</th>
-                            <th class="col-num" style="width:68px;">输入</th>
-                            <th class="col-num" style="width:58px;">并发</th>
-                            <th class="col-num" style="width:74px;">APC</th>
-                            <th class="col-num" style="width:86px;">输出</th>
-                            <th style="width:58px;">JIT</th>
-                            <th class="col-actions" style="width:142px;">操作</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          ${scList.map((sc, idx) => {
-                            const hitPct = Math.round(Number(sc.prefix_hit_ratio || 0) * 100);
-                            const isExp = Number(mb.expandedIdx) === idx;
+                          ${[1, 2, 4, 8, 16, 32, 64].map((c) => {
+                            const picked = concs.includes(c);
                             return `
-                              <tr>
-                                <td class="font-mono text-xs text-subtle">${idx + 1}</td>
-                                <td>
-                                  <div class="text-xs fw-600 truncate" style="max-width:200px;" title="${escapeHtml(sc.title || buildSuiteScenarioTitle(sc))}">${escapeHtml(sc.title || buildSuiteScenarioTitle(sc))}</div>
-                                  <div class="font-mono text-xs text-subtle truncate" style="max-width:200px;">${escapeHtml(sc.scenario_id || '')}</div>
-                                </td>
-                                <td class="col-num font-mono text-xs fw-600">${formatTokShort(sc.input_tokens)}</td>
-                                <td class="col-num font-mono text-xs">C=${Number(sc.concurrency || 1)}</td>
-                                <td class="col-num font-mono text-xs">${hitPct > 0 ? `${hitPct}%` : '0% 冷'}</td>
-                                <td class="col-num">
-                                  <input class="input-field font-mono" style="width:68px;height:26px;padding:0 6px;font-size:12px;text-align:right;" type="number" min="1" value="${Number(sc.output_tokens || 256)}" data-suite-sc-field="${idx}:output_tokens" />
-                                </td>
-                                <td>
-                                  <button type="button" class="choice-pill ${sc.cold_jit_check ? 'is-selected' : ''}" style="height:24px;padding:0 7px;font-size:11px;" data-suite-sc-pick="${idx}:cold_jit_check:${sc.cold_jit_check ? '0' : '1'}">${sc.cold_jit_check ? '开' : '关'}</button>
-                                </td>
-                                <td class="col-actions">
-                                  <div class="row-actions">
-                                    <button type="button" class="btn btn-sm" data-suite-sc-expand="${idx}">${isExp ? '收起' : '微调'}</button>
-                                    <button type="button" class="btn btn-sm" data-suite-sc-dup="${idx}" title="复制当前场景">复制</button>
-                                    <button type="button" class="btn btn-sm btn-danger-soft" data-suite-remove-scenario="${idx}">删</button>
-                                  </div>
-                                </td>
-                              </tr>
-                              ${isExp ? `
-                                <tr>
-                                  <td colspan="8" style="background:var(--c-surface-tray);padding:10px 12px;">
-                                    <div class="flex-col" style="gap:8px;">
-                                      <div class="flex-row flex-wrap" style="gap:8px;">
-                                        <input class="input-field" style="max-width:220px;height:30px;font-size:12px;" type="text" value="${escapeHtml(sc.title || buildSuiteScenarioTitle(sc))}" placeholder="场景展示名称" data-suite-sc-field="${idx}:title" />
-                                        <input class="input-field font-mono" style="max-width:180px;height:30px;font-size:11.5px;" type="text" value="${escapeHtml(sc.scenario_id || '')}" placeholder="scenario_id" data-suite-sc-field="${idx}:scenario_id" />
-                                      </div>
-                                      <div class="form-grid-2" style="gap:8px;">
-                                        <div>
-                                          <div class="text-xs text-muted" style="margin-bottom:4px;">input_tokens</div>
-                                          <div class="choice-pills choice-pills-sm">
-                                            ${MATRIX_BUILDER_INPUTS.map((v) => `
-                                              <button type="button" class="choice-pill font-mono ${Number(sc.input_tokens) === v ? 'is-selected' : ''}" data-suite-sc-pick="${idx}:input_tokens:${v}">${formatTokShort(v)}</button>
-                                            `).join('')}
-                                          </div>
-                                        </div>
-                                        <div>
-                                          <div class="text-xs text-muted" style="margin-bottom:4px;">concurrency / APC</div>
-                                          <div class="choice-pills choice-pills-sm" style="margin-bottom:5px;">
-                                            ${MATRIX_GRID_CONCS.map((c) => `
-                                              <button type="button" class="choice-pill font-mono ${Number(sc.concurrency) === c ? 'is-selected' : ''}" data-suite-sc-pick="${idx}:concurrency:${c}">C=${c}</button>
-                                            `).join('')}
-                                          </div>
-                                          <div class="choice-pills choice-pills-sm">
-                                            ${MATRIX_BUILDER_HITS.map(([r, l]) => `
-                                              <button type="button" class="choice-pill ${Math.abs(Number(sc.prefix_hit_ratio || 0) - r) < 0.001 ? 'is-selected' : ''}" data-suite-sc-pick="${idx}:prefix_hit_ratio:${r}">${l}</button>
-                                            `).join('')}
-                                          </div>
-                                        </div>
-                                      </div>
-                                    </div>
-                                  </td>
-                                </tr>
-                              ` : ''}
+                              <button type="button" class="choice-pill font-mono ${picked ? 'is-selected' : ''}" aria-pressed="${picked}" data-suite-sc-toggle-conc="${idx}:${c}">${picked ? '✓ ' : ''}C=${c}</button>
                             `;
                           }).join('')}
-                        </tbody>
-                      </table>
+                        </div>
+                      </div>
                     </div>
-                  `}
+                    <div class="flex-between flex-wrap" style="gap:8px;">
+                      <div class="choice-pills choice-pills-sm">
+                        ${[[0, '0% 冷'], [0.5, '50%'], [0.75, '75%'], [0.9, '90% APC']].map(([r, l]) => `
+                          <button type="button" class="choice-pill ${Math.abs(Number(sc.prefix_hit_ratio || 0) - r) < 0.001 ? 'is-selected' : ''}" data-suite-sc-pick="${idx}:prefix_hit_ratio:${r}">${l}</button>
+                        `).join('')}
+                      </div>
+                      <div class="flex-row" style="gap:8px;align-items:center;">
+                        <span class="text-xs text-muted">输出 Tokens:</span>
+                        <input class="input-field font-mono" style="width:72px;height:30px;font-size:12px;" type="number" min="1" value="${Number(sc.output_tokens || 256)}" data-suite-sc-field="${idx}:output_tokens" />
+                        <button type="button" class="choice-pill ${sc.cold_jit_check ? 'is-selected' : ''}" style="height:30px;font-size:11px;" data-suite-sc-pick="${idx}:cold_jit_check:${sc.cold_jit_check ? '0' : '1'}">${sc.cold_jit_check ? '✓ ' : ''}JIT 校验</button>
+                      </div>
+                    </div>
+                  </div>
                 `;
-              })()}
+              }).join('')}
             </div>
           </div>
 
@@ -4266,7 +4067,7 @@ function renderSuiteFormSubpage(ctx) {
           <div class="eng-section-body flex-col" style="gap:12px;">
             ${kvGrid([
               { key: '正确性门控', val: `${(f.gates || []).length} 项`, mono: true },
-              { key: '压测场景', val: `${(f.scenarios || []).length} 个`, mono: true },
+              { key: '压测场景', val: `${(payload.scenarios || []).length} 个`, mono: true },
               { key: '最高上下文', val: maxIn ? formatTokShort(maxIn) : '—', mono: true },
               { key: '最高并发', val: maxC ? `C=${maxC}` : '—', mono: true },
             ], 2)}

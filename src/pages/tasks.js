@@ -633,10 +633,17 @@ export function resolveSafeCampaignXengineVersionId(camp, ctx) {
   return cvs.find((c) => c.is_default)?.id || cvs[0]?.id || '';
 }
 
+function isSubstantiveNegativeRound(r) {
+  if (!r) return false;
+  if (r.decision === 'reverted_dead_end') return true;
+  if (r.decision === 'rejected' && (Boolean(r.receipt_id) || Boolean((r.dead_end_reason || '').trim()))) return true;
+  return false;
+}
+
 export function getDefaultNegativeRefRoundIds(camp) {
   if (!camp) return [];
   return (camp.rounds || [])
-    .filter((r) => ['reverted_dead_end', 'rejected'].includes(r.decision))
+    .filter((r) => isSubstantiveNegativeRound(r))
     .map((r) => r.id);
 }
 
@@ -711,18 +718,43 @@ export function initTaskForm(ctx, opts = {}) {
     return suites[0]?.id || 'quick_smoke';
   })();
 
+  const autoEnableCoding = opts.enable_coding_agent !== undefined
+    ? Boolean(opts.enable_coding_agent)
+    : (mode === 'iteration_smoke' && Boolean(boundRound || boundCamp));
+  // If launching a new AI coding optimization from a round that already has a receipt,
+  // auto-target the next/planned round instead of inheriting the old round's ID & title.
+  const shouldAutoAdvanceRound = Boolean(boundCamp && boundRound && boundRound.receipt_id && autoEnableCoding && mode !== 'onboarding_baseline');
+  const effBoundRound = shouldAutoAdvanceRound ? null : boundRound;
+  const campRoundsAll = boundCamp ? (boundCamp.rounds || []) : [];
+  const nextAutoNo = campRoundsAll.reduce((mx, r) => Math.max(mx, Number(r.round_no || 0)), 0) + 1;
+  const plannedEmptyRd = campRoundsAll.find((r) => r.decision === 'planned' && !r.receipt_id);
+  const autoRoundLabel = plannedEmptyRd
+    ? `第 ${plannedEmptyRd.round_no} 轮优化`
+    : `第 ${nextAutoNo} 轮优化`;
+  const buildDefaultTaskName = () => {
+    const wName = defaultWeight?.name || '';
+    if (effBoundRound) {
+      const rTitle = String(effBoundRound.title || '').trim();
+      const hasModelPrefix = wName && rTitle.startsWith(wName);
+      const hasRoundPrefix = new RegExp(`第\\s*${effBoundRound.round_no}\\s*轮`).test(rTitle);
+      if (hasModelPrefix) return rTitle;
+      if (hasRoundPrefix) return wName ? `${wName} · ${rTitle}` : rTitle;
+      return wName ? `${wName} · 第 ${effBoundRound.round_no} 轮 ${rTitle}` : `第 ${effBoundRound.round_no} 轮 ${rTitle}`;
+    }
+    if (shouldAutoAdvanceRound) return wName ? `${wName} · ${autoRoundLabel}` : autoRoundLabel;
+    return wName ? `${wName} · ${modeCard.defaultNameSuffix}` : modeCard.defaultNameSuffix;
+  };
+
   return {
     campaign_id: boundCamp?.id || '',
-    round_id: boundRound?.id || '',
-    round_title: opts.round_title || boundRound?.title || '',
-    round_hypothesis: opts.round_hypothesis || boundRound?.hypothesis || '',
-    round_ladder_level: opts.round_ladder_level ?? boundRound?.ladder_level ?? (mode === 'onboarding_baseline' ? 'Baseline' : ''),
-    name: opts.name || (defaultWeight ? `${defaultWeight.name} · ${boundRound ? `第 ${boundRound.round_no} 轮 ${boundRound.title}` : modeCard.defaultNameSuffix}` : modeCard.defaultNameSuffix),
+    round_id: effBoundRound?.id || '',
+    round_title: opts.round_title || effBoundRound?.title || '',
+    round_hypothesis: opts.round_hypothesis || effBoundRound?.hypothesis || '',
+    round_ladder_level: opts.round_ladder_level ?? effBoundRound?.ladder_level ?? (mode === 'onboarding_baseline' ? 'Baseline' : ''),
+    name: opts.name || buildDefaultTaskName(),
     task_mode: mode,
     only_preflight: Boolean(opts.only_preflight),
-    enable_coding_agent: opts.enable_coding_agent !== undefined
-      ? Boolean(opts.enable_coding_agent)
-      : (mode === 'iteration_smoke' && Boolean(boundRound)),
+    enable_coding_agent: autoEnableCoding,
     agent_instruction: opts.agent_instruction || '',
     negative_reference_round_ids: Array.isArray(opts.negative_reference_round_ids)
       ? opts.negative_reference_round_ids
@@ -953,7 +985,7 @@ function renderCampaignOverview(ctx) {
   const recs = rf.recommendations || {};
   const competitors = camp.competitor_baselines || [];
   const rounds = camp.rounds || [];
-  const deadEnds = rounds.filter((r) => r.decision === 'reverted_dead_end' || r.decision === 'rejected');
+  const deadEnds = rounds.filter((r) => isSubstantiveNegativeRound(r));
 
   const hasBaseline = Boolean(camp.baseline_receipt_id);
   const nextRoundNo = rounds.length + 1;
@@ -2173,10 +2205,10 @@ function renderTaskCreateSubpage(ctx) {
     ? f.negative_reference_round_ids
     : getDefaultNegativeRefRoundIds(selCamp);
   const negEligibleRounds = selCamp
-    ? campRounds.filter((rd) => ['reverted_dead_end', 'rejected'].includes(rd.decision) || Boolean(rd.receipt_id))
+    ? campRounds.filter((rd) => isSubstantiveNegativeRound(rd) || Boolean(rd.receipt_id))
     : [];
   const defaultDeadEndRounds = selCamp
-    ? campRounds.filter((rd) => ['reverted_dead_end', 'rejected'].includes(rd.decision))
+    ? campRounds.filter((rd) => isSubstantiveNegativeRound(rd))
     : [];
   const selectedNegRounds = negEligibleRounds.filter((rd) => negRefIds.includes(rd.id));
   const evalithVers = cvs.filter((c) => c.component === 'evalith').map((v) => ({ value: v.id, label: v.name }));
@@ -3446,7 +3478,7 @@ function renderRoundFormSubpage(ctx) {
   const camp = (ctx.data.campaigns || []).find((c) => c.id === f.campaignId);
   const rf = camp?.roofline || {};
   const dec = rf.decodeRoofline || {};
-  const deadEnds = (camp?.rounds || []).filter((r) => r.decision === 'reverted_dead_end' || r.decision === 'rejected');
+  const deadEnds = (camp?.rounds || []).filter((r) => isSubstantiveNegativeRound(r));
 
   const ladders = [
     { value: 'L1', title: 'L1 配置与调度层', desc: '分钟级 · TP/DP 切分、Chunked Prefill、CUDA Graph、KV 配比' },

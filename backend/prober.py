@@ -8,9 +8,12 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shlex
+import signal
 import subprocess
 import time
+from pathlib import Path
 from typing import Any
 
 
@@ -69,7 +72,7 @@ def build_ssh_command(
 
 
 def _evict_ssh_control_socket(machine: dict[str, Any]) -> None:
-    """Terminate and remove a stale/half-open SSH ControlMaster mux socket so subsequent calls recover immediately."""
+    """Force-terminate and unlink a stale/half-open SSH ControlMaster mux socket so subsequent calls recover immediately."""
     if machine.get("connection_mode", "ssh") != "ssh":
         return
     host = (machine.get("ssh_host") or "").strip()
@@ -78,14 +81,49 @@ def _evict_ssh_control_socket(machine: dict[str, Any]) -> None:
     port = int(machine.get("ssh_port") or 22)
     user = (machine.get("ssh_user") or "").strip()
     target = f"{user}@{host}" if user else host
-    cmd = ["ssh", "-o", "ControlPath=/tmp/xf-ssh-%C", "-O", "exit"]
+    base_cmd = ["ssh", "-o", "ControlPath=/tmp/xf-ssh-%C"]
     if port != 22:
-        cmd += ["-p", str(port)]
-    cmd.append(target)
+        base_cmd += ["-p", str(port)]
+
+    # 1) Inspect mux PID & exact socket path before exit attempt
+    mux_pid: int | None = None
+    sock_path: str = ""
     try:
-        subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2)
+        chk = subprocess.run([*base_cmd, "-O", "check", target], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2)
+        m_pid = re.search(r"pid=(\d+)", f"{chk.stdout} {chk.stderr}")
+        if m_pid:
+            mux_pid = int(m_pid.group(1))
     except Exception:
         pass
+    try:
+        g_out = subprocess.run([*base_cmd, "-G", target], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2)
+        for ln in g_out.stdout.splitlines():
+            if ln.lower().startswith("controlpath "):
+                cand = ln.split(" ", 1)[1].strip()
+                if cand and cand != "none" and cand.startswith("/tmp/xf-ssh-"):
+                    sock_path = cand
+                break
+    except Exception:
+        pass
+
+    # 2) Ask ControlMaster to exit politely first
+    try:
+        subprocess.run([*base_cmd, "-O", "exit", target], stdin=subprocess.DEVNULL, capture_output=True, timeout=2)
+    except Exception:
+        pass
+
+    # 3) If mux PID is still stuck on a dead NAT socket, SIGKILL it and unlink the socket file
+    if mux_pid and mux_pid > 1:
+        try:
+            os.kill(mux_pid, 0)
+            os.kill(mux_pid, signal.SIGKILL)
+        except Exception:
+            pass
+    if sock_path and "%" not in sock_path:
+        try:
+            Path(sock_path).unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _run_remote_or_local(machine: dict[str, Any], remote_cmd: str, timeout_s: int = 20) -> tuple[bool, str, str]:

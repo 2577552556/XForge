@@ -3120,7 +3120,7 @@ async function dispatchClickAction(el) {
     ctx.ui.taskForm = f;
     const camp = (ctx.data.campaigns || []).find((c) => c.id === f.campaign_id);
     f.negative_reference_round_ids = camp
-      ? (camp.rounds || []).filter((r) => ['reverted_dead_end', 'rejected'].includes(r.decision)).map((r) => r.id)
+      ? (camp.rounds || []).filter((r) => r.decision === 'reverted_dead_end' || (r.decision === 'rejected' && (Boolean(r.receipt_id) || Boolean((r.dead_end_reason || '').trim())))).map((r) => r.id)
       : [];
     ctx.ui.formDirty = true;
     renderWithPreservation(() => renderPage());

@@ -6635,21 +6635,24 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
             if not ok_l2 and is_vram_conflict:
                 raise HTTPException(status_code=409, detail=err_l2)
 
+        eff_task_name = body.name.strip()
         if camp_id:
             camp_row = conn.execute("SELECT * FROM optimization_campaigns WHERE id = ?", (camp_id,)).fetchone()
             if camp_row:
                 camp = dict(camp_row)
                 is_coding_opt = bool(merged_launch.get("enable_coding_agent")) and body.task_mode not in ("onboarding_baseline", "baseline_capture", "deploy_preflight")
+                split_from_old_round_no: int | None = None
 
                 # Guard against overlapping a brand-new AI coding optimization onto a round that already produced a receipt
                 if round_id and is_coding_opt:
                     rd_chk = conn.execute(
-                        "SELECT id, receipt_id FROM campaign_rounds WHERE id = ? AND campaign_id = ?",
+                        "SELECT id, round_no, receipt_id FROM campaign_rounds WHERE id = ? AND campaign_id = ?",
                         (round_id, camp_id),
                     ).fetchone()
                     if rd_chk and (rd_chk["receipt_id"] or "").strip():
                         has_rcp = conn.execute("SELECT 1 FROM receipts WHERE id = ?", (rd_chk["receipt_id"],)).fetchone()
                         if has_rcp:
+                            split_from_old_round_no = int(rd_chk["round_no"] or 0)
                             round_id = ""
 
                 if not round_id:
@@ -6660,9 +6663,11 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                         FROM campaign_rounds r
                         WHERE r.campaign_id = ?
                           AND r.decision = 'planned'
-                          AND COALESCE(r.task_id, '') = ''
                           AND COALESCE(r.receipt_id, '') = ''
-                          AND NOT EXISTS (SELECT 1 FROM pipeline_tasks pt WHERE pt.round_id = r.id)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM pipeline_tasks pt
+                              WHERE pt.round_id = r.id AND pt.status IN ('queued', 'running', 'completed', 'awaiting_review')
+                          )
                         ORDER BY r.round_no ASC
                         LIMIT 1
                         """,
@@ -6670,11 +6675,15 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                     ).fetchone()
                     if empty_planned:
                         round_id = empty_planned["id"]
+                        new_rno = int(empty_planned["round_no"] or 1)
+                        raw_rt = "" if split_from_old_round_no else body.round_title.strip()
                         eff_title = (
-                            body.round_title.strip()
+                            raw_rt
                             or (empty_planned["title"] if empty_planned["title"] and not re.match(r"^第\s*\d+\s*轮优化$", empty_planned["title"].strip()) else "")
-                            or body.name.strip()
+                            or f"{w['name']} · 第 {new_rno} 轮优化"
                         )
+                        if split_from_old_round_no:
+                            eff_task_name = f"{w['name']} · 第 {new_rno} 轮优化"
                         eff_hyp = body.round_hypothesis.strip() or (empty_planned["hypothesis"] or "")
                         eff_lvl = body.round_ladder_level.strip() or (empty_planned["ladder_level"] or "")
                         conn.execute(
@@ -6688,6 +6697,7 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                     else:
                         round_id = _new_id("rnd")
                         max_no = conn.execute("SELECT COALESCE(MAX(round_no), 0) FROM campaign_rounds WHERE campaign_id = ?", (camp_id,)).fetchone()[0]
+                        new_rno = int(max_no) + 1
                         is_base_mode = body.task_mode in ("onboarding_baseline", "baseline_capture", "deploy_preflight")
                         ladder = body.round_ladder_level.strip() or ("Baseline" if is_base_mode else "")
                         type_by_lvl = {
@@ -6699,7 +6709,11 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                             "Day0": "day0_bringup",
                         }
                         r_type = type_by_lvl.get(ladder, "onboarding_baseline" if is_base_mode else "general")
-                        r_title = body.round_title.strip() or body.name.strip()
+                        if split_from_old_round_no:
+                            r_title = f"{w['name']} · 第 {new_rno} 轮优化"
+                            eff_task_name = r_title
+                        else:
+                            r_title = body.round_title.strip() or eff_task_name
                         conn.execute(
                             """
                             INSERT INTO campaign_rounds
@@ -6708,7 +6722,7 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)
                             """,
                             (
-                                round_id, camp_id, int(max_no) + 1, r_type, ladder, r_title,
+                                round_id, camp_id, new_rno, r_type, ladder, r_title,
                                 body.round_hypothesis.strip(), camp.get("evo_branch") or "",
                                 tid, now, now,
                             ),
@@ -6731,7 +6745,7 @@ def create_pipeline_task(body: PipelineTaskCreate) -> dict[str, Any]:
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', '已入队，准备启动', ?, ?)
             """,
             (
-                tid, body.name.strip(), body.task_mode, body.machine_id, eff_gpu_indices,
+                tid, eff_task_name, body.task_mode, body.machine_id, eff_gpu_indices,
                 body.weight_id, body.base_image_id or None,
                 body.xengine_version_id or None, body.evolith_version_id or None, body.evalith_version_id or None,
                 baseline_id, (body.suite_id or "quick_smoke").strip(),

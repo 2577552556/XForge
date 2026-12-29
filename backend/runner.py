@@ -473,6 +473,15 @@ def _sync_campaign_after_task(
                     if not receipt_id and rd_row and (rd_row["receipt_id"] or "").strip():
                         ex_rcp = conn.execute("SELECT 1 FROM receipts WHERE id = ?", (rd_row["receipt_id"],)).fetchone()
                         decision = "kept" if ex_rcp else "rejected"
+                    elif not receipt_id:
+                        # If a brand-new round failed on pure infra/SSH before any AI run or receipt, keep it `planned`
+                        has_any_day0 = bool(
+                            conn.execute(
+                                "SELECT 1 FROM day0_runs WHERE task_id IN (SELECT id FROM pipeline_tasks WHERE round_id = ?) LIMIT 1",
+                                (round_id,),
+                            ).fetchone()
+                        )
+                        decision = "rejected" if has_any_day0 else "planned"
                     else:
                         decision = "rejected"
                 elif task.get("task_mode") in ("onboarding_baseline", "baseline_capture") and gates_passed is True:
@@ -1080,12 +1089,19 @@ def _execute_task(task_id: str, cancel_ev: threading.Event) -> None:
         ok_w, out_w, err_w = _run_remote_or_local(
             machine,
             f"test -f {shlex.quote(weight['path'] + '/config.json')} && echo OK",
-            timeout_s=10,
+            timeout_s=15,
         )
         if not ok_w or "OK" not in out_w:
-            err = f"目标机未找到模型配置文件：{weight['path']}/config.json（{err_w}）"
-            _append_log(task_id, f"ERROR: {err}")
-            _finish_task(task_id, "failed", "权重路径缺失", err)
+            ssh_err_markers = ("超时", "Connection", "Broken pipe", "mux", "ControlSocket", "refused", "Permission denied", "Could not resolve", "No route", "SSH")
+            if err_w and any(mk in err_w for mk in ssh_err_markers):
+                err = f"连接目标机 {machine.get('name') or machine.get('id')} 校验模型权重时 SSH 通信异常：{err_w}（模型文件本身未必缺失，请重试或检查节点网络连通性）"
+                _append_log(task_id, f"ERROR: {err}")
+                _finish_task(task_id, "failed", "目标机 SSH 连接超时", err)
+            else:
+                detail_seg = f"（{err_w}）" if err_w else ""
+                err = f"目标机未找到模型配置文件：{weight['path']}/config.json{detail_seg}"
+                _append_log(task_id, f"ERROR: {err}")
+                _finish_task(task_id, "failed", "权重路径缺失", err)
             return
         _append_log(task_id, f"模型权重校验通过：{weight['path']}")
 

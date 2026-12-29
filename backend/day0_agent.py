@@ -599,7 +599,10 @@ def build_campaign_negative_memory_block(
                 SELECT id, round_no, ladder_level, title, hypothesis, decision, dead_end_reason, receipt_id, metrics_snapshot_json
                 FROM campaign_rounds
                 WHERE campaign_id = ?
-                  AND decision IN ('reverted_dead_end', 'rejected')
+                  AND (
+                    decision = 'reverted_dead_end'
+                    OR (decision = 'rejected' AND (COALESCE(receipt_id, '') != '' OR COALESCE(dead_end_reason, '') != ''))
+                  )
                 ORDER BY round_no ASC, created_at ASC
                 """,
                 (cid,),

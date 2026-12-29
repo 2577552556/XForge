@@ -4769,6 +4769,12 @@ document.addEventListener('input', (e) => {
       if (field === 'title' || field === 'scenario_id') sc[field] = t.value;
       else if (field === 'arrival_rate_rps') sc[field] = t.value === '' ? null : Number(t.value);
       else sc[field] = Number(t.value) || 0;
+      if (field === 'input_tokens' && sc.input_tokens > 0) {
+        sc._orig_by_conc = {};
+        const concs = normalizeScenarioConcurrencies(sc);
+        sc.title = concs.length === 1 ? buildSuiteScenarioTitle(sc, concs[0]) : '';
+        sc.scenario_id = concs.length === 1 ? `sc_${Number(idxStr) + 1}_${sc.input_tokens}_c${concs[0]}` : '';
+      }
       ctx.ui.formDirty = true;
       renderWithPreservation(() => renderPage());
     }

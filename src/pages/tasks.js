@@ -3412,15 +3412,18 @@ const EVALITH_GATE_TEMPLATES = [
   { case_id: 'misaligned_concurrent_apc', kind: 'misaligned_concurrent_apc', label: '错位并发 APC 隔离校验', desc: '并发请求共享不同偏移前缀，防 KV 串台', prompt: '', expected_substring: '519283', target_tokens: 6000, min_cached_tokens: 2048, max_tokens: 512 },
 ];
 
-const SCENARIO_QUICK_PRESETS = [
-  { id: '2k_c1_c8', label: '+ 2K 冷 (C1/C8)', input_tokens: 2048, output_tokens: 256, prefix_hit_ratio: 0.0, concurrencies: [1, 8], weight: 1.0, cold_jit_check: false },
-  { id: '8k_c1_c8_c16', label: '+ 8K 冷 (C1/C8/C16)', input_tokens: 8192, output_tokens: 512, prefix_hit_ratio: 0.0, concurrencies: [1, 8, 16], weight: 1.5, cold_jit_check: true },
-  { id: '32k_apc90', label: '+ 32K / 90% APC (C1/C4)', input_tokens: 32768, output_tokens: 512, prefix_hit_ratio: 0.9, concurrencies: [1, 4], weight: 2.0, cold_jit_check: false },
-  { id: '64k_apc90', label: '+ 64K / 90% APC (C1/C4)', input_tokens: 65536, output_tokens: 512, prefix_hit_ratio: 0.9, concurrencies: [1, 4], weight: 2.0, cold_jit_check: false },
-  { id: '128k_apc90', label: '+ 128K / 90% APC (C1/C4)', input_tokens: 131072, output_tokens: 512, prefix_hit_ratio: 0.9, concurrencies: [1, 4], weight: 2.0, cold_jit_check: false },
-  { id: 'short_high_c', label: '+ 128 高并发 (C1/C16/C32)', input_tokens: 128, output_tokens: 256, prefix_hit_ratio: 0.0, concurrencies: [1, 16, 32], weight: 1.5, cold_jit_check: false },
-  { id: 'blank', label: '+ 自定义工况组', input_tokens: 4096, output_tokens: 256, prefix_hit_ratio: 0.0, concurrencies: [1], weight: 1.0, cold_jit_check: false },
-];
+const SUITE_INPUT_LENGTHS = [128, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
+
+const SCENARIO_QUICK_PRESETS = SUITE_INPUT_LENGTHS.map((tok) => ({
+  id: `in_${tok}`,
+  label: `+ ${tok >= 1024 && tok % 1024 === 0 ? `${tok / 1024}K` : tok}`,
+  input_tokens: tok,
+  output_tokens: 256,
+  prefix_hit_ratio: 0.0,
+  concurrencies: [1],
+  weight: tok >= 32768 ? 1.5 : 1.0,
+  cold_jit_check: false,
+}));
 
 function formatTokShort(n) {
   const v = Number(n) || 0;
@@ -3960,10 +3963,13 @@ function renderSuiteFormSubpage(ctx) {
               <span class="form-section-sub">每组锁定输入长度与命中率，右侧 concurrency 支持多选自动展开为多条评测场景</span>
             </div>
             <div class="eng-section-body flex-col" style="gap:12px;">
-              <div class="choice-pills choice-pills-sm">
-                ${SCENARIO_QUICK_PRESETS.map((p) => `
-                  <button type="button" class="choice-pill" data-suite-add-scenario="${escapeHtml(p.id)}">${escapeHtml(p.label)}</button>
-                `).join('')}
+              <div class="flex-row flex-wrap" style="gap:6px;align-items:center;">
+                <span class="text-xs text-muted" style="flex-shrink:0;">添加输入长度：</span>
+                <div class="choice-pills choice-pills-sm">
+                  ${SCENARIO_QUICK_PRESETS.map((p) => `
+                    <button type="button" class="choice-pill font-mono" data-suite-add-scenario="${escapeHtml(p.id)}">${escapeHtml(p.label)}</button>
+                  `).join('')}
+                </div>
               </div>
 
               ${(f.scenarios || []).map((sc, idx) => {
@@ -3994,9 +4000,15 @@ function renderSuiteFormSubpage(ctx) {
                     </div>
                     <div class="form-grid-2" style="gap:12px;">
                       <div>
-                        <div class="text-xs text-muted" style="margin-bottom:4px;">input_tokens</div>
+                        <div class="flex-between" style="margin-bottom:4px;gap:6px;">
+                          <span class="text-xs text-muted">input_tokens</span>
+                          <label class="flex-row text-xs text-subtle" style="gap:4px;align-items:center;">
+                            <span>自定义</span>
+                            <input class="input-field font-mono" style="width:76px;height:22px;padding:0 6px;font-size:11px;text-align:right;" type="number" min="1" value="${Number(sc.input_tokens || 2048)}" data-focus-key="suite:sc-in:${idx}" data-suite-sc-field="${idx}:input_tokens" />
+                          </label>
+                        </div>
                         <div class="choice-pills choice-pills-sm">
-                          ${[128, 2048, 4096, 8192, 16384, 32768, 65536, 131072].map((v) => `
+                          ${SUITE_INPUT_LENGTHS.map((v) => `
                             <button type="button" class="choice-pill font-mono ${Number(sc.input_tokens) === v ? 'is-selected' : ''}" data-suite-sc-pick="${idx}:input_tokens:${v}">${formatTokShort(v)}</button>
                           `).join('')}
                         </div>

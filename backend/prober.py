@@ -14,8 +14,17 @@ import time
 from typing import Any
 
 
-def build_ssh_command(machine: dict[str, Any], remote_cmd: str) -> tuple[list[str], dict[str, str], str]:
-    """Build SSH/local subprocess argv + env with ControlMaster multiplexing to avoid MaxStartups drops."""
+def build_ssh_command(
+    machine: dict[str, Any],
+    remote_cmd: str,
+    *,
+    disable_stdin: bool = False,
+) -> tuple[list[str], dict[str, str], str]:
+    """Build SSH/local subprocess argv + env with ControlMaster multiplexing to avoid MaxStartups drops.
+
+    Keep `disable_stdin=False` by default so callers streaming tar/archive bytes via `subprocess.run(..., input=...)`
+    work properly; `_run_remote_or_local` sets `disable_stdin=True` and `stdin=DEVNULL`.
+    """
     mode = machine.get("connection_mode", "ssh")
     env = os.environ.copy()
     if mode == "local":
@@ -33,7 +42,7 @@ def build_ssh_command(machine: dict[str, Any], remote_cmd: str) -> tuple[list[st
     target = f"{user}@{host}" if user else host
     ssh_cmd = [
         "ssh",
-        "-n",
+        *(["-n"] if disable_stdin else []),
         "-o", "ConnectTimeout=8",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ControlMaster=auto",
@@ -58,7 +67,7 @@ def build_ssh_command(machine: dict[str, Any], remote_cmd: str) -> tuple[list[st
 
 
 def _run_remote_or_local(machine: dict[str, Any], remote_cmd: str, timeout_s: int = 20) -> tuple[bool, str, str]:
-    cmd, env, build_err = build_ssh_command(machine, remote_cmd)
+    cmd, env, build_err = build_ssh_command(machine, remote_cmd, disable_stdin=True)
     if build_err:
         return False, "", build_err
 

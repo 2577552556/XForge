@@ -2362,7 +2362,7 @@ function renderTaskCreateSubpage(ctx) {
                             : (isReg ? 'border-color:var(--c-error-border);color:var(--c-error-ink);' : '');
                           return `
                             <button type="button" class="choice-pill ${picked ? 'is-selected' : ''}" data-toggle-neg-ref="${escapeHtml(rd.id)}" style="${styleAttr}">
-                              <span>${picked ? '✓ ' : ''}第 ${rd.round_no} 轮${isReg ? ' [退化·已退回]' : ' [历史参考]'}${reasonBit}${mBit ? ` · ${mBit}` : ''}${gBit ? ` (${gBit})` : ''}</span>
+                              <span>第 ${rd.round_no} 轮${isReg ? ' [退化·已退回]' : ' [历史参考]'}${reasonBit}${mBit ? ` · ${mBit}` : ''}${gBit ? ` (${gBit})` : ''}</span>
                             </button>
                           `;
                         }).join('')}
@@ -4258,7 +4258,7 @@ function renderSuiteFormSubpage(ctx) {
                           ${[1, 2, 4, 8, 16, 32, 64].map((c) => {
                             const picked = concs.includes(c);
                             return `
-                              <button type="button" class="choice-pill font-mono ${picked ? 'is-selected' : ''}" aria-pressed="${picked}" data-suite-sc-toggle-conc="${idx}:${c}">${picked ? '✓ ' : ''}C=${c}</button>
+                              <button type="button" class="choice-pill font-mono ${picked ? 'is-selected' : ''}" aria-pressed="${picked}" data-suite-sc-toggle-conc="${idx}:${c}">C=${c}</button>
                             `;
                           }).join('')}
                         </div>
@@ -4274,7 +4274,7 @@ function renderSuiteFormSubpage(ctx) {
                           ${allHitOptions.map(([r, l]) => {
                             const picked = hits.some((h) => Math.abs(h - r) < 0.001);
                             return `
-                              <button type="button" class="choice-pill ${picked ? 'is-selected' : ''}" aria-pressed="${picked}" data-suite-sc-toggle-hit="${idx}:${r}">${picked ? '✓ ' : ''}${l}</button>
+                              <button type="button" class="choice-pill ${picked ? 'is-selected' : ''}" aria-pressed="${picked}" data-suite-sc-toggle-hit="${idx}:${r}">${l}</button>
                             `;
                           }).join('')}
                         </div>
@@ -4282,7 +4282,7 @@ function renderSuiteFormSubpage(ctx) {
                       <div class="flex-row" style="gap:8px;align-items:center;">
                         <span class="text-xs text-muted">输出 Tokens:</span>
                         <input class="input-field font-mono" style="width:72px;height:30px;font-size:12px;" type="number" min="1" value="${Number(sc.output_tokens || 256)}" data-suite-sc-field="${idx}:output_tokens" />
-                        <button type="button" class="choice-pill ${sc.cold_jit_check ? 'is-selected' : ''}" style="height:30px;font-size:11px;" data-suite-sc-pick="${idx}:cold_jit_check:${sc.cold_jit_check ? '0' : '1'}">${sc.cold_jit_check ? '✓ ' : ''}JIT 校验</button>
+                        <button type="button" class="choice-pill ${sc.cold_jit_check ? 'is-selected' : ''}" style="height:30px;font-size:11px;" aria-pressed="${Boolean(sc.cold_jit_check)}" data-suite-sc-pick="${idx}:cold_jit_check:${sc.cold_jit_check ? '0' : '1'}">JIT 校验</button>
                       </div>
                     </div>
                   </div>

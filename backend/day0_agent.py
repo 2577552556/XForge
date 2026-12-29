@@ -407,7 +407,7 @@ def _format_negative_round_metrics(
     camp_row: dict[str, Any],
 ) -> tuple[str, str]:
     """Return (metrics_comparison_line, regression_diagnostic_note) for a negative-sample round."""
-    from .roofline import extract_receipt_metrics
+    from .campaigns import extract_receipt_metrics
 
     rcp_id = (rd.get("receipt_id") or "").strip()
     rcp_row = conn.execute("SELECT * FROM receipts WHERE id = ?", (rcp_id,)).fetchone() if rcp_id else None

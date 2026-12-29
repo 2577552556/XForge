@@ -2803,7 +2803,11 @@ async function dispatchClickAction(el) {
       + (cleanOffload.shared_storage.enabled ? (cleanOffload.shared_storage.quota_gb || 0) : 0);
     const primaryExtType = cleanOffload.shared_storage.enabled
       ? cleanOffload.shared_storage.vendor
-      : (cleanOffload.cpu_ram.enabled || cleanOffload.local_disk.enabled ? 'dram_nvme' : 'none');
+      : (cleanOffload.cpu_ram.enabled && cleanOffload.local_disk.enabled
+        ? 'dram_nvme'
+        : (cleanOffload.local_disk.enabled
+          ? 'local_disk'
+          : (cleanOffload.cpu_ram.enabled ? 'cpu_ram' : 'none')));
     const primaryExtPath = cleanOffload.shared_storage.enabled
       ? cleanOffload.shared_storage.path
       : (cleanOffload.local_disk.enabled ? cleanOffload.local_disk.path : '');

@@ -444,26 +444,34 @@ def _validate_external_kv_cache_guardrail(
     ocfg = offload_config if isinstance(offload_config, dict) else {}
 
     dram_types = {"dram", "cpu_ram", "host_dram", "ram", "memory", "cpu"}
-    dram_quota_gb = ext_gb if (ext_type in dram_types and ext_gb > 0) else 0.0
-    cpu_c = ocfg.get("cpu_ram") if isinstance(ocfg.get("cpu_ram"), dict) else {}
-    if cpu_c.get("enabled") and cpu_c.get("quota_gb") is not None:
-        try:
-            dram_quota_gb = max(dram_quota_gb, float(cpu_c["quota_gb"]))
-        except (TypeError, ValueError):
-            pass
+    has_structured_offload = any(isinstance(ocfg.get(k), dict) for k in ("cpu_ram", "local_disk", "shared_storage"))
 
+    dram_quota_gb = 0.0
     disk_checks: list[tuple[str, float]] = []
-    if ext_type not in ("none", "") and ext_type not in dram_types and ext_gb > 0:
-        disk_checks.append((ext_path, ext_gb))
-    for tier_key in ("local_disk", "shared_storage"):
-        tc = ocfg.get(tier_key) if isinstance(ocfg.get(tier_key), dict) else {}
-        if tc.get("enabled") and tc.get("quota_gb") is not None:
+
+    if has_structured_offload:
+        # Authoritative per-tier validation: DRAM quota is checked ONLY against host RAM,
+        # and disk quota is checked ONLY when local_disk or shared_storage is explicitly enabled.
+        cpu_c = ocfg.get("cpu_ram") if isinstance(ocfg.get("cpu_ram"), dict) else {}
+        if cpu_c.get("enabled") and cpu_c.get("quota_gb") is not None:
             try:
-                q_gb = float(tc["quota_gb"])
-                if q_gb > 0:
-                    disk_checks.append((str(tc.get("path") or ext_path).strip(), q_gb))
+                dram_quota_gb = max(0.0, float(cpu_c["quota_gb"]))
             except (TypeError, ValueError):
                 pass
+        for tier_key in ("local_disk", "shared_storage"):
+            tc = ocfg.get(tier_key) if isinstance(ocfg.get(tier_key), dict) else {}
+            if tc.get("enabled") and tc.get("quota_gb") is not None:
+                try:
+                    q_gb = float(tc["quota_gb"])
+                    if q_gb > 0:
+                        disk_checks.append((str(tc.get("path") or ext_path).strip(), q_gb))
+                except (TypeError, ValueError):
+                    pass
+    else:
+        if ext_type in dram_types and ext_gb > 0:
+            dram_quota_gb = ext_gb
+        elif ext_type not in ("none", "") and ext_gb > 0:
+            disk_checks.append((ext_path, ext_gb))
 
     if dram_quota_gb <= 0 and not disk_checks:
         return

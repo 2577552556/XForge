@@ -40,6 +40,7 @@ import {
   initTaskForm,
   MODE_CARDS,
   normalizeScenarioConcurrencies,
+  normalizeScenarioPrefixRatios,
   renderCampaignActiveSlot,
   renderTasks,
   SCENARIO_QUICK_PRESETS,
@@ -3988,14 +3989,17 @@ async function dispatchClickAction(el) {
     const scList = ctx.ui.suiteForm.scenarios || [];
     const src = scList[idx];
     if (src) {
+      const hits = normalizeScenarioPrefixRatios(src);
       const concs = normalizeScenarioConcurrencies(src);
       const copy = {
         ...src,
+        prefix_hit_ratios: [...hits],
+        prefix_hit_ratio: hits[0],
         concurrencies: [...concs],
         concurrency: concs[0],
         scenario_id: '',
         title: '',
-        _orig_by_conc: {},
+        _orig_by_pair: {},
       };
       scList.splice(idx + 1, 0, copy);
       ctx.ui.suiteForm.scenarios = scList;
@@ -4024,10 +4028,13 @@ async function dispatchClickAction(el) {
       }
       sc.concurrencies = cur;
       sc.concurrency = cur[0];
-      if (cur.length === 1) {
-        const orig = (sc._orig_by_conc || {})[cur[0]];
-        sc.title = orig?.title || buildSuiteScenarioTitle(sc, cur[0]);
-        sc.scenario_id = orig?.scenario_id || `sc_${idx + 1}_${sc.input_tokens}_c${cur[0]}`;
+      const hits = normalizeScenarioPrefixRatios(sc);
+      if (cur.length === 1 && hits.length === 1) {
+        const pairKey = `${Math.round(hits[0] * 100)}:${cur[0]}`;
+        const orig = (sc._orig_by_pair || {})[pairKey] || (sc._orig_by_conc || {})[cur[0]];
+        sc.title = orig?.title || buildSuiteScenarioTitle(sc, cur[0], hits[0]);
+        const hitPct = Math.round(hits[0] * 100);
+        sc.scenario_id = orig?.scenario_id || `sc_${idx + 1}_${sc.input_tokens}_${hitPct > 0 ? `${hitPct}apc` : '0pct'}_c${cur[0]}`;
       }
       ctx.ui.formDirty = true;
       renderWithPreservation(() => renderPage());
@@ -4048,23 +4055,73 @@ async function dispatchClickAction(el) {
     }
     return true;
   }
+  if (ds.suiteScToggleHit && ctx.ui.suiteForm) {
+    const [idxStr, hStr] = ds.suiteScToggleHit.split(':');
+    const idx = Number(idxStr);
+    const hVal = Math.min(1, Math.max(0, Math.round((Number(hStr) || 0) * 100) / 100));
+    const sc = (ctx.ui.suiteForm.scenarios || [])[idx];
+    if (sc && !Number.isNaN(hVal)) {
+      const cur = normalizeScenarioPrefixRatios(sc);
+      const pos = cur.findIndex((x) => Math.abs(x - hVal) < 0.001);
+      if (pos >= 0) {
+        if (cur.length <= 1) {
+          showToast('每组至少保留 1 个命中率，如需删除请点击右上角「移除」', 'warning');
+          return true;
+        }
+        cur.splice(pos, 1);
+      } else {
+        cur.push(hVal);
+        cur.sort((a, b) => a - b);
+      }
+      sc.prefix_hit_ratios = cur;
+      sc.prefix_hit_ratio = cur[0];
+      const concs = normalizeScenarioConcurrencies(sc);
+      if (cur.length === 1 && concs.length === 1) {
+        const pairKey = `${Math.round(cur[0] * 100)}:${concs[0]}`;
+        const orig = (sc._orig_by_pair || {})[pairKey];
+        sc.title = orig?.title || buildSuiteScenarioTitle(sc, concs[0], cur[0]);
+        const hitPct = Math.round(cur[0] * 100);
+        sc.scenario_id = orig?.scenario_id || `sc_${idx + 1}_${sc.input_tokens}_${hitPct > 0 ? `${hitPct}apc` : '0pct'}_c${concs[0]}`;
+      }
+      ctx.ui.formDirty = true;
+      renderWithPreservation(() => renderPage());
+    }
+    return true;
+  }
+  if (ds.suiteScSetHits && ctx.ui.suiteForm) {
+    const [idxStr, listStr] = ds.suiteScSetHits.split(':');
+    const idx = Number(idxStr);
+    const sc = (ctx.ui.suiteForm.scenarios || [])[idx];
+    const next = (listStr || '').split(',').map((x) => Math.min(1, Math.max(0, Math.round((Number(x) || 0) * 100) / 100))).filter((n) => !Number.isNaN(n));
+    if (sc && next.length) {
+      const uniq = Array.from(new Set(next)).sort((a, b) => a - b);
+      sc.prefix_hit_ratios = uniq;
+      sc.prefix_hit_ratio = uniq[0];
+      ctx.ui.formDirty = true;
+      renderWithPreservation(() => renderPage());
+    }
+    return true;
+  }
   if (ds.suiteAddScenario && ctx.ui.suiteForm) {
     const preset = SCENARIO_QUICK_PRESETS.find((p) => p.id === ds.suiteAddScenario) || SCENARIO_QUICK_PRESETS[0];
     const scList = ctx.ui.suiteForm.scenarios || [];
     const nextIdx = scList.length + 1;
+    const hits = normalizeScenarioPrefixRatios(preset);
     const concs = normalizeScenarioConcurrencies(preset);
+    const single = hits.length === 1 && concs.length === 1;
     const item = {
-      scenario_id: concs.length === 1 ? `sc_${nextIdx}_${preset.input_tokens}_c${concs[0]}` : '',
+      scenario_id: single ? `sc_${nextIdx}_${preset.input_tokens}_0pct_c${concs[0]}` : '',
       input_tokens: preset.input_tokens,
       output_tokens: preset.output_tokens,
-      prefix_hit_ratio: preset.prefix_hit_ratio,
+      prefix_hit_ratio: hits[0],
+      prefix_hit_ratios: [...hits],
       concurrency: concs[0],
       concurrencies: [...concs],
       weight: preset.weight,
       cold_jit_check: preset.cold_jit_check,
-      _orig_by_conc: {},
+      _orig_by_pair: {},
     };
-    item.title = concs.length === 1 ? buildSuiteScenarioTitle(item, concs[0]) : '';
+    item.title = single ? buildSuiteScenarioTitle(item, concs[0], hits[0]) : '';
     scList.push(item);
     ctx.ui.suiteForm.scenarios = scList;
     ctx.ui.formDirty = true;

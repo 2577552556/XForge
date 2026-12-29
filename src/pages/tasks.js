@@ -3593,6 +3593,7 @@ const SCENARIO_QUICK_PRESETS = SUITE_INPUT_LENGTHS.map((tok) => ({
   input_tokens: tok,
   output_tokens: 256,
   prefix_hit_ratio: 0.0,
+  prefix_hit_ratios: [0.0],
   concurrencies: [1],
   weight: tok >= 32768 ? 1.5 : 1.0,
   cold_jit_check: false,
@@ -3613,55 +3614,78 @@ export function normalizeScenarioConcurrencies(sc) {
   return uniq.length ? uniq : [1];
 }
 
-export function buildSuiteScenarioTitle(sc, concOverride = null) {
-  const hitPct = Math.round((Number(sc.prefix_hit_ratio) || 0) * 100);
+export function normalizeScenarioPrefixRatios(sc) {
+  const raw = Array.isArray(sc?.prefix_hit_ratios) && sc.prefix_hit_ratios.length
+    ? sc.prefix_hit_ratios
+    : [Number(sc?.prefix_hit_ratio ?? 0)];
+  const cleaned = raw
+    .map((x) => Math.min(1, Math.max(0, Math.round((Number(x) || 0) * 100) / 100)))
+    .filter((n) => !Number.isNaN(n));
+  const uniq = Array.from(new Set(cleaned)).sort((a, b) => a - b);
+  return uniq.length ? uniq : [0];
+}
+
+export function buildSuiteScenarioTitle(sc, concOverride = null, hitOverride = null) {
+  const hitVal = hitOverride != null ? Number(hitOverride) : normalizeScenarioPrefixRatios(sc)[0];
+  const hitPct = Math.round((Number(hitVal) || 0) * 100);
   const cVal = concOverride != null ? Number(concOverride) : normalizeScenarioConcurrencies(sc)[0];
   return `${formatTokShort(sc.input_tokens)} / ${hitPct}%${hitPct > 0 ? ' APC' : ''} / C${cVal}`;
 }
 
 function buildScenarioGroupSummaryTitle(sc) {
-  const hitPct = Math.round((Number(sc.prefix_hit_ratio) || 0) * 100);
+  const hits = normalizeScenarioPrefixRatios(sc);
   const concs = normalizeScenarioConcurrencies(sc);
+  const hitText = hits.map((h) => {
+    const pct = Math.round(h * 100);
+    return `${pct}%${pct > 0 ? ' APC' : ''}`;
+  }).join(', ');
   const cText = concs.map((c) => `C${c}`).join(', ');
-  return `${formatTokShort(sc.input_tokens)} / ${hitPct}%${hitPct > 0 ? ' APC' : ''} · ${cText}`;
+  return `${formatTokShort(sc.input_tokens)} / ${hits.length > 1 ? `[${hitText}]` : hitText} · ${cText}`;
 }
 
-function buildScenarioIdForConc(sc, conc, groupIdx) {
+function buildScenarioIdForConc(sc, conc, groupIdx, hitOverride = null) {
   const tokSlug = formatTokShort(sc.input_tokens).toLowerCase();
-  const hitPct = Math.round((Number(sc.prefix_hit_ratio) || 0) * 100);
+  const hitVal = hitOverride != null ? Number(hitOverride) : normalizeScenarioPrefixRatios(sc)[0];
+  const hitPct = Math.round((Number(hitVal) || 0) * 100);
   const hitSlug = hitPct > 0 ? `${hitPct}apc` : '0pct';
   return `sc_${groupIdx + 1}_${tokSlug}_${hitSlug}_c${conc}`;
 }
 
 function groupFlatScenarios(flatList) {
-  const groups = [];
+  // Pass 1: group same (input_tokens, output_tokens, prefix_hit_ratio) across concurrencies
+  const pass1 = [];
   const byKey = new Map();
   for (const raw of (flatList || [])) {
     const inTok = Number(raw.input_tokens || 2048);
     const outTok = Number(raw.output_tokens || 256);
-    const hit = Number(raw.prefix_hit_ratio || 0);
+    const hits = normalizeScenarioPrefixRatios(raw);
     const concs = normalizeScenarioConcurrencies(raw);
-    const key = `${inTok}:${outTok}:${Math.round(hit * 100)}`;
+    const hitKey = hits.map((h) => Math.round(h * 100)).join(',');
+    const key = `${inTok}:${outTok}:${hitKey}`;
     if (byKey.has(key)) {
       const grp = byKey.get(key);
       concs.forEach((c) => {
         if (!grp.concurrencies.includes(c)) grp.concurrencies.push(c);
-        if (raw.scenario_id) grp._orig_by_conc[c] = { scenario_id: raw.scenario_id, title: raw.title || '' };
+        hits.forEach((h) => {
+          const pk = `${Math.round(h * 100)}:${c}`;
+          if (raw.scenario_id) grp._orig_by_pair[pk] = { scenario_id: raw.scenario_id, title: raw.title || '' };
+        });
       });
       grp.concurrencies.sort((a, b) => a - b);
       grp.concurrency = grp.concurrencies[0];
       if (raw.cold_jit_check) grp.cold_jit_check = true;
     } else {
-      const origMap = {};
-      if (concs.length === 1 && raw.scenario_id) {
-        origMap[concs[0]] = { scenario_id: raw.scenario_id, title: raw.title || '' };
+      const origPair = {};
+      if (hits.length === 1 && concs.length === 1 && raw.scenario_id) {
+        origPair[`${Math.round(hits[0] * 100)}:${concs[0]}`] = { scenario_id: raw.scenario_id, title: raw.title || '' };
       }
       const grp = {
         scenario_id: raw.scenario_id || '',
         title: raw.title || '',
         input_tokens: inTok,
         output_tokens: outTok,
-        prefix_hit_ratio: hit,
+        prefix_hit_ratio: hits[0],
+        prefix_hit_ratios: [...hits],
         concurrency: concs[0],
         concurrencies: [...concs],
         weight: Number(raw.weight || 1.0),
@@ -3669,13 +3693,32 @@ function groupFlatScenarios(flatList) {
         ...(raw.num_requests ? { num_requests: Number(raw.num_requests) } : {}),
         ...(raw.arrival_rate_rps ? { arrival_rate_rps: Number(raw.arrival_rate_rps) } : {}),
         ignore_eos: raw.ignore_eos !== false,
-        _orig_by_conc: origMap,
+        _orig_by_pair: origPair,
       };
       byKey.set(key, grp);
-      groups.push(grp);
+      pass1.push(grp);
     }
   }
-  return groups;
+
+  // Pass 2: losslessly merge groups with identical (input_tokens, output_tokens, cold_jit_check, concurrencies) across prefix_hit_ratios
+  const merged = [];
+  const byMergeKey = new Map();
+  for (const grp of pass1) {
+    const mKey = `${grp.input_tokens}:${grp.output_tokens}:${grp.cold_jit_check ? 1 : 0}:${grp.concurrencies.join(',')}`;
+    if (byMergeKey.has(mKey)) {
+      const tgt = byMergeKey.get(mKey);
+      grp.prefix_hit_ratios.forEach((h) => {
+        if (!tgt.prefix_hit_ratios.includes(h)) tgt.prefix_hit_ratios.push(h);
+      });
+      tgt.prefix_hit_ratios.sort((a, b) => a - b);
+      tgt.prefix_hit_ratio = tgt.prefix_hit_ratios[0];
+      Object.assign(tgt._orig_by_pair, grp._orig_by_pair || {});
+    } else {
+      byMergeKey.set(mKey, grp);
+      merged.push(grp);
+    }
+  }
+  return merged;
 }
 
 export function initSuiteForm(ctx, opts = {}) {
@@ -3802,34 +3845,39 @@ export function buildSuiteSpecPayload(f) {
   const expandedScenarios = [];
   const usedIds = new Set();
   (f.scenarios || []).forEach((s, grpIdx) => {
+    const hits = normalizeScenarioPrefixRatios(s);
     const concs = normalizeScenarioConcurrencies(s);
-    const single = concs.length === 1;
-    concs.forEach((cVal) => {
-      const orig = (s._orig_by_conc || {})[cVal];
-      let sid = (single && (s.scenario_id || '').trim())
-        || (orig?.scenario_id || '').trim()
-        || buildScenarioIdForConc(s, cVal, grpIdx);
-      if (usedIds.has(sid)) {
-        let suffix = 2;
-        while (usedIds.has(`${sid}_${suffix}`)) suffix += 1;
-        sid = `${sid}_${suffix}`;
-      }
-      usedIds.add(sid);
-      const title = (single && (s.title || '').trim())
-        || (orig?.title || '').trim()
-        || buildSuiteScenarioTitle(s, cVal);
-      expandedScenarios.push({
-        scenario_id: sid,
-        title,
-        input_tokens: Number(s.input_tokens || 2048),
-        output_tokens: Number(s.output_tokens || 256),
-        prefix_hit_ratio: Number(s.prefix_hit_ratio || 0),
-        concurrency: Number(cVal),
-        ...(s.num_requests ? { num_requests: Number(s.num_requests) } : {}),
-        ...(s.arrival_rate_rps ? { arrival_rate_rps: Number(s.arrival_rate_rps) } : {}),
-        weight: Number(s.weight || 1.0),
-        cold_jit_check: Boolean(s.cold_jit_check),
-        ignore_eos: s.ignore_eos !== false,
+    const single = hits.length === 1 && concs.length === 1;
+    hits.forEach((hitVal) => {
+      const hitPct = Math.round(hitVal * 100);
+      concs.forEach((cVal) => {
+        const pairKey = `${hitPct}:${cVal}`;
+        const orig = (s._orig_by_pair || {})[pairKey] || (hits.length === 1 ? (s._orig_by_conc || {})[cVal] : null);
+        let sid = (single && (s.scenario_id || '').trim())
+          || (orig?.scenario_id || '').trim()
+          || buildScenarioIdForConc(s, cVal, grpIdx, hitVal);
+        if (usedIds.has(sid)) {
+          let suffix = 2;
+          while (usedIds.has(`${sid}_${suffix}`)) suffix += 1;
+          sid = `${sid}_${suffix}`;
+        }
+        usedIds.add(sid);
+        const title = (single && (s.title || '').trim())
+          || (orig?.title || '').trim()
+          || buildSuiteScenarioTitle(s, cVal, hitVal);
+        expandedScenarios.push({
+          scenario_id: sid,
+          title,
+          input_tokens: Number(s.input_tokens || 2048),
+          output_tokens: Number(s.output_tokens || 256),
+          prefix_hit_ratio: Number(hitVal),
+          concurrency: Number(cVal),
+          ...(s.num_requests ? { num_requests: Number(s.num_requests) } : {}),
+          ...(s.arrival_rate_rps ? { arrival_rate_rps: Number(s.arrival_rate_rps) } : {}),
+          weight: Number(s.weight || 1.0),
+          cold_jit_check: Boolean(s.cold_jit_check),
+          ignore_eos: s.ignore_eos !== false,
+        });
       });
     });
   });
@@ -4133,7 +4181,7 @@ function renderSuiteFormSubpage(ctx) {
               <div class="form-section-title">
                 <span class="form-section-num">3</span> 性能压测场景矩阵（<span class="font-mono">${(f.scenarios || []).length}</span> 组 · 共 <span class="font-mono">${(payload.scenarios || []).length}</span> 个场景）
               </div>
-              <span class="form-section-sub">每组锁定输入长度与命中率，右侧 concurrency 支持多选自动展开为多条评测场景</span>
+              <span class="form-section-sub">每组锁定输入长度，concurrency 与 prefix_hit_ratio 均支持多选自动展开为笛卡尔积评测场景</span>
             </div>
             <div class="eng-section-body flex-col" style="gap:12px;">
               <div class="flex-row flex-wrap" style="gap:6px;align-items:center;">
@@ -4146,12 +4194,27 @@ function renderSuiteFormSubpage(ctx) {
               </div>
 
               ${(f.scenarios || []).map((sc, idx) => {
+                const hits = normalizeScenarioPrefixRatios(sc);
                 const concs = normalizeScenarioConcurrencies(sc);
-                const isMulti = concs.length > 1;
+                const totalCombos = hits.length * concs.length;
+                const isMulti = totalCombos > 1;
                 const tokSlug = formatTokShort(sc.input_tokens).toLowerCase();
-                const hitPct = Math.round(Number(sc.prefix_hit_ratio || 0) * 100);
-                const hitSlug = hitPct > 0 ? `${hitPct}apc` : '0pct';
-                const idPreview = `sc_${idx + 1}_${tokSlug}_${hitSlug}_c{${concs.join(',')}}`;
+                const hitSlugs = hits.map((h) => {
+                  const p = Math.round(h * 100);
+                  return p > 0 ? `${p}apc` : '0pct';
+                });
+                const hitSlugPreview = hitSlugs.length > 1 ? `{${hitSlugs.join(',')}}` : hitSlugs[0];
+                const concSlugPreview = concs.length > 1 ? `{${concs.join(',')}}` : String(concs[0]);
+                const idPreview = `sc_${idx + 1}_${tokSlug}_${hitSlugPreview}_c${concSlugPreview}`;
+                const comboBadgeText = hits.length > 1 && concs.length > 1
+                  ? `${hits.length} 命中率 × ${concs.length} 并发 = ${totalCombos} 场景`
+                  : (hits.length > 1 ? `× ${hits.length} 个命中率场景` : `× ${concs.length} 个并发场景`);
+                const baseHitOptions = [[0, '0% 冷'], [0.5, '50%'], [0.75, '75%'], [0.9, '90% APC']];
+                const extraHits = hits.filter((h) => !baseHitOptions.some(([r]) => Math.abs(r - h) < 0.001));
+                const allHitOptions = [
+                  ...baseHitOptions,
+                  ...extraHits.map((h) => [h, `${Math.round(h * 100)}%${h > 0 ? ' APC' : ''}`]),
+                ].sort((a, b) => a[0] - b[0]);
                 return `
                   <div class="eng-soft-block flex-col" style="gap:9px;">
                     <div class="flex-between flex-wrap" style="gap:8px;">
@@ -4159,11 +4222,11 @@ function renderSuiteFormSubpage(ctx) {
                         <span class="font-mono text-xs text-subtle">#${idx + 1}</span>
                         ${isMulti ? `
                           <strong class="text-xs font-mono">${escapeHtml(buildScenarioGroupSummaryTitle(sc))}</strong>
-                          ${statusTag(`× ${concs.length} 个并发场景`, 'info', false)}
+                          ${statusTag(comboBadgeText, 'info', false)}
                           <span class="font-mono text-xs text-subtle truncate" title="${escapeHtml(idPreview)}">${escapeHtml(idPreview)}</span>
                         ` : `
-                          <input class="input-field" style="max-width:220px;height:32px;font-size:12.5px;" type="text" value="${escapeHtml(sc.title || buildSuiteScenarioTitle(sc, concs[0]))}" data-suite-sc-field="${idx}:title" />
-                          <input class="input-field font-mono" style="max-width:170px;height:32px;font-size:11.5px;" type="text" value="${escapeHtml(sc.scenario_id || buildScenarioIdForConc(sc, concs[0], idx))}" data-suite-sc-field="${idx}:scenario_id" />
+                          <input class="input-field" style="max-width:220px;height:32px;font-size:12.5px;" type="text" value="${escapeHtml(sc.title || buildSuiteScenarioTitle(sc, concs[0], hits[0]))}" data-suite-sc-field="${idx}:title" />
+                          <input class="input-field font-mono" style="max-width:170px;height:32px;font-size:11.5px;" type="text" value="${escapeHtml(sc.scenario_id || buildScenarioIdForConc(sc, concs[0], idx, hits[0]))}" data-suite-sc-field="${idx}:scenario_id" />
                         `}
                       </div>
                       <div class="flex-row" style="gap:6px;">
@@ -4201,11 +4264,20 @@ function renderSuiteFormSubpage(ctx) {
                         </div>
                       </div>
                     </div>
-                    <div class="flex-between flex-wrap" style="gap:8px;">
-                      <div class="choice-pills choice-pills-sm">
-                        ${[[0, '0% 冷'], [0.5, '50%'], [0.75, '75%'], [0.9, '90% APC']].map(([r, l]) => `
-                          <button type="button" class="choice-pill ${Math.abs(Number(sc.prefix_hit_ratio || 0) - r) < 0.001 ? 'is-selected' : ''}" data-suite-sc-pick="${idx}:prefix_hit_ratio:${r}">${l}</button>
-                        `).join('')}
+                    <div class="flex-between flex-wrap" style="gap:8px;align-items:flex-end;">
+                      <div>
+                        <div class="flex-row" style="margin-bottom:4px;gap:8px;align-items:center;">
+                          <span class="text-xs text-muted">prefix_hit_ratio（可多选 · 已选 <strong class="font-mono">${hits.length}</strong> 个）</span>
+                          <button type="button" class="choice-pill font-mono" style="height:22px;padding:0 7px;font-size:10.5px;" data-suite-sc-set-hits="${idx}:0,0.9" title="一键勾选 0% 冷启动 + 90% APC 热命中对比">冷热 0%/90%</button>
+                        </div>
+                        <div class="choice-pills choice-pills-sm">
+                          ${allHitOptions.map(([r, l]) => {
+                            const picked = hits.some((h) => Math.abs(h - r) < 0.001);
+                            return `
+                              <button type="button" class="choice-pill ${picked ? 'is-selected' : ''}" aria-pressed="${picked}" data-suite-sc-toggle-hit="${idx}:${r}">${picked ? '✓ ' : ''}${l}</button>
+                            `;
+                          }).join('')}
+                        </div>
                       </div>
                       <div class="flex-row" style="gap:8px;align-items:center;">
                         <span class="text-xs text-muted">输出 Tokens:</span>

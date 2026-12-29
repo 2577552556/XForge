@@ -36,22 +36,34 @@ from .db import REPO_ROOT, get_conn, utc_now
 from .prober import _run_remote_or_local
 
 
-def detect_opencode_binary() -> dict[str, Any]:
+_OPENCODE_DETECT_CACHE: dict[str, Any] = {"ts": 0.0, "val": None}
+
+
+def detect_opencode_binary(force: bool = False) -> dict[str, Any]:
+    now_m = time.monotonic()
+    cached = _OPENCODE_DETECT_CACHE.get("val")
+    if not force and cached is not None and (now_m - float(_OPENCODE_DETECT_CACHE.get("ts") or 0.0)) < 120.0:
+        return dict(cached)
     candidates = [
         shutil.which("opencode"),
         "/usr/local/lib/nodejs/node-v22.21.0-linux-x64/bin/opencode",
         "/usr/local/bin/opencode",
         str(Path.home() / ".opencode" / "bin" / "opencode"),
     ]
+    res = {"available": False, "path": "", "version": ""}
     for c in candidates:
         if c and Path(c).is_file():
             try:
                 p = subprocess.run([c, "--version"], capture_output=True, text=True, timeout=5)
                 ver = (p.stdout or p.stderr or "").strip().splitlines()[0] if (p.stdout or p.stderr) else ""
-                return {"available": True, "path": c, "version": ver}
+                res = {"available": True, "path": c, "version": ver}
+                break
             except Exception:
-                return {"available": True, "path": c, "version": ""}
-    return {"available": False, "path": "", "version": ""}
+                res = {"available": True, "path": c, "version": ""}
+                break
+    _OPENCODE_DETECT_CACHE["ts"] = now_m
+    _OPENCODE_DETECT_CACHE["val"] = res
+    return dict(res)
 
 
 def _truncate(text: str, limit: int = 3000) -> str:

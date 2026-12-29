@@ -43,12 +43,14 @@ def build_ssh_command(
     ssh_cmd = [
         "ssh",
         *(["-n"] if disable_stdin else []),
-        "-o", "ConnectTimeout=8",
+        "-o", "ConnectTimeout=5",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ControlMaster=auto",
         "-o", "ControlPath=/tmp/xf-ssh-%C",
-        "-o", "ControlPersist=120",
-        "-o", "ServerAliveInterval=30",
+        "-o", "ControlPersist=600",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=2",
+        "-o", "TCPKeepAlive=yes",
     ]
     if port != 22:
         ssh_cmd += ["-p", str(port)]
@@ -66,12 +68,40 @@ def build_ssh_command(
     return [*ssh_cmd, target, remote_cmd], env, ""
 
 
+def _evict_ssh_control_socket(machine: dict[str, Any]) -> None:
+    """Terminate and remove a stale/half-open SSH ControlMaster mux socket so subsequent calls recover immediately."""
+    if machine.get("connection_mode", "ssh") != "ssh":
+        return
+    host = (machine.get("ssh_host") or "").strip()
+    if not host:
+        return
+    port = int(machine.get("ssh_port") or 22)
+    user = (machine.get("ssh_user") or "").strip()
+    target = f"{user}@{host}" if user else host
+    cmd = ["ssh", "-o", "ControlPath=/tmp/xf-ssh-%C", "-O", "exit"]
+    if port != 22:
+        cmd += ["-p", str(port)]
+    cmd.append(target)
+    try:
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=2)
+    except Exception:
+        pass
+
+
 def _run_remote_or_local(machine: dict[str, Any], remote_cmd: str, timeout_s: int = 20) -> tuple[bool, str, str]:
     cmd, env, build_err = build_ssh_command(machine, remote_cmd, disable_stdin=True)
     if build_err:
         return False, "", build_err
 
-    transient_markers = ("kex_exchange_identification", "Connection reset by peer", "Connection closed by")
+    transient_markers = (
+        "kex_exchange_identification",
+        "Connection reset by peer",
+        "Connection closed by",
+        "ControlSocket",
+        "mux_client",
+        "Broken pipe",
+    )
+    evicted_once = False
     for attempt in range(3):
         try:
             proc = subprocess.run(
@@ -86,10 +116,16 @@ def _run_remote_or_local(machine: dict[str, Any], remote_cmd: str, timeout_s: in
                 return True, proc.stdout.strip(), proc.stderr.strip()
             err = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
             if attempt < 2 and any(m in err for m in transient_markers):
-                time.sleep(1.5 * (attempt + 1))
+                _evict_ssh_control_socket(machine)
+                time.sleep(0.25 * (attempt + 1))
                 continue
             return False, proc.stdout.strip(), err
         except subprocess.TimeoutExpired:
+            # A hung/half-open ControlMaster mux is the #1 cause of 15s hangs; evict once and retry cleanly
+            if not evicted_once and machine.get("connection_mode", "ssh") == "ssh" and timeout_s >= 6:
+                evicted_once = True
+                _evict_ssh_control_socket(machine)
+                continue
             return False, "", f"执行超时（>{timeout_s}s）"
         except FileNotFoundError as exc:
             return False, "", f"缺少命令依赖：{exc}"
@@ -99,7 +135,7 @@ def _run_remote_or_local(machine: dict[str, Any], remote_cmd: str, timeout_s: in
 
 
 MACHINE_PROBE_PY = r'''
-import json, os, platform, shutil, subprocess
+import ctypes, json, os, platform, shutil, subprocess
 
 def run(cmd):
     try:
@@ -114,6 +150,7 @@ info = {
     "cpuCount": os.cpu_count(),
     "memTotalGiB": None,
     "memAvailableGiB": None,
+    "safeDramQuotaGiB": None,
     "mounts": [],
     "acceleratorTool": None,
     "driverVersion": None,
@@ -129,7 +166,9 @@ try:
                 info["memTotalGiB"] = round(kb / 1024 / 1024, 1)
             elif line.startswith("MemAvailable:"):
                 kb = int(line.split()[1])
-                info["memAvailableGiB"] = round(kb / 1024 / 1024, 1)
+                ma = kb / 1024 / 1024
+                info["memAvailableGiB"] = round(ma, 1)
+                info["safeDramQuotaGiB"] = round(max(0.0, ma * 0.70), 1)
 except Exception:
     pass
 
@@ -137,29 +176,126 @@ try:
     ok_df, out_df = run(["df", "-B1", "-PT"])
     if ok_df and out_df:
         skip_fs = {"tmpfs", "devtmpfs", "squashfs", "overlay", "proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "hugetlbfs", "debugfs", "tracefs", "fusectl", "configfs", "autofs", "ramfs", "nsfs"}
+        net_fs = {"yrfs", "yrcloudfile", "nfs", "nfs4", "lustre", "gpfs", "ceph", "glusterfs", "cifs", "smb3", "fuse.yrfs", "fuse.sshfs", "beegfs", "juicefs"}
+        mounts = []
         for ln in out_df.splitlines()[1:]:
             parts = ln.split()
             if len(parts) < 7:
                 continue
             dev, fstype, tot_s, used_s, avail_s, pct_s = parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
             mp = " ".join(parts[6:])
-            if fstype.lower() in skip_fs or mp.startswith(("/boot", "/snap", "/run", "/sys", "/proc", "/dev")):
+            fs_low = fstype.lower()
+            if fs_low in skip_fs or mp.startswith(("/boot", "/snap", "/run", "/sys", "/proc", "/dev")):
                 continue
             tot_b, used_b, avail_b = int(tot_s), int(used_s), int(avail_s)
             if tot_b < 5 * (1024 ** 3):
                 continue
-            info["mounts"].append({
+            total_gib = round(tot_b / (1024 ** 3), 1)
+            used_gib = round(used_b / (1024 ** 3), 1)
+            avail_gib = round(avail_b / (1024 ** 3), 1)
+            safe_by_total = max(0.0, total_gib * 0.85 - used_gib)
+            safe_quota_gib = round(min(avail_gib * 0.85, safe_by_total), 1)
+            is_yr = ("yrfs" in fs_low) or ("yrcloud" in mp.lower()) or ("yanrong" in mp.lower()) or ("yrfs" in dev.lower())
+            is_net = is_yr or (fs_low in net_fs) or (":" in dev and not dev.startswith("/dev/"))
+            is_nvme = "nvme" in dev.lower()
+            mounts.append({
                 "mountpoint": mp,
                 "fstype": fstype,
-                "totalGiB": round(tot_b / (1024 ** 3), 1),
-                "usedGiB": round(used_b / (1024 ** 3), 1),
-                "availGiB": round(avail_b / (1024 ** 3), 1),
+                "device": dev,
+                "totalGiB": total_gib,
+                "usedGiB": used_gib,
+                "availGiB": avail_gib,
+                "safeQuotaGiB": safe_quota_gib,
                 "usedPct": pct_s,
+                "isYanrong": is_yr,
+                "isNetworkFs": is_net,
+                "isNvme": is_nvme,
             })
+        seen_mp = {}
+        for m in mounts:
+            seen_mp[m["mountpoint"]] = m
+        info["mounts"] = sorted(seen_mp.values(), key=lambda x: (0 if x["isYanrong"] else 1, -x["availGiB"]))[:16]
 except Exception:
     pass
 
-if shutil.which("nvidia-smi"):
+def _proc_name(pid):
+    try:
+        with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="ignore") as f:
+            nm = f.read().strip()
+            if nm:
+                return nm
+    except Exception:
+        pass
+    return f"pid:{pid}"
+
+def _probe_nvml_fast():
+    lib = ctypes.CDLL("libnvidia-ml.so.1")
+    if lib.nvmlInit_v2() != 0:
+        return False
+    try:
+        cnt = ctypes.c_uint(0)
+        if lib.nvmlDeviceGetCount_v2(ctypes.byref(cnt)) != 0 or cnt.value == 0:
+            return False
+        drv = ctypes.create_string_buffer(80)
+        if lib.nvmlSystemGetDriverVersion(drv, 80) == 0:
+            info["driverVersion"] = drv.value.decode("utf-8", "replace")
+
+        class _Mem(ctypes.Structure):
+            _fields_ = [("total", ctypes.c_ulonglong), ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+        class _Util(ctypes.Structure):
+            _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+        class _Proc(ctypes.Structure):
+            _fields_ = [("pid", ctypes.c_uint), ("usedGpuMemory", ctypes.c_ulonglong), ("gpuInstanceId", ctypes.c_uint), ("computeInstanceId", ctypes.c_uint)]
+
+        get_procs = getattr(lib, "nvmlDeviceGetComputeRunningProcesses_v3", None) or getattr(lib, "nvmlDeviceGetComputeRunningProcesses_v2", None)
+        info["acceleratorTool"] = "nvidia-smi"
+        for i in range(cnt.value):
+            h = ctypes.c_void_p()
+            if lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(h)) != 0:
+                continue
+            name = ctypes.create_string_buffer(96)
+            lib.nvmlDeviceGetName(h, name, 96)
+            mem = _Mem()
+            lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(mem))
+            util = _Util()
+            u_ok = lib.nvmlDeviceGetUtilizationRates(h, ctypes.byref(util)) == 0
+            temp = ctypes.c_uint(0)
+            t_ok = lib.nvmlDeviceGetTemperature(h, 0, ctypes.byref(temp)) == 0
+            info["gpus"].append({
+                "index": i,
+                "name": name.value.decode("utf-8", "replace"),
+                "memTotalMiB": int(mem.total // (1024 * 1024)),
+                "memUsedMiB": int(mem.used // (1024 * 1024)),
+                "memFreeMiB": int(mem.free // (1024 * 1024)),
+                "tempC": int(temp.value) if t_ok else None,
+                "utilPct": int(util.gpu) if u_ok else None,
+            })
+            if get_procs and len(info["processes"]) < 20:
+                pc = ctypes.c_uint(32)
+                parr = (_Proc * 32)()
+                if get_procs(h, ctypes.byref(pc), parr) == 0 and pc.value > 0:
+                    for k in range(min(pc.value, 32)):
+                        pid = int(parr[k].pid)
+                        used_mib = int(parr[k].usedGpuMemory // (1024 * 1024)) if parr[k].usedGpuMemory < (1 << 60) else 0
+                        info["processes"].append({
+                            "pid": str(pid),
+                            "name": _proc_name(pid),
+                            "usedMemMiB": str(used_mib),
+                        })
+        return len(info["gpus"]) > 0
+    finally:
+        try:
+            lib.nvmlShutdown()
+        except Exception:
+            pass
+
+nvml_ok = False
+try:
+    nvml_ok = _probe_nvml_fast()
+except Exception:
+    nvml_ok = False
+
+if not nvml_ok and shutil.which("nvidia-smi"):
     info["acceleratorTool"] = "nvidia-smi"
     ok, out = run([
         "nvidia-smi",
@@ -180,31 +316,33 @@ if shutil.which("nvidia-smi"):
                     "tempC": int(float(parts[5])) if parts[5] not in ("N/A", "[N/A]") else None,
                     "utilPct": int(float(parts[6])) if parts[6] not in ("N/A", "[N/A]") else None,
                 })
-    ok_p, out_p = run([
-        "nvidia-smi",
-        "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
-        "--format=csv,noheader,nounits",
-    ])
-    if ok_p and out_p:
-        for line in out_p.splitlines()[:20]:
-            parts = [x.strip() for x in line.split(",")]
-            if len(parts) >= 4:
-                info["processes"].append({
-                    "pid": parts[1],
-                    "name": parts[2],
-                    "usedMemMiB": parts[3],
-                })
-elif shutil.which("npu-smi"):
+    # Skip expensive 2nd nvidia-smi call when all GPUs are completely idle (< 600 MiB used)
+    if any(g.get("memUsedMiB", 0) >= 600 for g in info["gpus"]):
+        ok_p, out_p = run([
+            "nvidia-smi",
+            "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        if ok_p and out_p:
+            for line in out_p.splitlines()[:20]:
+                parts = [x.strip() for x in line.split(",")]
+                if len(parts) >= 4:
+                    info["processes"].append({
+                        "pid": parts[1],
+                        "name": parts[2],
+                        "usedMemMiB": parts[3],
+                    })
+elif not nvml_ok and shutil.which("npu-smi"):
     info["acceleratorTool"] = "npu-smi"
     ok, out = run(["npu-smi", "info", "-l"])
     if ok:
         info["rawSummary"] = out[:1200]
-elif shutil.which("hy-smi"):
+elif not nvml_ok and shutil.which("hy-smi"):
     info["acceleratorTool"] = "hy-smi"
     ok, out = run(["hy-smi", "--showproductname"])
     if ok:
         info["rawSummary"] = out[:1200]
-elif shutil.which("ppu-smi"):
+elif not nvml_ok and shutil.which("ppu-smi"):
     info["acceleratorTool"] = "ppu-smi"
     ok, out = run(["ppu-smi", "-L"])
     if ok:
@@ -264,6 +402,18 @@ dtype_raw = (text_cfg or {}).get("torch_dtype") or (cfg or {}).get("torch_dtype"
 quant_method = None
 if isinstance(quant_cfg, dict):
     quant_method = quant_cfg.get("quant_method") or quant_cfg.get("quant_algo") or quant_cfg.get("format")
+    # Compact oversized ignore/module lists (e.g. ModelOpt 2000+ layer lists = 66KB)
+    compact_q = {}
+    for qk, qv in quant_cfg.items():
+        if isinstance(qv, list) and len(qv) > 16:
+            compact_q[qk] = qv[:8]
+            compact_q[f"_{qk}Count"] = len(qv)
+        elif isinstance(qv, dict) and len(qv) > 32:
+            compact_q[qk] = {k2: qv[k2] for k2 in list(qv.keys())[:12]}
+            compact_q[f"_{qk}Count"] = len(qv)
+        else:
+            compact_q[qk] = qv
+    quant_cfg = compact_q
 
 # Detect multimodal & attention structure
 has_vision = bool(isinstance(cfg, dict) and (cfg.get("vision_config") or cfg.get("visual") or "VL" in " ".join(cfg.get("architectures") or [])))

@@ -414,7 +414,11 @@ export function renderTaskWorkspace(ctx) {
           ` : `<span class="text-xs text-muted">暂无 Agent 生成或修改的源码文件。</span>`}
           ${activeRun ? `<button type="button" class="btn btn-sm" data-download-day0-diff="${escapeHtml(activeRun.id)}">${icon('download', 13)} 下载诊断 .diff</button>` : ''}
         </div>
-        ${selectedFile ? codeBlock({ title: `${selectedFile.path}${activeRun?.apply_dir ? ` · ${activeRun.apply_dir}` : ''}`, lang: 'python', content: selectedFile.content }) : ''}
+        ${selectedFile ? codeBlock({
+          title: `${selectedFile.path}${activeRun?.apply_dir ? ` · ${activeRun.apply_dir}` : ''}`,
+          lang: 'python',
+          content: selectedFile.content_omitted && !selectedFile.content ? '# 正在按需加载完整源码…' : (selectedFile.content || ''),
+        }) : ''}
       </div>
     `;
   } else if (wsTab === 'report') {

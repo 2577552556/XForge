@@ -1951,7 +1951,7 @@ def _finalize_tool_use_run(run_id: str, run_d: dict[str, Any], res: dict[str, An
     )
 
 
-def row_to_day0_run(row) -> dict[str, Any]:
+def row_to_day0_run(row, *, compact: bool = False) -> dict[str, Any]:
     d = dict(row)
     try:
         raw_files = json.loads(d.pop("generated_files_json", "[]") or "[]")
@@ -1959,14 +1959,35 @@ def row_to_day0_run(row) -> dict[str, Any]:
         for item in raw_files:
             if isinstance(item, dict) and item.get("path"):
                 norm_p = Path(str(item["path"]).lstrip("/")).as_posix()
-                seen_paths[norm_p] = {**item, "path": norm_p}
+                if compact:
+                    content_str = str(item.get("content") or "")
+                    seen_paths[norm_p] = {
+                        "path": norm_p,
+                        "action": item.get("action") or "write",
+                        "summary": item.get("summary") or "",
+                        "size_bytes": len(content_str.encode("utf-8")) if content_str else int(item.get("size_bytes") or 0),
+                        "lines": content_str.count("\n") + 1 if content_str else int(item.get("lines") or 0),
+                        "content_omitted": bool(content_str),
+                    }
+                else:
+                    seen_paths[norm_p] = {**item, "path": norm_p}
         d["generated_files"] = list(seen_paths.values())
     except Exception:
         d["generated_files"] = []
-    try:
-        d["agent_trace"] = json.loads(d.pop("agent_trace_json", "[]") or "[]")
-    except Exception:
+    raw_trace = d.pop("agent_trace_json", "[]") or "[]"
+    if compact:
         d["agent_trace"] = []
+        if isinstance(d.get("raw_response"), str) and len(d["raw_response"]) > 800:
+            d["raw_response"] = d["raw_response"][:800] + "\n... [详情请进入工作台按需加载]"
+        if isinstance(d.get("user_prompt"), str) and len(d["user_prompt"]) > 1600:
+            d["user_prompt"] = d["user_prompt"][:1600] + "\n... [详情请进入工作台按需加载]"
+        if isinstance(d.get("system_prompt"), str) and len(d["system_prompt"]) > 800:
+            d["system_prompt"] = d["system_prompt"][:800] + "\n... [详情请进入工作台按需加载]"
+    else:
+        try:
+            d["agent_trace"] = json.loads(raw_trace)
+        except Exception:
+            d["agent_trace"] = []
     try:
         d["runtime_config"] = merge_runtime_config(d.pop("runtime_config_json", "{}") or "{}")
     except Exception:

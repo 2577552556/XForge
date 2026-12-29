@@ -1058,6 +1058,38 @@ function triggerFileDownload(filename, content, mime = 'text/plain;charset=utf-8
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function patchEntityInData(collectionKey, item) {
+  if (!item || !item.id || !ctx.data) return;
+  const arr = Array.isArray(ctx.data[collectionKey]) ? [...ctx.data[collectionKey]] : [];
+  const idx = arr.findIndex((x) => x && x.id === item.id);
+  if (idx >= 0) arr[idx] = { ...arr[idx], ...item };
+  else arr.unshift(item);
+  ctx.data[collectionKey] = arr;
+}
+
+const _day0DetailLoading = new Set();
+function ensureActiveDay0RunDetail(runIdOpt = '') {
+  let rid = runIdOpt || ctx.ui.activeDay0RunId || '';
+  if (!rid && ctx.ui.activeTaskId) {
+    const runs = (ctx.data.day0Runs || []).filter((r) => r.task_id === ctx.ui.activeTaskId);
+    rid = runs[0]?.id || '';
+  }
+  if (!rid || _day0DetailLoading.has(rid)) return;
+  const runObj = (ctx.data.day0Runs || []).find((r) => r.id === rid);
+  if (!runObj) return;
+  const needsLoad = (runObj.generated_files || []).some((gf) => gf && gf.content_omitted && !gf.content);
+  if (!needsLoad) return;
+  _day0DetailLoading.add(rid);
+  api.getDay0Run(rid).then((fullRun) => {
+    if (fullRun && fullRun.id) {
+      patchEntityInData('day0Runs', fullRun);
+      renderWithPreservation(() => renderPage());
+    }
+  }).catch(() => {}).finally(() => {
+    _day0DetailLoading.delete(rid);
+  });
+}
+
 async function reloadBootstrap(silent = false) {
   try {
     ctx.data = await api.bootstrap();
@@ -1660,9 +1692,25 @@ async function dispatchClickAction(el) {
     renderWithPreservation(() => { renderPage(); if (ctx.ui.drawer) renderOverlays(ctx); });
     const res = await api.probeMachine(id);
     ctx.ui.busyKey = null;
-    await reloadBootstrap(true);
+    if (res.machine) {
+      patchEntityInData('machines', res.machine);
+      if (res.ok && res.machine.last_probe) {
+        const lp = res.machine.last_probe;
+        if (lp.memAvailableGiB != null || (lp.mounts || []).length) {
+          ctx.ui.storageProbes = {
+            ...(ctx.ui.storageProbes || {}),
+            [id]: {
+              memTotalGiB: lp.memTotalGiB ?? null,
+              memAvailableGiB: lp.memAvailableGiB ?? null,
+              safeDramQuotaGiB: lp.safeDramQuotaGiB ?? (lp.memAvailableGiB != null ? Math.round(lp.memAvailableGiB * 7) / 10 : null),
+              mounts: lp.mounts || [],
+            },
+          };
+        }
+      }
+    }
     renderWithPreservation(() => { renderPage(); if (ctx.ui.drawer) renderOverlays(ctx); });
-    showToast(res.ok ? `探测成功：${res.machine.hardware_summary || '节点在线'}` : `探测失败：${res.error}`, res.ok ? 'success' : 'error');
+    showToast(res.ok ? `探测成功：${res.machine?.hardware_summary || '节点在线'}` : `探测失败：${res.error}`, res.ok ? 'success' : 'error');
     return true;
   }
 
@@ -1720,9 +1768,9 @@ async function dispatchClickAction(el) {
     renderWithPreservation(() => { renderPage(); if (ctx.ui.drawer) renderOverlays(ctx); });
     const res = await api.inspectWeight(id);
     ctx.ui.busyKey = null;
-    await reloadBootstrap(true);
+    if (res.weight) patchEntityInData('weights', res.weight);
     renderWithPreservation(() => { renderPage(); if (ctx.ui.drawer) renderOverlays(ctx); });
-    showToast(res.ok ? `架构解析完成：${res.weight.metadata?.modelType || '完成'}` : `解析失败：${res.error}`, res.ok ? 'success' : 'error');
+    showToast(res.ok ? `架构解析完成：${res.weight?.metadata?.modelType || '完成'}` : `解析失败：${res.error}`, res.ok ? 'success' : 'error');
     return true;
   }
   if (ds.execScanWeights) {
@@ -1948,7 +1996,7 @@ async function dispatchClickAction(el) {
     const res = await api.verifyComponent(id);
     ctx.ui.busyKey = null;
     ctx.ui.compDiffCache = {};
-    await reloadBootstrap(true);
+    if (res.version) patchEntityInData('componentVersions', res.version);
     renderWithPreservation(() => { renderPage(); if (ctx.ui.drawer) renderOverlays(ctx); });
     showToast(res.ok ? (res.detail || '校验通过并已同步 Git 谱系') : `校验失败：${res.error || res.detail}`, res.ok ? 'success' : 'error');
     return true;
@@ -3359,17 +3407,34 @@ async function dispatchClickAction(el) {
     renderAll();
     return true;
   }
-  if (ds.wsTab) { ctx.ui.taskWsTab = ds.wsTab; renderWithPreservation(() => renderPage()); return true; }
+  if (ds.wsTab) {
+    ctx.ui.taskWsTab = ds.wsTab;
+    renderWithPreservation(() => renderPage());
+    if (ds.wsTab === 'code') ensureActiveDay0RunDetail();
+    return true;
+  }
   if (ds.wsEvFilter) { ctx.ui.taskWsEvFilter = ds.wsEvFilter; renderWithPreservation(() => renderPage()); return true; }
   if (ds.selectWsDay0) {
     ctx.ui.activeDay0RunId = ds.selectWsDay0;
     ctx.ui.resumeDraft = null;
     renderWithPreservation(() => renderPage());
     syncDay0EventStream();
+    if (ctx.ui.taskWsTab === 'code') ensureActiveDay0RunDetail(ds.selectWsDay0);
     return true;
   }
-  if (ds.wsPickFile) { ctx.ui.taskWsFile = ds.wsPickFile; renderWithPreservation(() => renderPage()); return true; }
-  if (ds.wsOpenFile) { ctx.ui.taskWsFile = ds.wsOpenFile; ctx.ui.taskWsTab = 'code'; renderWithPreservation(() => renderPage()); return true; }
+  if (ds.wsPickFile) {
+    ctx.ui.taskWsFile = ds.wsPickFile;
+    renderWithPreservation(() => renderPage());
+    ensureActiveDay0RunDetail();
+    return true;
+  }
+  if (ds.wsOpenFile) {
+    ctx.ui.taskWsFile = ds.wsOpenFile;
+    ctx.ui.taskWsTab = 'code';
+    renderWithPreservation(() => renderPage());
+    ensureActiveDay0RunDetail();
+    return true;
+  }
   if (ds.agentLoadEarlier) {
     const rid = ds.agentLoadEarlier;
     const tl = document.querySelector(`[data-agent-timeline="${CSS.escape(rid)}"]`);

@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -106,8 +107,39 @@ from .sandbox import (
 )
 from .versions import check_docker_images_on_machine, list_docker_images_on_machine, resolve_git_ref
 
+class _SmartGZipMiddleware(GZipMiddleware):
+    """Enable GZip for JSON/JS/CSS responses while bypassing SSE `/stream` endpoints so real-time events never buffer."""
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and str(scope.get("path") or "").endswith("/stream"):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
 app = FastAPI(title="XForge API", version="0.3.0")
+app.add_middleware(_SmartGZipMiddleware, minimum_size=512, compresslevel=6)
 _REAPER_STARTED = False
+
+
+def _warmup_ssh_control_masters() -> None:
+    """Pre-warm SSH ControlMaster multiplex sockets for available SSH machines on startup (read-only)."""
+    from .prober import _run_remote_or_local
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM machines WHERE connection_mode = 'ssh' AND auth_status = 'available'"
+        ).fetchall()
+        machines = [dict(r) for r in rows]
+    except Exception:
+        machines = []
+    finally:
+        conn.close()
+    for m in machines:
+        try:
+            _run_remote_or_local(m, "true", timeout_s=8)
+        except Exception:
+            pass
 
 
 def _sandbox_reaper_loop() -> None:
@@ -818,6 +850,7 @@ def _on_startup() -> None:
         _REAPER_STARTED = True
         threading.Thread(target=_sandbox_reaper_loop, daemon=True).start()
         threading.Thread(target=reconcile_all_component_lineages, daemon=True).start()
+        threading.Thread(target=_warmup_ssh_control_masters, daemon=True).start()
 
 
 def _new_id(prefix: str) -> str:
@@ -846,9 +879,33 @@ def _row_to_machine(row: sqlite3.Row) -> dict[str, Any]:
     return d
 
 
+def _compact_weight_metadata(meta: Any) -> Any:
+    if not isinstance(meta, dict):
+        return meta
+    qc = meta.get("quantConfig")
+    if isinstance(qc, dict):
+        need_trim = any(
+            (isinstance(v, list) and len(v) > 16) or (isinstance(v, dict) and len(v) > 32)
+            for v in qc.values()
+        )
+        if need_trim:
+            compact_q = {}
+            for k, v in qc.items():
+                if isinstance(v, list) and len(v) > 16:
+                    compact_q[k] = v[:8]
+                    compact_q[f"_{k}Count"] = len(v)
+                elif isinstance(v, dict) and len(v) > 32:
+                    compact_q[k] = {k2: v[k2] for k2 in list(v.keys())[:12]}
+                    compact_q[f"_{k}Count"] = len(v)
+                else:
+                    compact_q[k] = v
+            meta = {**meta, "quantConfig": compact_q}
+    return meta
+
+
 def _row_to_weight(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
-    d["metadata"] = json.loads(d["metadata_json"]) if d.get("metadata_json") else None
+    d["metadata"] = _compact_weight_metadata(json.loads(d["metadata_json"])) if d.get("metadata_json") else None
     d.pop("metadata_json", None)
     return d
 
@@ -2061,7 +2118,7 @@ def api_bootstrap() -> dict[str, Any]:
             custom_suites_rows = []
         try:
             day0_runs = [
-                row_to_day0_run(r)
+                row_to_day0_run(r, compact=True)
                 for r in conn.execute(
                     "SELECT * FROM day0_runs ORDER BY created_at DESC LIMIT 120"
                 ).fetchall()
@@ -7152,6 +7209,18 @@ def api_trigger_task_day0_run(task_id: str, body: Day0TriggerIn) -> dict[str, An
 
 
 _DIAGNOSTIC_DIFF_WATERMARK = "# [XFORGE-WIP-UNVERIFIED] Diagnostic diff only — NOT certified for release or upstream merge"
+
+
+@app.get("/api/day0-runs/{run_id}")
+def api_get_day0_run(run_id: str) -> dict[str, Any]:
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT * FROM day0_runs WHERE id = ?", (run_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="未找到 Agent 执行记录")
+        return row_to_day0_run(row, compact=False)
+    finally:
+        conn.close()
 
 
 @app.get("/api/day0-runs/{run_id}/diagnostic-diff")

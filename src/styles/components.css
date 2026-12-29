@@ -3228,3 +3228,135 @@ a.eng-flow-step,
 .perf-cmp-table td {
   padding: 7px 10px;
 }
+
+/* ── Evalith Suite 2D Scenario Matrix & Compact Table ── */
+.suite-matrix-box {
+  border: 1px solid var(--c-border);
+  border-radius: var(--r-lg);
+  background: var(--c-surface);
+  overflow: hidden;
+}
+
+.suite-matrix-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: var(--c-surface-tray);
+  border-bottom: 1px solid var(--c-border-light);
+}
+
+.suite-matrix-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.suite-matrix-table th,
+.suite-matrix-table td {
+  border-bottom: 1px solid var(--c-border-light);
+  border-right: 1px solid var(--c-border-light);
+  padding: 4px;
+  text-align: center;
+}
+
+.suite-matrix-table th:last-child,
+.suite-matrix-table td:last-child {
+  border-right: 0;
+}
+
+.suite-matrix-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.suite-matrix-corner {
+  width: 78px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--c-ink-3);
+  background: var(--c-surface-tray);
+}
+
+.suite-matrix-rowhdr {
+  background: var(--c-surface-tray);
+}
+
+.suite-matrix-hdr-btn {
+  width: 100%;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--c-ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background var(--duration-micro) var(--ease-default),
+              color var(--duration-micro) var(--ease-default);
+}
+
+.suite-matrix-hdr-btn:hover {
+  background: var(--c-primary-subtle);
+  color: var(--c-primary-ink);
+}
+
+.suite-matrix-hdr-btn.is-all {
+  background: var(--c-primary-light);
+  color: var(--c-primary-ink);
+  border-color: var(--c-primary-20);
+}
+
+.suite-matrix-cell {
+  position: relative;
+  width: 100%;
+  height: 30px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: var(--c-surface-tray);
+  color: var(--c-ink-4);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  transition: background var(--duration-micro) var(--ease-default),
+              border-color var(--duration-micro) var(--ease-default),
+              color var(--duration-micro) var(--ease-default);
+}
+
+.suite-matrix-cell:hover {
+  border-color: var(--c-primary-20);
+  background: var(--c-primary-subtle);
+  color: var(--c-primary-ink);
+}
+
+.suite-matrix-cell.is-active {
+  border-color: var(--c-primary);
+  background: var(--c-primary-light);
+  color: var(--c-primary-ink);
+  font-weight: 600;
+}
+
+.suite-matrix-cell-dot {
+  position: absolute;
+  top: 1px;
+  right: 3px;
+  font-size: 9.5px;
+  line-height: 1;
+  color: var(--c-info-ink);
+}
+
+.suite-matrix-foot {
+  padding: 6px 12px;
+  background: var(--c-surface-tray);
+  border-top: 1px solid var(--c-border-light);
+}
+
+.suite-sc-table th,
+.suite-sc-table td {
+  padding: 6px 8px;
+}

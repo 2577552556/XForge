@@ -27,8 +27,10 @@ import {
 import { initReportEditSubpage, initReportImportSubpage, renderReports } from './pages/reports.js';
 import { PRESET_PROMPTS, renderReview, resolveReviewSandbox } from './pages/review.js';
 import {
+  buildScenarioKey,
   buildSuiteScenarioTitle,
   buildSuiteSpecPayload,
+  ensureMatrixBuilderState,
   EVALITH_GATE_TEMPLATES,
   initCampaignForm,
   initCompetitorForm,
@@ -38,7 +40,11 @@ import {
   initSandboxForm,
   initSuiteForm,
   initTaskForm,
+  makeSuiteScenario,
+  MATRIX_GRID_CONCS,
+  MATRIX_GRID_INPUTS,
   MODE_CARDS,
+  SCENARIO_MATRIX_PACKS,
   renderCampaignActiveSlot,
   renderTasks,
   SCENARIO_QUICK_PRESETS,
@@ -3847,6 +3853,205 @@ async function dispatchClickAction(el) {
     }
     return true;
   }
+  if (ds.suiteMbMode && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    mb.mode = ds.suiteMbMode;
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.suiteMbGridHit !== undefined && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    mb.gridHit = Number(ds.suiteMbGridHit);
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.suiteMbGridOut !== undefined && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    mb.gridOut = Number(ds.suiteMbGridOut);
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.suiteMbOut !== undefined && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    mb.output_tokens = Number(ds.suiteMbOut);
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.suiteMbToggle && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    const [dim, rawVal] = ds.suiteMbToggle.split(':');
+    const val = Number(rawVal);
+    if (['inputs', 'concs', 'hits'].includes(dim) && !Number.isNaN(val)) {
+      const arr = mb[dim] || [];
+      const existsIdx = arr.findIndex((x) => Math.abs(Number(x) - val) < 0.0001);
+      if (existsIdx >= 0) {
+        arr.splice(existsIdx, 1);
+      } else {
+        arr.push(val);
+        arr.sort((a, b) => a - b);
+      }
+      mb[dim] = arr;
+      renderWithPreservation(() => renderPage());
+    }
+    return true;
+  }
+  if (ds.suiteMbGenerate && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    const isReplace = ds.suiteMbGenerate === 'replace';
+    const scList = isReplace ? [] : [...(ctx.ui.suiteForm.scenarios || [])];
+    const seen = new Set(scList.map((s) => buildScenarioKey(s.input_tokens, s.concurrency, s.prefix_hit_ratio)));
+    let added = 0;
+    (mb.inputs || []).forEach((inTok) => {
+      (mb.hits || []).forEach((hVal) => {
+        (mb.concs || []).forEach((cVal) => {
+          const k = buildScenarioKey(inTok, cVal, hVal);
+          if (!seen.has(k)) {
+            seen.add(k);
+            scList.push(makeSuiteScenario(inTok, cVal, hVal, mb.output_tokens || 256, false));
+            added += 1;
+          }
+        });
+      });
+    });
+    ctx.ui.suiteForm.scenarios = scList;
+    mb.expandedIdx = -1;
+    ctx.ui.formDirty = true;
+    renderWithPreservation(() => renderPage());
+    showToast(isReplace ? `已覆盖生成 ${scList.length} 个压测场景组合` : `已批量追加 ${added} 个去重场景组合（共 ${scList.length} 个）`, 'success');
+    return true;
+  }
+  if (ds.suiteApplyPack && ctx.ui.suiteForm) {
+    const pk = SCENARIO_MATRIX_PACKS.find((x) => x.id === ds.suiteApplyPack);
+    if (pk) {
+      const scList = [...(ctx.ui.suiteForm.scenarios || [])];
+      const seen = new Set(scList.map((s) => buildScenarioKey(s.input_tokens, s.concurrency, s.prefix_hit_ratio)));
+      let added = 0;
+      pk.inputs.forEach((inTok) => {
+        pk.hits.forEach((hVal) => {
+          pk.concs.forEach((cVal) => {
+            const k = buildScenarioKey(inTok, cVal, hVal);
+            if (!seen.has(k)) {
+              seen.add(k);
+              scList.push(makeSuiteScenario(inTok, cVal, hVal, pk.output_tokens || 256, false));
+              added += 1;
+            }
+          });
+        });
+      });
+      ctx.ui.suiteForm.scenarios = scList;
+      ctx.ui.formDirty = true;
+      renderWithPreservation(() => renderPage());
+      showToast(added > 0 ? `已应用「${pk.label}」，新增 ${added} 个场景（共 ${scList.length} 个）` : `「${pk.label}」中的所有场景均已存在`, added > 0 ? 'success' : 'info');
+    }
+    return true;
+  }
+  if (ds.suiteGridToggleCell && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    const [inStr, cStr] = ds.suiteGridToggleCell.split(':');
+    const inTok = Number(inStr);
+    const cVal = Number(cStr);
+    const key = buildScenarioKey(inTok, cVal, mb.gridHit);
+    const scList = [...(ctx.ui.suiteForm.scenarios || [])];
+    const exIdx = scList.findIndex((s) => buildScenarioKey(s.input_tokens, s.concurrency, s.prefix_hit_ratio) === key);
+    if (exIdx >= 0) {
+      scList.splice(exIdx, 1);
+      if (mb.expandedIdx === exIdx) mb.expandedIdx = -1;
+    } else {
+      scList.push(makeSuiteScenario(inTok, cVal, mb.gridHit, mb.gridOut || 256, false));
+    }
+    ctx.ui.suiteForm.scenarios = scList;
+    ctx.ui.formDirty = true;
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.suiteGridToggleRow && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    const inTok = Number(ds.suiteGridToggleRow);
+    const scList = [...(ctx.ui.suiteForm.scenarios || [])];
+    const rowKeys = MATRIX_GRID_CONCS.map((cVal) => buildScenarioKey(inTok, cVal, mb.gridHit));
+    const existingSet = new Set(scList.map((s) => buildScenarioKey(s.input_tokens, s.concurrency, s.prefix_hit_ratio)));
+    const allOn = rowKeys.every((k) => existingSet.has(k));
+    if (allOn) {
+      const drop = new Set(rowKeys);
+      ctx.ui.suiteForm.scenarios = scList.filter((s) => !drop.has(buildScenarioKey(s.input_tokens, s.concurrency, s.prefix_hit_ratio)));
+    } else {
+      MATRIX_GRID_CONCS.forEach((cVal) => {
+        const k = buildScenarioKey(inTok, cVal, mb.gridHit);
+        if (!existingSet.has(k)) {
+          scList.push(makeSuiteScenario(inTok, cVal, mb.gridHit, mb.gridOut || 256, false));
+        }
+      });
+      ctx.ui.suiteForm.scenarios = scList;
+    }
+    mb.expandedIdx = -1;
+    ctx.ui.formDirty = true;
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.suiteGridToggleCol && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    const cVal = Number(ds.suiteGridToggleCol);
+    const scList = [...(ctx.ui.suiteForm.scenarios || [])];
+    const colKeys = MATRIX_GRID_INPUTS.map((inTok) => buildScenarioKey(inTok, cVal, mb.gridHit));
+    const existingSet = new Set(scList.map((s) => buildScenarioKey(s.input_tokens, s.concurrency, s.prefix_hit_ratio)));
+    const allOn = colKeys.every((k) => existingSet.has(k));
+    if (allOn) {
+      const drop = new Set(colKeys);
+      ctx.ui.suiteForm.scenarios = scList.filter((s) => !drop.has(buildScenarioKey(s.input_tokens, s.concurrency, s.prefix_hit_ratio)));
+    } else {
+      MATRIX_GRID_INPUTS.forEach((inTok) => {
+        const k = buildScenarioKey(inTok, cVal, mb.gridHit);
+        if (!existingSet.has(k)) {
+          scList.push(makeSuiteScenario(inTok, cVal, mb.gridHit, mb.gridOut || 256, false));
+        }
+      });
+      ctx.ui.suiteForm.scenarios = scList;
+    }
+    mb.expandedIdx = -1;
+    ctx.ui.formDirty = true;
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.suiteSortScenarios && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    ctx.ui.suiteForm.scenarios = [...(ctx.ui.suiteForm.scenarios || [])].sort((a, b) => (
+      (Number(a.input_tokens || 0) - Number(b.input_tokens || 0))
+      || (Number(a.prefix_hit_ratio || 0) - Number(b.prefix_hit_ratio || 0))
+      || (Number(a.concurrency || 0) - Number(b.concurrency || 0))
+    ));
+    mb.expandedIdx = -1;
+    ctx.ui.formDirty = true;
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.suiteClearScenarios && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    ctx.ui.suiteForm.scenarios = [];
+    mb.expandedIdx = -1;
+    ctx.ui.formDirty = true;
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.suiteScExpand !== undefined && ctx.ui.suiteForm) {
+    const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+    const idx = Number(ds.suiteScExpand);
+    mb.expandedIdx = mb.expandedIdx === idx ? -1 : idx;
+    renderWithPreservation(() => renderPage());
+    return true;
+  }
+  if (ds.suiteScDup !== undefined && ctx.ui.suiteForm) {
+    const idx = Number(ds.suiteScDup);
+    const scList = ctx.ui.suiteForm.scenarios || [];
+    const src = scList[idx];
+    if (src) {
+      const copy = { ...src, scenario_id: `${src.scenario_id || `sc_${idx + 1}`}_copy` };
+      scList.splice(idx + 1, 0, copy);
+      ctx.ui.suiteForm.scenarios = scList;
+      ctx.ui.formDirty = true;
+      renderWithPreservation(() => renderPage());
+    }
+    return true;
+  }
   if (ds.suiteAddScenario && ctx.ui.suiteForm) {
     const preset = SCENARIO_QUICK_PRESETS.find((p) => p.id === ds.suiteAddScenario) || SCENARIO_QUICK_PRESETS[0];
     const scList = ctx.ui.suiteForm.scenarios || [];
@@ -3863,6 +4068,7 @@ async function dispatchClickAction(el) {
     item.title = buildSuiteScenarioTitle(item);
     scList.push(item);
     ctx.ui.suiteForm.scenarios = scList;
+    ensureMatrixBuilderState(ctx.ui.suiteForm).expandedIdx = scList.length - 1;
     ctx.ui.formDirty = true;
     renderWithPreservation(() => renderPage());
     return true;
@@ -3871,6 +4077,9 @@ async function dispatchClickAction(el) {
     const idx = Number(ds.suiteRemoveScenario);
     if (!Number.isNaN(idx)) {
       (ctx.ui.suiteForm.scenarios || []).splice(idx, 1);
+      const mb = ensureMatrixBuilderState(ctx.ui.suiteForm);
+      if (mb.expandedIdx === idx) mb.expandedIdx = -1;
+      else if (mb.expandedIdx > idx) mb.expandedIdx -= 1;
       ctx.ui.formDirty = true;
       renderWithPreservation(() => renderPage());
     }

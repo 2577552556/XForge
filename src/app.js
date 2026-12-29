@@ -368,13 +368,40 @@ function snapshotDomPreservation() {
   return { scrollMap, winScroll, focusSnap };
 }
 
+const _programmaticScrollUntil = new WeakMap();
+const _lastScrollTopMap = new WeakMap();
+
+function markProgrammaticScroll(el, durationMs = 260) {
+  if (!el) return;
+  _programmaticScrollUntil.set(el, performance.now() + durationMs);
+}
+
+function scrollElementSilently(el, top, left = null) {
+  if (!el) return;
+  markProgrammaticScroll(el, 260);
+  el.scrollTop = top;
+  if (left !== null && left !== undefined) el.scrollLeft = left;
+  _lastScrollTopMap.set(el, el.scrollTop);
+}
+
+function scrollElementToBottomSilently(el) {
+  if (!el) return;
+  markProgrammaticScroll(el, 260);
+  el.scrollTop = el.scrollHeight;
+  _lastScrollTopMap.set(el, el.scrollTop);
+}
+
 function restoreDomPreservation(snap) {
   if (!snap) return;
   snap.scrollMap.forEach((pos, k) => {
     const el = document.querySelector(`[data-scroll-key="${CSS.escape(k)}"]`);
-    if (el) {
-      el.scrollTop = pos.top;
-      el.scrollLeft = pos.left;
+    if (!el) return;
+    if (k.startsWith('ws-timeline:') && ctx.ui.wsFollowTimeline !== false) {
+      scrollElementToBottomSilently(el);
+    } else if (k.startsWith('ws-task-log:') && ctx.ui.wsFollowTaskLogs !== false) {
+      scrollElementToBottomSilently(el);
+    } else {
+      scrollElementSilently(el, pos.top, pos.left);
     }
   });
   if (snap.focusSnap) {
@@ -705,7 +732,7 @@ function flushAgentEventQueue(runId) {
 
   const list = ctx.ui.agentEventsByRun[runId] || [];
   const tl = document.querySelector(`[data-agent-timeline="${CSS.escape(runId)}"]`);
-  const stickBottom = (ctx.ui.wsFollowTimeline !== false) && isTimelineNearBottom(tl);
+  const stickBottom = ctx.ui.wsFollowTimeline !== false;
 
   if (tl) {
     // Clear placeholder text if first events arriving
@@ -723,6 +750,7 @@ function flushAgentEventQueue(runId) {
     });
 
     if (matching.length) {
+      if (stickBottom) markProgrammaticScroll(tl, 320);
       tl.insertAdjacentHTML('beforeend', matching.map((ev) => renderAgentEventItem(ev)).join(''));
 
       // Enforce 200 active mounted DOM nodes cap when anchored at bottom
@@ -742,11 +770,11 @@ function flushAgentEventQueue(runId) {
           }
           if (loadBtn) loadBtn.textContent = `↑ 加载更早 100 条事件（已折叠 ${folded} 条）`;
         }
-        tl.scrollTop = tl.scrollHeight;
+        scrollElementToBottomSilently(tl);
         ctx.ui.agentUnreadByRun[runId] = 0;
         updateUnreadPillDom(runId);
       } else {
-        // User scrolled up > 48px: strictly preserve scrollTop and increment unread counter!
+        // User scrolled up: strictly preserve scrollTop and increment unread counter!
         ctx.ui.agentUnreadByRun[runId] = Number(ctx.ui.agentUnreadByRun[runId] || 0) + matching.length;
         updateUnreadPillDom(runId);
       }
@@ -784,28 +812,43 @@ function appendAgentEventToDom(runId, ev) {
   }
 }
 
-// Capture scroll on timeline & task log viewport to sync follow-latest toggle & unread pill
+// Capture scroll on timeline & task log viewport to sync follow-latest toggle & unread pill.
+// Ignore programmatic scroll assignments and only pause auto-follow when the user genuinely scrolls upward.
 document.addEventListener('scroll', (e) => {
   const target = e.target;
   if (!(target instanceof Element)) return;
-  if (target.hasAttribute('data-agent-timeline')) {
+  const isTl = target.hasAttribute('data-agent-timeline');
+  const isLog = !isTl && target.hasAttribute('data-task-log-scroll');
+  if (!isTl && !isLog) return;
+
+  const curTop = target.scrollTop;
+  const guardUntil = _programmaticScrollUntil.get(target) || 0;
+  if (performance.now() < guardUntil) {
+    _lastScrollTopMap.set(target, curTop);
+    return;
+  }
+
+  const prevTop = _lastScrollTopMap.get(target);
+  _lastScrollTopMap.set(target, curTop);
+  const scrolledUp = prevTop !== undefined && curTop < prevTop - 2;
+  const nearBottom = isTimelineNearBottom(target);
+
+  if (isTl) {
     const runId = target.getAttribute('data-agent-timeline');
     if (!runId) return;
-    const nearBottom = isTimelineNearBottom(target);
-    if (!nearBottom && ctx.ui.wsFollowTimeline !== false) {
+    if (scrolledUp && !nearBottom && ctx.ui.wsFollowTimeline !== false) {
       ctx.ui.wsFollowTimeline = false;
       updateFollowBtnDom('timeline', runId);
-    } else if (nearBottom && (ctx.ui.agentUnreadByRun || {})[runId] > 0) {
+    } else if (nearBottom && ctx.ui.wsFollowTimeline === false && (curTop > 0 || (ctx.ui.agentUnreadByRun || {})[runId] > 0)) {
       ctx.ui.agentUnreadByRun[runId] = 0;
       ctx.ui.wsFollowTimeline = true;
       updateUnreadPillDom(runId);
     }
-  } else if (target.hasAttribute('data-task-log-scroll')) {
-    const nearBottom = isTimelineNearBottom(target);
-    if (!nearBottom && ctx.ui.wsFollowTaskLogs !== false) {
+  } else if (isLog) {
+    if (scrolledUp && !nearBottom && ctx.ui.wsFollowTaskLogs !== false) {
       ctx.ui.wsFollowTaskLogs = false;
       updateFollowBtnDom('logs');
-    } else if (nearBottom && ctx.ui.wsFollowTaskLogs === false && target.scrollTop > 0) {
+    } else if (nearBottom && ctx.ui.wsFollowTaskLogs === false && curTop > 0) {
       ctx.ui.wsFollowTaskLogs = true;
       updateFollowBtnDom('logs');
     }
@@ -959,11 +1002,12 @@ function patchLiveSlotsOnly() {
       if (logPre) {
         const prevTop = logPre.scrollTop;
         const shouldFollow = ctx.ui.wsFollowTaskLogs !== false;
+        markProgrammaticScroll(logPre, 260);
         logPre.textContent = t.log_text || '等待日志输出…';
         if (shouldFollow) {
-          logPre.scrollTop = logPre.scrollHeight;
+          scrollElementToBottomSilently(logPre);
         } else {
-          logPre.scrollTop = prevTop;
+          scrollElementSilently(logPre, prevTop);
         }
       }
     }
@@ -1282,8 +1326,9 @@ function autoScrollWorkspaceTimelineOnEnter() {
       const key = `${runId}:${ctx.ui.taskWsEvFilter || 'all'}`;
       if (_initialScrolledTimelineKey !== key && ctx.ui.wsFollowTimeline !== false) {
         _initialScrolledTimelineKey = key;
+        markProgrammaticScroll(tl, 320);
         requestAnimationFrame(() => {
-          tl.scrollTop = tl.scrollHeight;
+          scrollElementToBottomSilently(tl);
           if (ctx.ui.agentUnreadByRun) ctx.ui.agentUnreadByRun[runId] = 0;
           updateUnreadPillDom(runId);
         });
@@ -1295,8 +1340,9 @@ function autoScrollWorkspaceTimelineOnEnter() {
     const logKey = `${ctx.ui.activeTaskId || ''}:${ctx.ui.taskWsTab || ''}`;
     if (_initialScrolledLogKey !== logKey) {
       _initialScrolledLogKey = logKey;
+      markProgrammaticScroll(logPre, 320);
       requestAnimationFrame(() => {
-        logPre.scrollTop = logPre.scrollHeight;
+        scrollElementToBottomSilently(logPre);
       });
     }
   }
@@ -3458,7 +3504,7 @@ async function dispatchClickAction(el) {
         const tl = rid
           ? document.querySelector(`[data-agent-timeline="${CSS.escape(rid)}"]`)
           : document.querySelector('[data-agent-timeline]');
-        if (tl) tl.scrollTop = tl.scrollHeight;
+        if (tl) scrollElementToBottomSilently(tl);
         if (rid && ctx.ui.agentUnreadByRun) ctx.ui.agentUnreadByRun[rid] = 0;
         if (rid) updateUnreadPillDom(rid);
       }
@@ -3468,7 +3514,7 @@ async function dispatchClickAction(el) {
       ctx.ui.wsFollowTaskLogs = next;
       if (next) {
         const logPre = document.querySelector('[data-task-log-scroll]');
-        if (logPre) logPre.scrollTop = logPre.scrollHeight;
+        if (logPre) scrollElementToBottomSilently(logPre);
       }
       updateFollowBtnDom('logs');
     }
@@ -3499,7 +3545,7 @@ async function dispatchClickAction(el) {
     const rid = ds.agentScrollBottom;
     ctx.ui.wsFollowTimeline = true;
     const tl = document.querySelector(`[data-agent-timeline="${CSS.escape(rid)}"]`);
-    if (tl) tl.scrollTop = tl.scrollHeight;
+    if (tl) scrollElementToBottomSilently(tl);
     ctx.ui.agentUnreadByRun[rid] = 0;
     updateUnreadPillDom(rid);
     return true;
